@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use web_time::Instant;
 
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+
 #[derive(Parser, Clone, Debug)]
 pub struct BenchArgs {
     /// Number of parts in the generated factory.
@@ -135,11 +138,15 @@ pub struct Report {
 }
 
 impl Report {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("report serializes")
+    }
+
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self).expect("report serializes"))
+        std::fs::write(path, self.to_json())
     }
 }
 

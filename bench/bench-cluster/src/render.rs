@@ -14,6 +14,8 @@ use crate::prep::{CLASS_TRIS, GpuScene};
 use crate::timer::GpuTimer;
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec3, Vec4};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::util::DeviceExt;
 
 const COMMON: &str = include_str!("shaders/common.wgsl");
@@ -158,6 +160,8 @@ pub struct Renderer {
     camera: wgpu::Buffer,
     control: wgpu::Buffer,
     control_readback: wgpu::Buffer,
+    counters_ready: Arc<AtomicBool>,
+    counters_pending: bool,
     tex_layout: wgpu::BindGroupLayout,
     tex_bg: wgpu::BindGroup,
     vis_view: wgpu::TextureView,
@@ -714,6 +718,8 @@ impl Renderer {
             camera,
             control,
             control_readback,
+            counters_ready: Arc::new(AtomicBool::new(false)),
+            counters_pending: false,
             tex_layout,
             tex_bg,
             vis_view,
@@ -918,23 +924,43 @@ impl Renderer {
         }
     }
 
-    /// Copies this frame's counters for `read_counters`. Call after `encode`.
-    pub fn copy_counters(&self, encoder: &mut wgpu::CommandEncoder) {
+    /// Copies this frame's counters for `take_counters`. Call after `encode`; skipped while an
+    /// earlier copy is still being read.
+    pub fn copy_counters(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        if self.counters_pending {
+            return false;
+        }
         encoder.copy_buffer_to_buffer(&self.control, 0, &self.control_readback, 0, CONTROL_SIZE);
         if let Path::Clusters(c) = &self.path {
             encoder.copy_buffer_to_buffer(&c.args, 0, &self.control_readback, CONTROL_SIZE, ARGS_SIZE);
         }
+        true
     }
 
-    /// Blocks until the counters copied by `copy_counters` are readable (native only).
-    pub fn read_counters(&self, device: &wgpu::Device) -> Counters {
-        self.control_readback.map_async(wgpu::MapMode::Read, .., |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).expect("device poll");
+    /// Starts mapping the counters copied by `copy_counters`. Call after submit.
+    pub fn request_counters(&mut self) {
+        self.counters_pending = true;
+        let ready = self.counters_ready.clone();
+        self.control_readback.map_async(wgpu::MapMode::Read, .., move |r| {
+            if r.is_ok() {
+                ready.store(true, Ordering::Release);
+            }
+        });
+    }
+
+    /// The requested counters once the map has completed; never blocks, so it also works in a
+    /// browser. Callbacks run on `device.poll` natively and from the event loop on the web.
+    pub fn take_counters(&mut self) -> Option<Counters> {
+        if !self.counters_pending || !self.counters_ready.load(Ordering::Acquire) {
+            return None;
+        }
         let w: Vec<u32> = {
             let view = self.control_readback.get_mapped_range(..).expect("mapped counters");
             bytemuck::cast_slice(&view).to_vec()
         };
         self.control_readback.unmap();
+        self.counters_ready.store(false, Ordering::Release);
+        self.counters_pending = false;
         let mut c = Counters {
             visible_instances: w[5],
             lod_triangles: w[8],
@@ -949,6 +975,6 @@ impl Renderer {
             }
             Path::Looped(_) => c.nonempty_draws = w[9],
         }
-        c
+        Some(c)
     }
 }

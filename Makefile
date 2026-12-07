@@ -49,6 +49,31 @@ g1-looped: ## G1 looped-indirect comparator (bench-cluster --draw looped) with s
 g1-bevy: ## G1 Bevy baseline benchmark with screenshots (PARTS=..., ARGS=..., e.g. ARGS=--occlusion)
 	$(CARGO) run --release -p bench-bevy -- --parts $(PARTS) --screenshots $(ARGS)
 
+# Browser builds: wasm-bindgen output and scene files under target/web, served by g1-serve.
+WEB := target/web
+WASM_OUT := target/wasm32-unknown-unknown/release
+
+.PHONY: web-cluster
+web-cluster: ## Build bench-cluster for the browser into target/web/cluster
+	$(CARGO) build --release --target wasm32-unknown-unknown -p bench-cluster
+	$(RUN) wasm-bindgen --target web --no-typescript --out-name bench --out-dir $(WEB)/cluster $(WASM_OUT)/bench-cluster.wasm
+	cp bench/web/index.html $(WEB)/cluster/
+
+.PHONY: g1-web-cluster
+g1-web-cluster: web-cluster ## G1 cluster benchmark in Chromium (PARTS=..., ARGS=..., e.g. ARGS="--draw looped")
+	$(CARGO) run --release -p bench-cluster -- --parts $(PARTS) $(ARGS) --export-scene $(WEB)/scenes
+	$(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "cluster/?args=--parts $(PARTS) --screenshots $(ARGS)"
+
+.PHONY: web-bevy
+web-bevy: ## Build bench-bevy for the browser into target/web/bevy
+	$(CARGO) build --release --target wasm32-unknown-unknown -p bench-bevy
+	$(RUN) wasm-bindgen --target web --no-typescript --out-name bench --out-dir $(WEB)/bevy $(WASM_OUT)/bench-bevy.wasm
+	cp bench/web/index.html $(WEB)/bevy/
+
+.PHONY: g1-web-bevy
+g1-web-bevy: web-bevy ## G1 Bevy baseline in Chromium (PARTS=..., ARGS=..., e.g. ARGS=--occlusion)
+	$(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "bevy/?args=--parts $(PARTS) --screenshots $(ARGS)"
+
 .PHONY: g1-summary
 g1-summary: ## Print a Markdown table of all G1 reports in bench/results
 	$(CARGO) run -q --release -p g1-common --bin g1-summary

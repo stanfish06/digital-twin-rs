@@ -1,14 +1,22 @@
 //! Converts a generated scene into the GPU layout: welded vertex positions, a LOD chain per mesh,
-//! clusters of at most 128 triangles per LOD, and one record per instance.
+//! clusters of at most 128 triangles per LOD, and one record per instance. `build` needs
+//! meshoptimizer (C++), so it runs natively only; the browser build loads the result as a scene
+//! file written by `--export-scene`.
 
 use bytemuck::{Pod, Zeroable};
+use dt_scenegen::View;
+#[cfg(not(target_arch = "wasm32"))]
 use dt_scenegen::{Scene, palette_linear};
+#[cfg(not(target_arch = "wasm32"))]
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
 
 /// Triangle capacity of each cluster size class. Each class gets one indirect draw whose vertex
 /// count is 3 x capacity; shorter clusters emit degenerate triangles for the rest.
 pub const CLASS_TRIS: [u32; 4] = [16, 32, 64, 128];
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CLUSTER_VERTS: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CLUSTER_TRIS: usize = 128;
 
 #[repr(C)]
@@ -55,7 +63,8 @@ pub struct GpuCluster {
 }
 
 /// Indexed draw range of one LOD in `GpuScene::indices`, for the looped draw mode.
-#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct LodRange {
     pub first_index: u32,
     pub index_count: u32,
@@ -63,6 +72,7 @@ pub struct LodRange {
     pub base_vertex: i32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub struct PrepOptions {
     /// Maximum LOD levels per mesh, including LOD 0.
@@ -73,6 +83,7 @@ pub struct PrepOptions {
     pub min_lod_triangles: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for PrepOptions {
     fn default() -> Self {
         Self {
@@ -139,6 +150,7 @@ impl GpuScene {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sphere(points: impl Iterator<Item = Vec3> + Clone) -> [f32; 4] {
     let (lo, hi) = points
         .clone()
@@ -150,6 +162,7 @@ fn sphere(points: impl Iterator<Item = Vec3> + Clone) -> [f32; 4] {
     [c.x, c.y, c.z, r]
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn class_of(tris: usize) -> u32 {
     CLASS_TRIS
         .iter()
@@ -157,6 +170,7 @@ fn class_of(tris: usize) -> u32 {
         .expect("cluster within 128 triangles") as u32
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build(scene: &Scene, opts: &PrepOptions) -> GpuScene {
     let mut g = GpuScene::default();
     for (i, p) in g.palette.iter_mut().enumerate() {
@@ -269,6 +283,95 @@ pub fn build(scene: &Scene, opts: &PrepOptions) -> GpuScene {
     g
 }
 
+/// Scene facts the report needs, stored in the scene file next to the GPU arrays.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SceneMeta {
+    pub parts: usize,
+    pub unique_meshes: usize,
+    pub instanced_triangles: u64,
+    pub views: Vec<View>,
+    pub prepare_ms: f64,
+}
+
+const MAGIC: &[u8; 4] = b"DTG1";
+const VERSION: u32 = 1;
+
+/// File name of a prepared scene, from the generator parameters.
+pub fn scene_file_name(args: &g1_common::BenchArgs) -> String {
+    format!("scene-{}-s{}-v{}.bin", args.parts, args.seed, args.variety)
+}
+
+impl GpuScene {
+    /// Scene file: magic, version, JSON meta length and bytes, then each array as a u64 byte
+    /// length followed by its bytes, in field order.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn to_bytes(&self, meta: &SceneMeta) -> Vec<u8> {
+        let json = serde_json::to_vec(meta).expect("meta serializes");
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&json);
+        let sections: [&[u8]; 10] = [
+            bytemuck::cast_slice(&self.positions),
+            bytemuck::cast_slice(&self.cluster_vertices),
+            bytemuck::cast_slice(&self.cluster_triangles),
+            bytemuck::cast_slice(&self.clusters),
+            bytemuck::cast_slice(&self.lods),
+            bytemuck::cast_slice(&self.meshes),
+            bytemuck::cast_slice(&self.instances),
+            bytemuck::cast_slice(&self.palette),
+            bytemuck::cast_slice(&self.indices),
+            bytemuck::cast_slice(&self.lod_ranges),
+        ];
+        for s in sections {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<(SceneMeta, GpuScene)> {
+        use anyhow::{Context, bail, ensure};
+        let mut at = 0usize;
+        let mut take = |n: usize| -> anyhow::Result<&[u8]> {
+            let s = bytes.get(at..at + n).context("scene file truncated")?;
+            at += n;
+            Ok(s)
+        };
+        ensure!(take(4)? == MAGIC, "not a scene file");
+        let version = u32::from_le_bytes(take(4)?.try_into()?);
+        if version != VERSION {
+            bail!("scene file version {version}, expected {VERSION}; re-export it");
+        }
+        let json_len = u32::from_le_bytes(take(4)?.try_into()?) as usize;
+        let meta: SceneMeta = serde_json::from_slice(take(json_len)?)?;
+        let mut section = || -> anyhow::Result<&[u8]> {
+            let n = u64::from_le_bytes(take(8)?.try_into()?) as usize;
+            take(n)
+        };
+        // pod_collect_to_vec copies, so the file bytes need no alignment.
+        let mut g = GpuScene {
+            positions: bytemuck::pod_collect_to_vec(section()?),
+            cluster_vertices: bytemuck::pod_collect_to_vec(section()?),
+            cluster_triangles: bytemuck::pod_collect_to_vec(section()?),
+            clusters: bytemuck::pod_collect_to_vec(section()?),
+            lods: bytemuck::pod_collect_to_vec(section()?),
+            meshes: bytemuck::pod_collect_to_vec(section()?),
+            instances: bytemuck::pod_collect_to_vec(section()?),
+            ..Default::default()
+        };
+        let palette: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(section()?);
+        ensure!(palette.len() == 16, "palette has {} entries", palette.len());
+        g.palette.copy_from_slice(&palette);
+        g.indices = bytemuck::pod_collect_to_vec(section()?);
+        g.lod_ranges = bytemuck::pod_collect_to_vec(section()?);
+        ensure!(g.lod_ranges.len() == g.lods.len(), "LOD ranges do not match LODs");
+        Ok((meta, g))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +413,18 @@ mod tests {
                 }
             }
         }
+        // The scene file round-trips.
+        let meta = SceneMeta {
+            parts: scene.instances.len(),
+            unique_meshes: scene.meshes.len(),
+            instanced_triangles: scene.instanced_triangles(),
+            views: scene.views.clone(),
+            prepare_ms: 0.0,
+        };
+        let (meta2, g2) = GpuScene::from_bytes(&g.to_bytes(&meta)).expect("scene file parses");
+        assert_eq!(meta2.parts, meta.parts);
+        assert_eq!(meta2.views.len(), meta.views.len());
+        assert_eq!(g2.to_bytes(&meta2), g.to_bytes(&meta));
         // LOD 0 keeps the source triangle count.
         for (src, m) in scene.meshes.iter().zip(&g.meshes) {
             assert_eq!(

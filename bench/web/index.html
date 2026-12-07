@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>G1 benchmark</title>
+<style>
+  html, body { margin: 0; background: #222; overflow: hidden; }
+  canvas { display: block; }
+</style>
+<script type="module">
+  // wasm-bindgen output (--out-name bench). main() reads ?args= and reports to g1-serve.
+  import init from "./bench.js";
+  init().catch((e) => fetch("/done", { method: "POST", body: "wasm init failed: " + e }));
+</script>

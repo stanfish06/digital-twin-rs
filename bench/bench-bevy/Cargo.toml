@@ -11,12 +11,18 @@ dt-scenegen = { path = "../../crates/dt-scenegen" }
 g1-common = { path = "../g1-common" }
 glam.workspace = true
 log.workspace = true
+png.workspace = true
+web-time.workspace = true
 bevy = { version = "0.20.1", default-features = false, features = [
     "3d_bevy_render",
     "default_app",
     "std",
     "bevy_winit",
-    "multi_threaded",
-    "x11",
-    "wayland",
 ] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["multi_threaded", "x11", "wayland"] }
+
+# WebGPU only: the benchmark must not fall back to WebGL2.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["web", "webgpu"] }

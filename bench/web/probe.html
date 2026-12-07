@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGPU probe</title>
+<script type="module">
+// Reports the WebGPU adapter to g1-serve, then ends the run.
+const post = (path, body) => fetch(path, { method: "POST", body });
+try {
+  if (!navigator.gpu) throw new Error("navigator.gpu missing");
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  if (!adapter) throw new Error("no adapter");
+  const info = adapter.info;
+  await post("/log", JSON.stringify({
+    vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description,
+    features: [...adapter.features].sort(),
+    maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+    maxBufferSize: adapter.limits.maxBufferSize,
+    dpr: devicePixelRatio, inner: [innerWidth, innerHeight],
+  }));
+  await post("/done", "ok");
+} catch (e) {
+  await post("/done", String(e));
+}
+</script>

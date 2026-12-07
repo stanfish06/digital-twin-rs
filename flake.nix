@@ -33,6 +33,20 @@
         (pkgs.libxrandr or pkgs.xorg.libXrandr)
       ];
 
+      # wasm-bindgen CLI matching the wasm-bindgen crate in Cargo.lock; the versions must be equal.
+      wasm-bindgen-cli = pkgs.buildWasmBindgenCli rec {
+        src = pkgs.fetchCrate {
+          pname = "wasm-bindgen-cli";
+          version = "0.2.130";
+          hash = "sha256-9Og1O/6/VC3sc5hBjoIWBErmLW2UHGMsTQO+6+m/dng=";
+        };
+        cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+          inherit src;
+          inherit (src) pname version;
+          hash = "sha256-j81sUf1m5yXU4FJfGj7GV+hdqVCV8mRmNb0QIsMCjqw=";
+        };
+      };
+
       # Chromium with WebGPU on the Vulkan backend. Chrome enables WebGPU on Linux by default
       # only for Intel Gen12+ and NVIDIA, so AMD needs the blocklist override.
       # Profile directory: $DT_BROWSER_PROFILE, default target/browser-profile in the repo.
@@ -62,6 +76,7 @@
           pkgs.vulkan-validation-layers
           pkgs.chromium
           dt-browser
+          wasm-bindgen-cli
         ];
 
         # pkg-config metadata for crates that link at build time (Bevy's wayland-sys).
