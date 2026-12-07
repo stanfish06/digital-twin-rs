@@ -64,6 +64,12 @@
           dt-browser
         ];
 
+        # pkg-config metadata for crates that link at build time (Bevy's wayland-sys).
+        buildInputs = [
+          pkgs.wayland
+          pkgs.libxkbcommon
+        ];
+
         LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
 
         shellHook = ''

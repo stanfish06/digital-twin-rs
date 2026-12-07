@@ -41,6 +41,10 @@ scene: ## Print statistics of the generated factory scene (PARTS=...)
 g1-cluster: ## G1 cluster prototype benchmark with screenshots (PARTS=..., ARGS=...)
 	$(CARGO) run --release -p bench-cluster -- --parts $(PARTS) --screenshots $(ARGS)
 
+.PHONY: g1-bevy
+g1-bevy: ## G1 Bevy baseline benchmark with screenshots (PARTS=..., ARGS=..., e.g. ARGS=--occlusion)
+	$(CARGO) run --release -p bench-bevy -- --parts $(PARTS) --screenshots $(ARGS)
+
 .PHONY: g1-summary
 g1-summary: ## Print a Markdown table of all G1 reports in bench/results
 	$(CARGO) run -q --release -p g1-common --bin g1-summary
