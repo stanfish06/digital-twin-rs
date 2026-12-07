@@ -1,0 +1,5 @@
+/target
+/bench/results/*.json
+!/bench/results/.gitkeep
+/web/pkg
+.direnv

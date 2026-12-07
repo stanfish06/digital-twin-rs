@@ -1,0 +1,400 @@
+# Architecture
+
+The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
+
+`design.md` gives the reason for each choice. `research/` holds the sources. Names with the `dt-` prefix and the `.dtpack` extension are placeholders.
+
+## Processes
+
+Three executables share one set of library crates. A Rust application can also link the crates directly and skip `dt-runtime`.
+
+| Executable | Target | Role |
+|---|---|---|
+| `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
+| `dt-runtime` | native | Loads a scene file, renders in a window or runs headless, serves the API, runs protocol adapters. |
+| `dt-web` | wasm32 + WebGPU | Renders in a browser canvas as a client of a `dt-runtime` server. |
+
+```mermaid
+flowchart LR
+  SRC["CAD files, scans, splat files"] --> CONV["dt-convert"]
+  CONV --> STORE[("Packs, COPC, splats")]
+  PLC["PLCs, brokers"] --> AD
+  subgraph RT["dt-runtime, native"]
+    AD["Adapters"] --> SIG["Signal store"]
+    SRV["API server"] --> SIG
+    SIG --> VIEW["Renderer and UI"]
+    VIEW --> BUS["Event bus"]
+    BUS --> SRV
+  end
+  STORE --> VIEW
+  STORE -->|"HTTP range"| WEB["dt-web, browser"]
+  SRV <-->|"REST and WebSocket"| WEB
+  EXT["External applications"] <-->|"REST and WebSocket"| SRV
+  BUS -->|"webhook, MQTT"| EXT
+```
+
+## Workspace
+
+One Cargo workspace holds every crate.
+
+| Crate | Responsibility | Builds for wasm32 |
+|---|---|---|
+| `dt-core` | Scene model, identifiers, f64 transforms, scene-file types, capability tiers | yes |
+| `dt-renderer` | wgpu renderer for meshes, points, splats, fields and labels; picking and outlines | yes |
+| `dt-ui` | Retained UI tree, layout, text shaping, glyph atlas, widgets, charts, 2D painter | yes |
+| `dt-io` | Pack reader and builder, glTF loader, COPC streaming, splat and field readers, file and HTTP-range fetch | reader yes, builder native |
+| `dt-data` | Signal catalog and store, derived signals, bindings, event bus | yes |
+| `dt-sim` | Fields, solver scheduler, compute solvers, rigid bodies | yes |
+| `dt-api` | Wire types, API client, API server behind the `server` feature | client yes, server no |
+| `dt-adapters` | MQTT and Sparkplug B, OPC UA, Modbus | no |
+| `dt-app` | App builder, frame loop, window and input integration | yes |
+
+```mermaid
+flowchart BT
+  renderer["dt-renderer"] --> core["dt-core"]
+  ui["dt-ui"] --> core
+  io["dt-io"] --> core
+  data["dt-data"] --> core
+  sim["dt-sim"] --> core
+  api["dt-api"] --> data
+  adapters["dt-adapters"] --> data
+  app["dt-app"] --> renderer
+  app --> ui
+  app --> io
+  app --> data
+  app --> sim
+  runtime["dt-runtime"] --> app
+  runtime --> api
+  runtime --> adapters
+  web["dt-web"] --> app
+  web --> api
+  convert["dt-convert"] --> io
+```
+
+`dt-renderer`, `dt-ui`, `dt-sim` and `dt-data` do not depend on each other. `dt-app` passes glyph runs and the atlas from `dt-ui` to the label pass, and field resources from `dt-sim` to the field display passes.
+
+### Contracts
+
+These contracts carry every dependency between modules. A change to one is a versioned change.
+
+| Contract | Defined in | Used by |
+|---|---|---|
+| Scene document: Rust types and JSON Schema | `dt-core` | Scene files, the API, every crate |
+| Instance-state table | `dt-core` | `dt-data` writes state, `dt-sim` writes transforms, `dt-renderer` uploads |
+| Field description | `dt-core` | `dt-sim` produces, `dt-renderer` displays |
+| Pack chunk layout: cluster, vertex and instance records | `dt-core` | `dt-io` builds and reads, `dt-renderer` uploads as is |
+| Pack container: manifest and chunk directory | `dt-io` | `dt-convert`, the runtime |
+| Wire protocol: OpenAPI document and WebSocket frames | `dt-api` | `dt-web`, external clients, out-of-process adapters |
+| Extension traits | The crate each one extends | Adapters, mappings, widgets, solvers, loaders, sinks |
+
+## Scene model and identity
+
+A scene is a node tree plus one dense table per renderable kind: mesh instances, point clouds, splat sets, labels, panels, fields. There is no ECS.
+
+- **Node.** A path such as `line1/robot3/axis2`, a parent, a local transform in f64, tags, and a link to a row of the property table. Nodes come from the CAD assembly tree, the scene file, or the API.
+- **PartId (u64).** Stable across loads and re-imports. The converter derives it from the source identifier when the format has one (IFC GlobalId, AP242 edition 4 UUID, USD prim path) and otherwise from the occurrence path of product names plus sibling index.
+- **InstanceIndex (u32).** A dense row index assigned at load. It addresses CPU tables and GPU buffers and never leaves the process.
+- **Per-instance state.** Visibility, color override, ghost flag, highlight, transform override. Bindings and API calls write it. The CPU keeps it as struct-of-arrays and uploads dirty ranges to a GPU storage buffer.
+
+Scene files, bindings, API calls and events refer to nodes by path or PartId, never by InstanceIndex.
+
+World space is right-handed, Z-up, in meters. Transforms are f64 on the CPU. The GPU receives f32 positions relative to a camera origin that moves with the camera.
+
+## Frame lifecycle
+
+```mermaid
+flowchart TD
+  A["1. Input: window events and API control messages"] --> B["2. Signals: drain adapter queues into the store, build the dirty list"]
+  B --> C["3. Bindings: update derived signals, run kernels on dirty signals"]
+  C --> D["4. Simulation: fixed-step solvers inside a time budget"]
+  D --> E["5. UI: lay out dirty nodes, repaint dirty panels"]
+  E --> F["6. Streaming: select LOD, schedule loads, upload inside a byte budget"]
+  F --> G["7. Render"]
+  G --> H["8. Readback: picks and probes become events and signals"]
+  H --> A
+```
+
+Steps 2 to 6 cost time in proportion to what changed since the last frame, not to scene size.
+
+## Renderer
+
+`dt-renderer` is a GPU-driven renderer on wgpu. Scene data lives in GPU storage buffers and compute passes decide what to draw.
+
+**Capability tiers.** `Core` uses only WebGPU core features and default limits and runs on every target. `Native` turns on a fast path when the adapter reports the feature it needs (indirect count, 64-bit atomics, mesh shaders). Both tiers share one code path, and a fast path replaces a single pass.
+
+**GPU scene.** Storage buffers hold instances (transform, mesh, material, per-instance state), clusters (bounds, offsets, LOD error), quantized vertices, indices and materials. The pack builder cuts each mesh into clusters of at most 128 triangles and builds a chain of simplified LODs.
+
+**Draw scheme.** A compute pass tests each instance against the frustum, a minimum pixel size and the Hi-Z depth pyramid, selects a LOD, and appends the surviving (instance, cluster) pairs to one list per pipeline bucket. Each bucket takes one indirect draw whose instance count is the list length. The vertex shader pulls positions from the storage buffers by cluster and vertex index. The number of draw calls equals the number of buckets (opaque, double-sided, clipped, ghosted) and does not grow with the part count.
+
+**Visibility buffer.** The geometry pass writes two u32 per pixel (instance index, triangle address) and reverse-Z f32 depth. A full-screen pass shades from that buffer. Picking, selection masks and edge lines read the same buffer.
+
+```mermaid
+flowchart LR
+  CULL["Cull and LOD select, compute"] --> VIS["Visibility and depth"]
+  VIS --> HIZ["Hi-Z pyramid for the next cull"]
+  VIS --> PTS["Point clouds write ID and depth"]
+  PTS --> SHADE["Shade opaque, edge lines, ambient occlusion"]
+  SHADE --> PAN["World-space panels"]
+  PAN --> FLD["Fields: water surface, particles, slices, volumes"]
+  FLD --> OIT["Ghosted parts and section caps"]
+  OIT --> TONE["Tone map"]
+  TONE --> SPL["Splats: sorted, blended, composited"]
+  SPL --> OVL["Selection outlines and labels"]
+  OVL --> SUI["Screen UI"]
+```
+
+- **Picking.** The renderer copies the ID and depth texel under the cursor into a buffer and maps it asynchronously. The result arrives one or more frames later as kind, PartId (or point or splat index) and world position.
+- **Ghosting and sections.** Ghosted parts draw with weighted blended order-independent transparency. Section planes discard fragments, and a stencil pass per plane draws the cap.
+- **Outlines.** A jump-flood pass grows the selection mask taken from the visibility buffer.
+- **Anti-aliasing.** A post pass. The visibility buffer rules out MSAA.
+
+## Assets
+
+`dt-convert` turns every source format into one intermediate and then into a pack. The runtime loads packs, COPC files, splat files and plain glTF. On native, a scene file may name a STEP or IFC file directly: the runtime calls `dt-convert` and caches the pack by content hash.
+
+```mermaid
+flowchart LR
+  S["STEP, IGES"] --> O["OCCT 8 XCAF shim"]
+  I["IFC"] --> C["IfcConvert"]
+  T["glTF, USD, FBX, OBJ"] --> R["Rust readers"]
+  O --> G["Intermediate: GLB with a part index, plus property table"]
+  C --> G
+  R --> G
+  G --> P["Pack builder: instancing, clusters, LOD, spatial chunks"]
+  P --> K[".dtpack"]
+  P --> RB["Rebind report against the previous pack"]
+  L["LAS, LAZ, E57, PCD, PLY"] --> CO["COPC writer"]
+```
+
+A pack is one file with a chunk directory, readable through HTTP range requests:
+
+| Section | Content |
+|---|---|
+| Manifest | Version, units, bounds, chunk directory |
+| Node tree | Parent index, names, PartIds |
+| Property table | One row per part, columnar (Arrow IPC) |
+| Mesh chunks | Quantized positions, packed normals, clusters, LOD chain, meshopt-compressed |
+| Instance chunks | Transform, mesh, material, PartId, grouped by spatial cell |
+
+```mermaid
+stateDiagram-v2
+  [*] --> Declared
+  Declared --> Converting: source is not a pack, native only
+  Converting --> Indexed: pack written to the cache
+  Converting --> Failed: converter error
+  Declared --> Indexed: manifest, node tree and property table loaded
+  Indexed --> Streaming: chunks requested by screen-space error
+  Streaming --> Resident: chunks uploaded to the GPU pool
+  Resident --> Streaming: camera moved, more chunks needed
+  Resident --> Evicted: pool full, least recently used chunks dropped
+  Evicted --> Streaming: chunks needed again
+  Failed --> [*]
+```
+
+GPU memory is a set of fixed pools with least-recently-used eviction. Uploads stop at a per-frame byte budget.
+
+## Point clouds and splats
+
+- **Points.** The runtime streams COPC: octree nodes are fetched by byte range, decoded on worker threads, and selected each frame by projected point spacing until a point budget is spent. Nodes draw as instanced quads that write ID and depth, followed by eye-dome lighting. A compute rasterizer is a `Native` fast path.
+- **Splats.** Readers accept PLY, SPZ and glTF `KHR_gaussian_splatting` and repack into one chunked GPU layout. A compute pass projects, culls and clips splats, a GPU radix sort orders them, and instanced quads blend back to front with depth test against opaque depth and no depth write. Splat color is display-referred, so splats blend in their own target and composite after tone mapping. Ordering between splats and ghosted parts is approximate.
+- **Picking.** Points resolve to a point index and the f64 source coordinate. Splats use a separate pass, run on demand, that writes splat ID and depth above an alpha threshold.
+
+## UI
+
+`dt-ui` keeps a retained tree of UI nodes. The scene file and the Rust builder both produce that tree.
+
+```mermaid
+flowchart TD
+  SF["Scene file or Rust builder"] --> T["Retained UI tree with bindings"]
+  D["Bound signal values"] --> T
+  IN["Pointer, keyboard, ray-cast hits"] --> T
+  T -->|"size changed"| LY["Layout, taffy"]
+  T -->|"value changed"| P["Painter"]
+  LY --> P
+  TX["Text layout, parley"] --> P
+  P --> SC["Screen"]
+  P --> RT["Texture on a quad in the scene"]
+  T --> AK["Accessibility tree"]
+```
+
+- **Layout and paint.** A bound value that keeps a node the same size triggers a repaint of that node and no layout. The painter draws rectangles, paths, glyph runs and images through `vello_gpu` into any texture view, so one tree targets the screen or a world-space panel. A panel texture is redrawn only when its subtree is dirty.
+- **Widgets.** Container (flex, grid), scroll, text, value readout, gauge, bar, time-series chart, table, image, button, toggle, slider, select. Charts reduce history to one min and max per pixel column.
+- **Labels.** Labels are a renderer pass: instanced glyph quads from a coverage atlas at device pixel size, anchored to nodes, depth-tested or always on top. A screen-space grid drops overlapping labels by priority.
+- **Input.** Hit order is screen UI, then world-space panels (ray hit mapped to panel coordinates), then the scene pick.
+- **Inspector.** A developer overlay (scene tree, properties, frame timings) uses egui behind a feature flag.
+
+## Data
+
+### Signal store
+
+A catalog gives each signal a dense u32 id and records path, type, unit, source and expected period. The store keeps the latest value of every signal as struct-of-arrays columns: value, time, quality, change epoch. Adapters and API connections write into single-producer queues. The frame loop drains them into the table and a dirty list. History is a ring buffer that exists only for signals a chart or recorder subscribes to. Derived signals form a dependency graph that re-evaluates when an input changes.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Unknown
+  Unknown --> Good: first sample
+  Good --> Uncertain: source reports uncertain
+  Good --> Bad: source reports bad
+  Good --> Stale: no sample inside the expected period
+  Uncertain --> Good: good sample
+  Bad --> Good: good sample
+  Stale --> Good: new sample
+```
+
+### Bindings
+
+A binding has four parts.
+
+| Part | Examples |
+|---|---|
+| Selector | Node paths, tags, a query on the property table |
+| Source | A signal path, or a template such as `line1/{part.asset_id}/temp` resolved per selected part |
+| Mapping | Thresholds, value map, color scale, linear scale, text format |
+| Target | Color, visibility, ghost, transform, label text, chart series, gauge value, alarm state |
+
+Bindings resolve to (signal id, instance or UI node) pairs at load. They are stored grouped by mapping kind and target kind. Each frame one kernel per group walks the dirty signals and writes instance-state ranges or UI node values. An expression (CEL) defines a derived signal, so it runs once per source change and not once per bound part.
+
+### Events
+
+UI and scene interactions (click, hover, selection, widget action, camera move, alarm acknowledge) enter an event bus. Each sink has a bounded queue with a policy per event type: keep the latest for hover and camera, drop the oldest and count for the rest. Sinks are WebSocket subscriptions, webhooks and MQTT publishes. Event bodies use CloudEvents 1.0 attribute names.
+
+### API
+
+The control plane is REST with JSON, described by an OpenAPI document. The scene file is the same document model saved to disk.
+
+| Resource | Purpose |
+|---|---|
+| `/v1/scene` | Read or replace the whole scene document |
+| `/v1/assets/{id}` | Add, replace or remove models, point clouds, splats |
+| `/v1/nodes/{path}` | Transform, visibility, tags |
+| `/v1/signals` | Catalog. `POST /v1/signals:write` accepts low-rate JSON samples |
+| `/v1/bindings/{id}`, `/v1/ui/{id}`, `/v1/sim/{id}` | Bindings, panels and widgets, solver instances |
+| `/v1/sinks/{id}` | Event sinks |
+| `/v1/commands` | Write-back allow list and requests |
+| `/v1/stream` | WebSocket upgrade for the data plane |
+
+The data plane is one WebSocket per client.
+
+| Frame | Encoding | Content |
+|---|---|---|
+| Control | Text, JSON | `hello` with the auth token, `subscribe` with a signal filter and maximum rate, `catalog`, `credit`, `command`, `error` |
+| Signal batch | Binary: 1-byte opcode, u32 stream id, Arrow IPC message | Columns `signal_id: u32`, `time_ns: i64`, `quality: u8` and one value column per type |
+| Event | Text, JSON | `id`, `source`, `type`, `time`, `data` |
+
+Signals reach the store three ways, by rising rate: an MQTT topic rule, `POST /v1/signals:write`, and WebSocket batches. The sender conflates samples to the subscription rate.
+
+### Adapters and commands
+
+Adapters implement one trait and run in the native runtime: MQTT 5 with JSON and Sparkplug B payloads, OPC UA client with monitored items, Modbus TCP polling. An adapter can also run as a separate process that pushes through the API.
+
+Adapters are read-only unless a command resource lists a writable signal with minimum, maximum, step and rate limit. A binding never writes.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Requested
+  Requested --> Rejected: not on the allow list, out of range or rate limited
+  Requested --> Expired: no confirmation in time
+  Requested --> Confirmed: user confirms in the UI
+  Confirmed --> Sent: adapter writes
+  Sent --> Verified: subscribed value reads back
+  Sent --> Failed: write error or read-back timeout
+  Verified --> [*]
+  Rejected --> [*]
+  Expired --> [*]
+  Failed --> [*]
+```
+
+## Simulation
+
+`dt-sim` is a set of fields and a scheduler that steps solvers at a fixed rate. It is not a general physics engine.
+
+```mermaid
+flowchart LR
+  S["Signals in"] --> P["Solver parameters"]
+  G["Scene geometry"] --> B["Obstacle voxel and distance-field bake"]
+  P --> ST["Solver step, fixed dt"]
+  B --> ST
+  X["Imported or external fields"] --> F["Fields"]
+  ST --> F
+  F --> D["Display: color map, slice, particles, surface, volume"]
+  F --> PR["Probes"]
+  PR --> O["Signals out"]
+```
+
+- **Field.** Element type (scalar, vec2, vec3), storage (2D grid, dense 3D grid, particles, per-vertex attribute on scene geometry), time (static, sampled sequence, live), provenance (procedural, solver, imported, external model) and unit. Every display of a field shows its provenance and unit.
+- **Solvers.** Particle advection through any vector field. Wind as uniform flow plus curl noise deflected by the obstacle distance field, with a mass-consistent projection that re-solves when a bound signal changes. Shallow water by the virtual-pipes method. Rigid bodies through rapier3d for parts tagged in the scene file. Signal-driven machinery is kinematic.
+- **Scheduler.** Fixed dt with an accumulator, capped sub-steps, a rate per solver, pause, single-step and time scale. Solvers share a per-frame time budget and skip steps when over it.
+- **Coupling.** Bound signals fill a parameter block before each step. Probe points are sampled on the GPU, read back asynchronously and published as signals stamped with simulation time.
+
+```rust
+trait Solver {
+    fn describe(&self) -> SolverDesc; // parameters, input fields, output fields, probes
+    fn step(&mut self, ctx: &mut StepCtx, dt: f32);
+    fn checkpoint(&self) -> Vec<u8>;
+    fn restore(&mut self, bytes: &[u8]);
+}
+```
+
+Three adapters implement the trait: GPU (compute passes in WGSL), CPU (rapier3d or user Rust) and external (a process that reads parameters and writes field chunks through the API).
+
+## Platform differences
+
+| | Native | Browser |
+|---|---|---|
+| GPU API | Vulkan, Metal, DX12 through wgpu | WebGPU, no WebGL2 fallback |
+| Threads | Window thread, async I/O runtime, worker pool for decode | One wasm32 thread plus Web Workers for decode |
+| Memory | Host RAM | 4 GiB wasm32 limit, pools sized below it |
+| Asset access | Files and HTTP | HTTP range requests |
+| CAD sources | Converted through `dt-convert`, cached | Packs and glTF only |
+| Signals | Adapters and API server | WebSocket client of a runtime |
+| Field import | VTK, Zarr, OpenVDB, FMI co-simulation | VTK and Zarr; other sources as chunks served by the runtime |
+
+## Extension points
+
+| Trait | Adds |
+|---|---|
+| `Adapter` | A signal source or sink protocol |
+| `Mapping` | A binding kernel |
+| `Widget` | A UI node type |
+| `Solver` | A simulation solver |
+| `AssetLoader` | A runtime asset format |
+| `EventSink` | An event destination |
+
+## API shape
+
+Both forms build the same scene document. Names are illustrative.
+
+```rust
+let mut app = dt::App::new();
+
+app.scene().add_asset("line", "assets/line1.step")?;
+app.signals().add_source(Mqtt::new("mqtt://broker:1883").topics(["line1/#"]));
+
+app.scene().bind(
+    Binding::select(Selector::tag("motor"))
+        .source("line1/{part.asset_id}/temp")
+        .map(Mapping::thresholds([(60.0, GREEN), (80.0, AMBER)], RED))
+        .target(Target::Color),
+);
+
+app.on::<PartClicked>(|event, ctx| ctx.events().emit(event));
+app.run()
+```
+
+```json
+{
+  "assets": { "line": { "src": "assets/line1.step" } },
+  "sources": [{ "kind": "mqtt", "url": "mqtt://broker:1883", "topics": ["line1/#"] }],
+  "bindings": [{
+    "select": { "tag": "motor" },
+    "source": "line1/{part.asset_id}/temp",
+    "map": { "thresholds": [[60, "#77AC30"], [80, "#EDB120"]], "else": "#A2142F" },
+    "target": "color"
+  }],
+  "ui": [{ "panel": "motor-temps", "anchor": "top-right", "children": [
+    { "chart": { "series": "line1/*/temp", "window_s": 300 } }
+  ]}],
+  "sim": [{ "solver": "wind", "domain": "hall-a", "params": { "speed": { "signal": "weather/wind_speed" } } }],
+  "sinks": [{ "kind": "webhook", "url": "https://example.invalid/events", "types": ["dt.part.click"] }]
+}
+```
