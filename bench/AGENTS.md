@@ -9,6 +9,8 @@ G1 gate benchmarks: the GPU-driven cluster prototype against a Bevy baseline on 
   - Shared shader code: `common.wgsl` (types), `select.wgsl` (instance selection), `shade.wgsl` (full-screen pass, lighting).
 - `bench-bevy`: stock Bevy 0.20.1 on the same scene (Z-up rotated to Y-up), 16 shared `StandardMaterial`s, one directional light without shadows, MSAA and tonemapping off. `--occlusion` adds Bevy's depth prepass and two-phase occlusion culling. GPU times come from `RenderDiagnosticsPlugin` spans; `total` sums the top-level spans.
 - Reports go to `bench/results/<bench>-<parts>.json`; screenshots to `bench/results/<bench>-<parts>/<view>.png`. Both are git-ignored.
+- Browser builds (wasm32, WebGPU): `make g1-web-cluster` and `make g1-web-bevy` (same `PARTS`/`ARGS`) build into `target/web`, export the scene file for bench-cluster (`--export-scene`), and run `g1-serve` (bin in g1-common), which opens Chromium and collects `<bench>-web-<parts>.json` and screenshots by POST. Page code reports through `g1_common::web`. Frames run from `ControlFlow::Poll`, not requestAnimationFrame (capped at the display rate). Compare browser runs on `synced_frame_ms`.
+- `wasm-bindgen` in `Cargo.toml` is pinned to the CLI version built in `flake.nix`; change both together.
 - Method and results: `docs/bench-g1.md`.
 - `make g1-cluster PARTS=n`, `make g1-looped PARTS=n` and `make g1-bevy PARTS=n` run one benchmark; `make g1-summary` prints the table.
 - Counters `work_overflow` and `cluster_overflow` (cluster mode) must be 0; a non-zero value means dropped geometry and an invalid run.

@@ -119,8 +119,75 @@ Bevy passes at 1M parts, ms:
 - Cluster padding: the overview draws 4.12M triangle slots for 1.57M real triangles (2.6x). Coarse LODs of the generated meshes give clusters far below 16 triangles.
 - The cluster cull (instance plus cluster pass) is the largest cluster cost at 1M parts: 1.9 to 2.5 ms.
 
+## Browser runs: Chromium (WebGPU on Vulkan), Radeon 780M
+
+Both benchmarks build for wasm32 and run in the flake's Chromium. `g1-serve` serves `target/web`, opens the page with a separate profile, and receives the report and screenshots by POST.
+
+```mermaid
+sequenceDiagram
+  participant M as make g1-web-*
+  participant S as g1-serve
+  participant B as Chromium page (wasm)
+  M->>M: build wasm, wasm-bindgen; bench-cluster --export-scene
+  M->>S: start with --open page?args=...
+  S->>B: launch dt-browser with bench flags
+  B->>S: GET page, wasm, scene file
+  B->>S: POST /log, /results/<report and PNGs>
+  B->>S: POST /done
+  S->>B: close browser, exit
+```
+
+- bench-cluster loads the scene prepared natively (meshoptimizer does not build for wasm32). Bevy generates the scene in wasm.
+- Chrome caps requestAnimationFrame at the display rate, also with `--disable-gpu-vsync --disable-frame-rate-limit` and under X11. Both benchmarks therefore run frames from `ControlFlow::Poll` (Bevy: `UpdateMode::reactive(0)`). bench-cluster keeps at most 2 frames in flight; Bevy has no such limit.
+- `synced_frame_ms`: time between the GPU finishing the work submitted before the first measured frame and the GPU finishing the last measured frame, divided by the frame count. It holds when the CPU runs ahead of the GPU. Bevy exposes no pass timestamps on WebGPU, so this and `frame_ms` are its only metrics.
+- `frame_ms` in the browser has 0.1 ms resolution (`performance.now` without cross-origin isolation).
+- Screenshots match native: bench-cluster pixel-identical, Bevy visually the same.
+
+```sh
+make g1-web-cluster PARTS=1000000 ARGS="--frames 120 --warmup 60"
+make g1-web-cluster PARTS=1000000 ARGS="--frames 120 --warmup 60 --draw looped"
+make g1-web-bevy PARTS=1000000 ARGS="--frames 120 --warmup 60"
+make g1-web-bevy PARTS=1000000 ARGS="--frames 120 --warmup 60 --occlusion"
+```
+
+Times in ms, p50 except `synced`. GPU total is the sum of pass timestamps (bench-cluster only).
+
+| parts | view | cluster synced | looped synced | Bevy synced | Bevy + occlusion synced | cluster frame | looped frame | Bevy frame | Bevy + occlusion frame | cluster GPU | looped GPU |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | overview | 1.91 | 1.97 | 4.53 | 5.30 | 1.20 | 1.50 | 4.50 | 5.20 | 0.75 | 0.76 |
+| 10,000 | aisle | 1.97 | 2.00 | 4.28 | 5.05 | 2.70 | 2.60 | 4.30 | 5.00 | 1.04 | 1.03 |
+| 10,000 | closeup | 2.04 | 2.17 | 4.20 | 4.82 | 2.90 | 2.90 | 4.10 | 4.60 | 1.21 | 1.32 |
+| 10,000 | mezzanine | 1.74 | 2.06 | 4.24 | 4.92 | 1.50 | 1.40 | 4.30 | 4.90 | 0.79 | 0.81 |
+| 10,000 | flythrough | 1.84 | 1.95 | 4.26 | 5.10 | 2.80 | 1.80 | 4.20 | 4.90 | 0.93 | 0.93 |
+| 100,000 | overview | 2.48 | 2.41 | 11.6 | 12.4 | 3.00 | 3.00 | 11.3 | 12.2 | 1.42 | 1.30 |
+| 100,000 | aisle | 2.73 | 2.64 | 9.46 | 10.5 | 3.00 | 3.10 | 8.90 | 9.90 | 1.70 | 1.64 |
+| 100,000 | closeup | 2.60 | 2.81 | 9.02 | 9.74 | 3.00 | 3.10 | 8.20 | 8.80 | 1.59 | 1.75 |
+| 100,000 | mezzanine | 2.51 | 2.55 | 11.3 | 12.7 | 3.00 | 3.10 | 9.00 | 9.90 | 1.66 | 1.68 |
+| 100,000 | flythrough | 2.54 | 2.56 | 13.5 | 14.6 | 3.00 | 3.10 | 10.1 | 10.9 | 1.58 | 1.56 |
+| 1,000,000 | overview | 7.46 | 5.98 | 79.0 | 84.5 | 7.10 | 5.90 | 76.2 | 80.7 | 5.49 | 4.47 |
+| 1,000,000 | aisle | 5.80 | 5.73 | 71.4 | 75.0 | 5.60 | 5.60 | 50.3 | 51.9 | 4.33 | 4.19 |
+| 1,000,000 | closeup | 5.72 | 6.05 | 52.1 | 55.0 | 5.40 | 5.70 | 47.0 | 48.2 | 4.11 | 4.36 |
+| 1,000,000 | mezzanine | 6.06 | 6.05 | 186.6 | 199.0 | 5.80 | 5.80 | 49.8 | 51.3 | 4.41 | 4.41 |
+| 1,000,000 | flythrough | 6.53 | 6.28 | 227.6 | 254.2 | 6.10 | 5.70 | 59.1 | 65.5 | 4.30 | 4.25 |
+
+Bevy synced values for 1M mezzanine and flythrough (187 to 254 ms) are inflated by the GPU backlog of earlier views: Bevy runs ahead of the GPU without a limit, and the queued work slows later frames. Run alone (`--views mezzanine`), mezzanine measures 51 ms synced and 50 ms frame. Use the frame column for Bevy at 1M.
+
+Choice 3 in the browser at 1M parts with 3,111 meshes (`--variety 512`, 9,185 LOD draws):
+
+| view | geometry cluster | geometry looped | GPU total cluster | GPU total looped | synced cluster | synced looped |
+|---|---:|---:|---:|---:|---:|---:|
+| overview | 3.39 | 2.19 | 7.04 | 5.30 | 8.89 | 7.13 |
+| aisle | 1.98 | 1.75 | 4.69 | 4.80 | 6.27 | 6.59 |
+| closeup | 1.76 | 2.39 | 4.34 | 5.50 | 5.97 | 7.26 |
+| mezzanine | 2.55 | 2.63 | 5.25 | 5.73 | 7.18 | 7.96 |
+| flythrough | 2.38 | 2.26 | 5.26 | 5.37 | 7.55 | 7.50 |
+
+Browser findings:
+
+- Choice 1: Bevy holds 16.6 ms in Chrome at 10k parts (4.1 to 5.3 ms) and 100k parts (8.2 to 14.6 ms), but not at 1M (47 to 81 ms frame time in every view). Occlusion culling is slower in every row. The cluster prototype holds 5.7 to 7.5 ms at 1M.
+- For the cluster prototype Chrome adds about 1.2 ms per frame over native at 10k parts (synced 1.7 to 2.0 ms against native frame 0.5 to 1.0 ms) and 1 to 1.5 ms at 1M parts.
+- Choice 3 in Chrome follows native: with 153 meshes at 1M parts, looped is equal or faster except in closeup; with 3,111 meshes clusters win in aisle, closeup and mezzanine, looped wins the overview. Per-draw cost in Chrome is not larger than in native Vulkan at 9,185 draws.
+
 ## Not measured yet
 
-- Looped mode in Chrome. Dawn validates indirect draw arguments, and per-draw cost there can differ from native Vulkan.
-- Chrome (WebGPU) runs of both benchmarks. Choice 1 reverses if Bevy holds 16.6 ms on this scene in Chrome.
 - The RTX 3060 reference machine.
