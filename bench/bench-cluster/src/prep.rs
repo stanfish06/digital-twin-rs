@@ -54,6 +54,15 @@ pub struct GpuCluster {
     pub class: u32,
 }
 
+/// Indexed draw range of one LOD in `GpuScene::indices`, for the looped draw mode.
+#[derive(Clone, Copy, Debug)]
+pub struct LodRange {
+    pub first_index: u32,
+    pub index_count: u32,
+    /// Offset of the mesh's first vertex in `positions`; indices are mesh-local.
+    pub base_vertex: i32,
+}
+
 #[derive(Clone, Debug)]
 pub struct PrepOptions {
     /// Maximum LOD levels per mesh, including LOD 0.
@@ -84,6 +93,10 @@ pub struct GpuScene {
     pub meshes: Vec<GpuMesh>,
     pub instances: Vec<GpuInstance>,
     pub palette: [[f32; 4]; 16],
+    /// Mesh-local triangle indices of every LOD (looped mode).
+    pub indices: Vec<u32>,
+    /// Draw range of each LOD in `indices`, parallel to `lods`.
+    pub lod_ranges: Vec<LodRange>,
 }
 
 impl GpuScene {
@@ -214,6 +227,12 @@ pub fn build(scene: &Scene, opts: &PrepOptions) -> GpuScene {
                     class: class_of(tri_count),
                 });
             }
+            g.lod_ranges.push(LodRange {
+                first_index: g.indices.len() as u32,
+                index_count: lod_indices.len() as u32,
+                base_vertex: base as i32,
+            });
+            g.indices.extend_from_slice(lod_indices);
             g.lods.push(GpuLod {
                 cluster_offset,
                 cluster_count: g.clusters.len() as u32 - cluster_offset,
@@ -269,6 +288,18 @@ mod tests {
                 lods.windows(2)
                     .all(|w| w[1].triangle_count < w[0].triangle_count && w[1].error >= w[0].error)
             );
+            let ranges = &g.lod_ranges[m.lod_offset as usize..][..m.lod_count as usize];
+            for (lod, r) in lods.iter().zip(ranges) {
+                assert_eq!(r.index_count, lod.triangle_count * 3);
+                assert_eq!(r.base_vertex, ranges[0].base_vertex);
+            }
+            // Every LOD indexes into LOD 0's vertices (simplification keeps the welded vertex set).
+            let lod0 = &g.indices[ranges[0].first_index as usize..][..ranges[0].index_count as usize];
+            let verts = lod0.iter().max().map_or(0, |&i| i + 1);
+            for r in ranges {
+                let idx = &g.indices[r.first_index as usize..][..r.index_count as usize];
+                assert!(idx.iter().all(|&i| i < verts));
+            }
             for lod in lods {
                 let clusters = &g.clusters[lod.cluster_offset as usize..][..lod.cluster_count as usize];
                 let sum: u32 = clusters.iter().map(|c| c.triangle_count).sum();

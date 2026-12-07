@@ -1,5 +1,6 @@
-//! G1 prototype benchmark: renders the generated factory with the GPU-driven cluster renderer,
-//! walks the benchmark views and writes a JSON report.
+//! G1 prototype benchmark: renders the generated factory with the GPU-driven renderer
+//! (`--draw clusters`, or the looped-indirect comparator with `--draw looped`), walks the
+//! benchmark views and writes a JSON report.
 
 mod prep;
 mod render;
@@ -9,7 +10,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use dt_scenegen::factory;
 use g1_common::{BenchArgs, Report, ViewRunner};
-use render::{Renderer, Settings};
+use render::{DrawMode, Renderer, Settings};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,8 +20,6 @@ use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
-
-const BENCH: &str = "cluster";
 
 #[derive(Parser, Clone)]
 #[command(about = "G1 cluster-draw prototype benchmark")]
@@ -36,6 +35,19 @@ struct Args {
     /// Request the adapter's limits instead of the WebGPU defaults.
     #[arg(long)]
     native_limits: bool,
+    /// Draw scheme: cluster size-class draws, or one indexed draw per mesh LOD (choice 3 comparator).
+    #[arg(long, value_enum, default_value_t = DrawMode::Clusters)]
+    draw: DrawMode,
+}
+
+impl Args {
+    /// Report name: "cluster", or "looped" with `--draw looped`.
+    fn bench(&self) -> &'static str {
+        match self.draw {
+            DrawMode::Clusters => "cluster",
+            DrawMode::Looped => "looped",
+        }
+    }
 }
 
 struct Gpu {
@@ -64,7 +76,7 @@ impl App {
         let window = Arc::new(
             event_loop.create_window(
                 Window::default_attributes()
-                    .with_title("G1 cluster prototype")
+                    .with_title(format!("G1 {} prototype", self.args.bench()))
                     .with_inner_size(PhysicalSize::new(a.width, a.height))
                     .with_resizable(false),
             )?,
@@ -82,7 +94,11 @@ impl App {
         .context("no GPU adapter")?;
         let info = adapter.get_info();
         log::info!("adapter: {} ({:?}, {})", info.name, info.backend, info.driver_info);
-        let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        let needed = self.args.draw.features();
+        if !adapter.features().contains(needed) {
+            anyhow::bail!("adapter lacks {:?}, required by --draw {:?}", needed, self.args.draw);
+        }
+        let features = (adapter.features() & wgpu::Features::TIMESTAMP_QUERY) | needed;
         let limits = if self.args.native_limits {
             adapter.limits()
         } else {
@@ -142,15 +158,15 @@ impl App {
             &device,
             &queue,
             &scene,
+            self.args.draw,
             view_format,
             (config.width, config.height),
             settings,
         );
         log::info!(
-            "upload {:.0} ms; work capacity {}, cluster capacity {:?}",
+            "upload {:.0} ms; {}",
             t.elapsed().as_secs_f64() * 1e3,
-            renderer.caps.work,
-            renderer.caps.bucket_cap
+            renderer.describe()
         );
         Ok(Gpu {
             surface,
@@ -211,26 +227,31 @@ impl App {
         }
         if read_counters {
             let c = gpu.renderer.read_counters(&gpu.device);
-            let slots: u64 = c
-                .clusters
-                .iter()
-                .zip(prep::CLASS_TRIS)
-                .map(|(&n, t)| n as u64 * t as u64)
-                .sum();
             let set = |runner: &mut ViewRunner, k: &str, v: f64| runner.set_counter(plan.view, k, v);
             set(runner, "visible_instances", c.visible_instances as f64);
-            set(runner, "work_items", c.work_items as f64);
-            for (k, n) in c.clusters.iter().enumerate() {
-                set(runner, &format!("clusters_class{}", prep::CLASS_TRIS[k]), *n as f64);
-            }
-            set(runner, "clusters_total", c.clusters.iter().sum::<u32>() as f64);
             set(runner, "lod_triangles", c.lod_triangles as f64);
-            set(runner, "triangle_slots", slots as f64);
-            set(runner, "work_overflow", c.work_overflow as f64);
-            set(runner, "cluster_overflow", c.cluster_overflow as f64);
+            match self.args.draw {
+                DrawMode::Clusters => {
+                    let slots: u64 = c
+                        .clusters
+                        .iter()
+                        .zip(prep::CLASS_TRIS)
+                        .map(|(&n, t)| n as u64 * t as u64)
+                        .sum();
+                    set(runner, "work_items", c.work_items as f64);
+                    for (k, n) in c.clusters.iter().enumerate() {
+                        set(runner, &format!("clusters_class{}", prep::CLASS_TRIS[k]), *n as f64);
+                    }
+                    set(runner, "clusters_total", c.clusters.iter().sum::<u32>() as f64);
+                    set(runner, "triangle_slots", slots as f64);
+                    set(runner, "work_overflow", c.work_overflow as f64);
+                    set(runner, "cluster_overflow", c.cluster_overflow as f64);
+                }
+                DrawMode::Looped => set(runner, "nonempty_draws", c.nonempty_draws as f64),
+            }
         }
         if let Some(cap) = capture {
-            let dir = self.args.common.report_path(BENCH).with_extension("");
+            let dir = self.args.common.report_path(self.args.bench()).with_extension("");
             let path = dir.join(format!("{}.png", runner.view_name(plan.view)));
             cap.save(&gpu.device, gpu.config.format, &path)?;
             runner.set_screenshot(plan.view, path.display().to_string());
@@ -247,7 +268,7 @@ impl App {
         report.width = gpu.config.width;
         report.height = gpu.config.height;
         report.views = self.runner.take().context("runner missing")?.into_results();
-        let path = self.args.common.report_path(BENCH);
+        let path = self.args.common.report_path(self.args.bench());
         report.write(&path)?;
         Ok(path)
     }
@@ -402,6 +423,7 @@ fn main() -> Result<()> {
         ("lod_px", args.lod_px.to_string()),
         ("min_px", args.min_px.to_string()),
         ("native_limits", args.native_limits.to_string()),
+        ("draw", format!("{:?}", args.draw).to_lowercase()),
         ("vsync", args.common.vsync.to_string()),
         ("seed", args.common.seed.to_string()),
         ("variety", args.common.variety.to_string()),
@@ -413,7 +435,7 @@ fn main() -> Result<()> {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     let meta = Report {
-        bench: BENCH.into(),
+        bench: args.bench().into(),
         parts: scene.instances.len(),
         unique_meshes: scene.meshes.len(),
         instanced_triangles: scene.instanced_triangles(),

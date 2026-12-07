@@ -41,6 +41,10 @@ scene: ## Print statistics of the generated factory scene (PARTS=...)
 g1-cluster: ## G1 cluster prototype benchmark with screenshots (PARTS=..., ARGS=...)
 	$(CARGO) run --release -p bench-cluster -- --parts $(PARTS) --screenshots $(ARGS)
 
+.PHONY: g1-looped
+g1-looped: ## G1 looped-indirect comparator (bench-cluster --draw looped) with screenshots (PARTS=..., ARGS=...)
+	$(CARGO) run --release -p bench-cluster -- --parts $(PARTS) --screenshots --draw looped $(ARGS)
+
 .PHONY: g1-bevy
 g1-bevy: ## G1 Bevy baseline benchmark with screenshots (PARTS=..., ARGS=..., e.g. ARGS=--occlusion)
 	$(CARGO) run --release -p bench-bevy -- --parts $(PARTS) --screenshots $(ARGS)

@@ -51,6 +51,19 @@ struct Cluster {
     size_class: u32,
 }
 
+// Per-frame counters, cleared before the cull pass. Byte layout matches `Counters` in render.rs.
+struct Control {
+    work_count: atomic<u32>,
+    bucket_count: array<atomic<u32>, 4>,
+    visible_instances: atomic<u32>,
+    work_overflow: atomic<u32>,
+    bucket_overflow: atomic<u32>,
+    lod_triangles: atomic<u32>,
+    // Clusters: x workgroups of the cluster dispatch. Looped: draws with at least one instance.
+    aux: u32,
+    pad: array<u32, 6>,
+}
+
 fn xform(i: Instance, p: vec3<f32>) -> vec3<f32> {
     let q = vec4<f32>(p, 1.0);
     return vec3<f32>(dot(i.r0, q), dot(i.r1, q), dot(i.r2, q));

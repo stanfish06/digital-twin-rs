@@ -15,32 +15,11 @@
 // writable storage and indirect source in the same dispatch.
 @group(1) @binding(0) var<storage, read_write> args: Args;
 
-struct Control {
-    work_count: atomic<u32>,
-    bucket_count: array<atomic<u32>, 4>,
-    visible_instances: atomic<u32>,
-    work_overflow: atomic<u32>,
-    bucket_overflow: atomic<u32>,
-    lod_triangles: atomic<u32>,
-    cluster_groups_x: u32,
-    pad: array<u32, 6>,
-}
-
 struct Args {
     // dispatch_workgroups_indirect arguments for cull_clusters.
     dispatch: array<u32, 4>,
     // Four DrawIndirectArgs, one per size class.
     draws: array<u32, 16>,
-}
-
-fn sphere_visible(c: vec3<f32>, r: f32) -> bool {
-    for (var k = 0u; k < 5u; k = k + 1u) {
-        let p = camera.planes[k];
-        if (dot(p.xyz, c) + p.w < -r) {
-            return false;
-        }
-    }
-    return true;
 }
 
 var<workgroup> wg_work: atomic<u32>;
@@ -55,30 +34,14 @@ fn cull_instances(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
     var first = 0u;
     var local = 0u;
     if (i < camera.counts.x) {
-        let inst = instances[i];
-        let mesh = meshes[inst.mesh];
-        let c = xform(inst, mesh.sphere.xyz);
-        let r = mesh.sphere.w * max_scale(inst);
-        if (sphere_visible(c, r)) {
-            let dist = max(distance(c, camera.eye.xyz) - r, 0.01);
-            let px_per_m = camera.eye.w / dist;
-            // Small-part culling: drop parts below the minimum projected size.
-            if (2.0 * r * px_per_m >= camera.params.w) {
-                // Coarsest LOD whose error stays under the pixel tolerance.
-                var lod_i = 0u;
-                for (var k = mesh.lod_count - 1u; k > 0u; k = k - 1u) {
-                    if (lods[mesh.lod_offset + k].error * px_per_m <= camera.params.z) {
-                        lod_i = k;
-                        break;
-                    }
-                }
-                let lod = lods[mesh.lod_offset + lod_i];
-                n = lod.cluster_count;
-                first = lod.cluster_offset;
-                local = atomicAdd(&wg_work, n);
-                atomicAdd(&wg_visible, 1u);
-                atomicAdd(&wg_tris, lod.triangle_count);
-            }
+        let l = select_lod(instances[i]);
+        if (l >= 0) {
+            let lod = lods[u32(l)];
+            n = lod.cluster_count;
+            first = lod.cluster_offset;
+            local = atomicAdd(&wg_work, n);
+            atomicAdd(&wg_visible, 1u);
+            atomicAdd(&wg_tris, lod.triangle_count);
         }
     }
     workgroupBarrier();
@@ -108,7 +71,7 @@ fn prepare_cluster_dispatch() {
     if (x > 0u) {
         y = (groups + x - 1u) / x;
     }
-    control.cluster_groups_x = x;
+    control.aux = x;
     args.dispatch = array<u32, 4>(x, y, 1u, 0u);
 }
 
@@ -117,7 +80,7 @@ var<workgroup> wg_bucket_base: array<u32, 4>;
 
 @compute @workgroup_size(64)
 fn cull_clusters(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    let idx = (wid.y * control.cluster_groups_x + wid.x) * 64u + lid;
+    let idx = (wid.y * control.aux + wid.x) * 64u + lid;
     let n = min(atomicLoad(&control.work_count), camera.counts.z);
     var size_class = 4u;
     var local = 0u;

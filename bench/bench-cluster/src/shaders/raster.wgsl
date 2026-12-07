@@ -1,4 +1,4 @@
-// Geometry pass: one instanced draw per size class. Each instance is one visible cluster;
+// Cluster mode. Geometry pass: one instanced draw per size class. Each instance is one visible cluster;
 // vertices are pulled from storage buffers. Writes (cluster entry + 1, triangle) per pixel.
 // Shade pass: reads that visibility buffer and lights the triangle with its face normal.
 
@@ -53,20 +53,11 @@ fn fs_geometry(in: VsOut) -> @location(0) vec2<u32> {
     return in.ids;
 }
 
-@group(2) @binding(0) var vis_tex: texture_2d<u32>;
-
-@vertex
-fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
-    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
-}
-
 @fragment
 fn fs_shade(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let ids = textureLoad(vis_tex, vec2<i32>(frag.xy), 0).xy;
     if (ids.x == 0u) {
-        let t = frag.y / camera.params.y;
-        return vec4<f32>(mix(vec3<f32>(0.55, 0.62, 0.70), vec3<f32>(0.16, 0.17, 0.19), t), 1.0);
+        return background(frag.y);
     }
     let item = visible[ids.x - 1u];
     let inst = instances[item.x];
@@ -79,8 +70,5 @@ fn fs_shade(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (dot(n, camera.eye.xyz - p0) < 0.0) {
         n = -n;
     }
-    let base = camera.palette[inst.color & 15u].rgb;
-    let key = max(dot(n, camera.light.xyz), 0.0);
-    let sky = 0.5 + 0.5 * n.z;
-    return vec4<f32>(base * (0.12 + 0.28 * sky + 0.7 * key), 1.0);
+    return lit(inst.color, n);
 }

@@ -1,0 +1,37 @@
+// Instance selection shared by both draw modes: frustum test, small-part cull and LOD pick.
+// The including module declares the `camera`, `meshes` and `lods` bindings.
+
+fn sphere_visible(c: vec3<f32>, r: f32) -> bool {
+    for (var k = 0u; k < 5u; k = k + 1u) {
+        let p = camera.planes[k];
+        if (dot(p.xyz, c) + p.w < -r) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Global LOD index to draw the instance at, or -1 when the part is culled.
+fn select_lod(inst: Instance) -> i32 {
+    let mesh = meshes[inst.mesh];
+    let c = xform(inst, mesh.sphere.xyz);
+    let r = mesh.sphere.w * max_scale(inst);
+    if (!sphere_visible(c, r)) {
+        return -1;
+    }
+    let dist = max(distance(c, camera.eye.xyz) - r, 0.01);
+    let px_per_m = camera.eye.w / dist;
+    // Small-part culling: drop parts below the minimum projected size.
+    if (2.0 * r * px_per_m < camera.params.w) {
+        return -1;
+    }
+    // Coarsest LOD whose error stays under the pixel tolerance.
+    var lod_i = 0u;
+    for (var k = mesh.lod_count - 1u; k > 0u; k = k - 1u) {
+        if (lods[mesh.lod_offset + k].error * px_per_m <= camera.params.z) {
+            lod_i = k;
+            break;
+        }
+    }
+    return i32(mesh.lod_offset + lod_i);
+}
