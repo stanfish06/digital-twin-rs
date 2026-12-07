@@ -4,6 +4,8 @@ CARGO := $(RUN) cargo
 
 # Scene size for single runs, e.g. `make scene PARTS=1000000`.
 PARTS ?= 100000
+# Extra benchmark flags, e.g. `make g1-cluster ARGS="--views aisle --frames 600"`.
+ARGS ?=
 
 .DEFAULT_GOAL := help
 
@@ -34,3 +36,11 @@ check: lint test ## Lint and test; run before each commit
 .PHONY: scene
 scene: ## Print statistics of the generated factory scene (PARTS=...)
 	$(CARGO) run -q --release -p dt-scenegen -- --parts $(PARTS)
+
+.PHONY: g1-cluster
+g1-cluster: ## G1 cluster prototype benchmark with screenshots (PARTS=..., ARGS=...)
+	$(CARGO) run --release -p bench-cluster -- --parts $(PARTS) --screenshots $(ARGS)
+
+.PHONY: g1-summary
+g1-summary: ## Print a Markdown table of all G1 reports in bench/results
+	$(CARGO) run -q --release -p g1-common --bin g1-summary

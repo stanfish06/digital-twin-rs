@@ -1,0 +1,22 @@
+[package]
+name = "bench-cluster"
+description = "G1 prototype: GPU-culled clusters drawn with one indirect draw per size class"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+dt-scenegen.workspace = true
+env_logger.workspace = true
+g1-common.workspace = true
+glam.workspace = true
+log.workspace = true
+meshopt.workspace = true
+png.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+winit.workspace = true

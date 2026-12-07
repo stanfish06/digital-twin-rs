@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dt-scenegen"]
+members = ["crates/dt-scenegen", "bench/g1-common", "bench/bench-cluster"]
 
 [workspace.package]
 edition = "2024"
@@ -22,6 +22,7 @@ png = "0.18"
 pollster = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+web-time = "1.1"
 wgpu = "30.0.2"
 winit = "0.30.13"
 
