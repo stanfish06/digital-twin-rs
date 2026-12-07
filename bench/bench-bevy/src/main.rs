@@ -26,7 +26,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const BENCH: &str = "bevy";
+/// Report name: "bevy", or "bevy-occl" with `--occlusion`.
+fn bench_name(args: &Args) -> &'static str {
+    if args.occlusion { "bevy-occl" } else { "bevy" }
+}
 
 #[derive(Parser, Clone)]
 #[command(about = "G1 Bevy baseline benchmark")]
@@ -202,7 +205,7 @@ fn setup(
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     let report = Report {
-        bench: BENCH.into(),
+        bench: bench_name(&args).into(),
         parts: scene.instances.len(),
         unique_meshes: scene.meshes.len(),
         instanced_triangles: scene.instanced_triangles(),
@@ -288,7 +291,7 @@ fn drive(
         }
         let runner = std::mem::replace(&mut bench.runner, ViewRunner::new(Vec::new(), &bench.args.common));
         report.views = runner.into_results();
-        let path = bench.args.common.report_path(BENCH);
+        let path = bench.args.common.report_path(bench_name(&bench.args));
         match report.write(&path) {
             Ok(()) => println!("report: {}", path.display()),
             Err(e) => {
@@ -312,7 +315,11 @@ fn drive(
         bench.runner.set_counter(plan.view, "cpu_visible_instances", n as f64);
     }
     if plan.capture {
-        let dir: PathBuf = bench.args.common.report_path(BENCH).with_extension("");
+        let dir: PathBuf = bench
+            .args
+            .common
+            .report_path(bench_name(&bench.args))
+            .with_extension("");
         let path = dir.join(format!("{}.png", bench.runner.view_name(plan.view)));
         if let Err(e) = std::fs::create_dir_all(&dir) {
             error!("creating {}: {e}", dir.display());
