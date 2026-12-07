@@ -1,0 +1,850 @@
+//! Factory layout: a hall (floor, columns, roof trusses) holding production lines in a grid.
+//! Each line has a conveyor, machines, robots, an overhead pipe rack, a cable tray, a safety
+//! fence and storage racks. Fasteners make up most of the part count, as in real CAD assemblies.
+
+use crate::geom::{MeshData, bend, block, cuboid, prism, tube};
+use crate::{Instance, Scene, View, color};
+use glam::{Affine3A, Quat, Vec3};
+use std::collections::HashMap;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+/// Line length along X, and grid pitch of lines in X and Y (meters).
+const LINE_LEN: f32 = 60.0;
+const PITCH_X: f32 = 72.0;
+const PITCH_Y: f32 = 16.0;
+
+#[derive(Clone, Debug)]
+pub struct FactoryParams {
+    /// Exact number of instances in the scene.
+    pub parts: usize,
+    pub seed: u64,
+    /// Multiplies the segment count of round parts. 1.0 matches coarse CAD tessellation.
+    pub detail: f32,
+    /// Dimension variants per part family. Each line draws one, so unique meshes grow with it.
+    pub variety: u32,
+}
+
+impl Default for FactoryParams {
+    fn default() -> Self {
+        Self {
+            parts: 100_000,
+            seed: 1,
+            detail: 1.0,
+            variety: 8,
+        }
+    }
+}
+
+struct Builder {
+    meshes: Vec<MeshData>,
+    by_name: HashMap<String, u32>,
+    instances: Vec<Instance>,
+    rng: fastrand::Rng,
+    detail: f32,
+    variety: u32,
+}
+
+fn at(p: Vec3) -> Affine3A {
+    Affine3A::from_translation(p)
+}
+
+fn at_rot(p: Vec3, r: Quat) -> Affine3A {
+    Affine3A::from_rotation_translation(r, p)
+}
+
+/// Rotation taking +Z to +X.
+fn z_to_x() -> Quat {
+    Quat::from_rotation_y(FRAC_PI_2)
+}
+
+/// Rotation taking +Z to +Y.
+fn z_to_y() -> Quat {
+    Quat::from_rotation_x(-FRAC_PI_2)
+}
+
+impl Builder {
+    fn seg(&self, base: u32) -> u32 {
+        ((base as f32 * self.detail).round() as u32).max(3)
+    }
+
+    /// Returns the library mesh called `name`, building it on first use.
+    fn mesh(&mut self, name: String, build: impl FnOnce(&Self) -> MeshData) -> u32 {
+        if let Some(&id) = self.by_name.get(&name) {
+            return id;
+        }
+        let mut m = build(self);
+        m.name.clone_from(&name);
+        let id = self.meshes.len() as u32;
+        self.meshes.push(m);
+        self.by_name.insert(name, id);
+        id
+    }
+
+    fn put(&mut self, mesh: u32, transform: Affine3A, color: u8) {
+        let part_id = self.instances.len() as u64;
+        self.instances.push(Instance {
+            transform,
+            mesh,
+            color,
+            part_id,
+        });
+    }
+
+    // ---- library parts -------------------------------------------------------------------
+
+    /// Hex bolt along -Z from the bearing face at z = 0; head above.
+    fn bolt(&mut self, d_mm: u32, len_mm: u32) -> u32 {
+        self.mesh(format!("bolt_m{d_mm}x{len_mm}"), |b| {
+            let d = d_mm as f32 / 1000.0;
+            let l = len_mm as f32 / 1000.0;
+            MeshData::default()
+                .with(&prism(0.9 * d, 0.65 * d, 6, false, true), Affine3A::IDENTITY)
+                .with(&prism(0.5 * d, l, b.seg(12), true, true), at(Vec3::Z * -l))
+        })
+    }
+
+    fn nut(&mut self, d_mm: u32) -> u32 {
+        self.mesh(format!("nut_m{d_mm}"), |_| {
+            let d = d_mm as f32 / 1000.0;
+            tube(0.9 * d, 0.5 * d, 0.8 * d, 6)
+        })
+    }
+
+    fn roller(&mut self, d_mm: u32, len_mm: u32) -> u32 {
+        self.mesh(format!("roller_d{d_mm}x{len_mm}"), |b| {
+            let r = d_mm as f32 / 2000.0;
+            let l = len_mm as f32 / 1000.0;
+            // Axis along Y, centered.
+            let rot = at_rot(Vec3::new(0.0, -l * 0.5, 0.0), z_to_y());
+            let axle = at_rot(Vec3::new(0.0, -l * 0.5 - 0.02, 0.0), z_to_y());
+            MeshData::default()
+                .with(&tube(r, r * 0.8, l, b.seg(24)), rot)
+                .with(&prism(r * 0.3, l + 0.04, b.seg(8), true, true), axle)
+        })
+    }
+
+    /// C-channel along +X starting at the origin, web in the XZ plane.
+    fn channel(&mut self, len_mm: u32, h_mm: u32) -> u32 {
+        self.mesh(format!("channel_{len_mm}x{h_mm}"), |_| {
+            let (l, h, t, f) = (len_mm as f32 / 1000.0, h_mm as f32 / 1000.0, 0.006, 0.05);
+            MeshData::default()
+                .with(&cuboid(Vec3::new(l, t, h)), at(Vec3::new(l * 0.5, 0.0, 0.0)))
+                .with(
+                    &cuboid(Vec3::new(l, f, t)),
+                    at(Vec3::new(l * 0.5, f * 0.5, h * 0.5 - t * 0.5)),
+                )
+                .with(
+                    &cuboid(Vec3::new(l, f, t)),
+                    at(Vec3::new(l * 0.5, f * 0.5, -h * 0.5 + t * 0.5)),
+                )
+        })
+    }
+
+    /// Square tube post standing on a base plate.
+    fn post(&mut self, w_mm: u32, h_mm: u32) -> u32 {
+        self.mesh(format!("post_{w_mm}x{h_mm}"), |_| {
+            let (w, h) = (w_mm as f32 / 1000.0, h_mm as f32 / 1000.0);
+            MeshData::default()
+                .with(&block(Vec3::new(w * 3.0, w * 3.0, 0.01)), Affine3A::IDENTITY)
+                .with(
+                    &prism(w * std::f32::consts::FRAC_1_SQRT_2, h, 4, false, true),
+                    at_rot(Vec3::ZERO, Quat::from_rotation_z(PI / 4.0)),
+                )
+        })
+    }
+
+    fn plate(&mut self, x_mm: u32, y_mm: u32, z_mm: u32) -> u32 {
+        self.mesh(format!("plate_{x_mm}x{y_mm}x{z_mm}"), |_| {
+            block(Vec3::new(x_mm as f32, y_mm as f32, z_mm as f32) / 1000.0)
+        })
+    }
+
+    /// Straight pipe along +X with a flange at each end.
+    fn pipe(&mut self, dn: u32, len_mm: u32) -> u32 {
+        self.mesh(format!("pipe_dn{dn}x{len_mm}"), |b| {
+            let (r, l) = (dn as f32 / 2000.0, len_mm as f32 / 1000.0);
+            MeshData::default().with(&tube(r, r * 0.9, l, b.seg(24)), at_rot(Vec3::ZERO, z_to_x()))
+        })
+    }
+
+    fn flange(&mut self, dn: u32) -> u32 {
+        self.mesh(format!("flange_dn{dn}"), |b| {
+            let r = dn as f32 / 2000.0;
+            tube(r * 1.9, r * 0.9, 0.02 + r * 0.1, b.seg(24))
+        })
+    }
+
+    fn elbow(&mut self, dn: u32) -> u32 {
+        self.mesh(format!("elbow_dn{dn}"), |b| {
+            let r = dn as f32 / 2000.0;
+            bend(r * 3.0, r, FRAC_PI_2, b.seg(8), b.seg(24))
+        })
+    }
+
+    fn motor(&mut self, frame: u32) -> u32 {
+        self.mesh(format!("motor_{frame}"), |b| {
+            let r = frame as f32 / 1000.0;
+            let l = r * 3.0;
+            let mut m = MeshData::default()
+                .with(&prism(r, l, b.seg(40), true, true), at_rot(Vec3::ZERO, z_to_x()))
+                .with(
+                    &prism(r * 0.95, l * 0.25, b.seg(40), true, true),
+                    at_rot(Vec3::new(-l * 0.25, 0.0, 0.0), z_to_x()),
+                )
+                .with(
+                    &prism(r * 0.2, l * 0.3, b.seg(16), true, true),
+                    at_rot(Vec3::new(l, 0.0, 0.0), z_to_x()),
+                )
+                .with(
+                    &cuboid(Vec3::new(r * 0.8, r * 0.8, r * 0.5)),
+                    at(Vec3::new(l * 0.5, 0.0, r * 1.1)),
+                )
+                .with(
+                    &cuboid(Vec3::new(l * 0.8, r * 2.2, r * 0.15)),
+                    at(Vec3::new(l * 0.5, 0.0, -r * 1.0)),
+                );
+            // Cooling fins along the housing.
+            let fins = (b.seg(12)).min(24);
+            for i in 0..fins {
+                let a = i as f32 / fins as f32 * TAU;
+                let fin = cuboid(Vec3::new(l * 0.9, r * 0.03, r * 0.15));
+                m.append(
+                    &fin,
+                    at_rot(
+                        Vec3::new(l * 0.5, a.cos() * r * 1.05, a.sin() * r * 1.05),
+                        Quat::from_rotation_x(a),
+                    ),
+                );
+            }
+            m
+        })
+    }
+
+    fn cabinet(&mut self, w_mm: u32, d_mm: u32, h_mm: u32) -> u32 {
+        self.mesh(format!("cabinet_{w_mm}x{d_mm}x{h_mm}"), |_| {
+            let s = Vec3::new(w_mm as f32, d_mm as f32, h_mm as f32) / 1000.0;
+            MeshData::default()
+                .with(&block(Vec3::new(s.x - 0.04, s.y - 0.04, 0.1)), Affine3A::IDENTITY)
+                .with(&block(s - Vec3::new(0.0, 0.0, 0.1)), at(Vec3::Z * 0.1))
+                .with(
+                    &cuboid(Vec3::new(s.x * 0.9, 0.02, s.z * 0.1)),
+                    at(Vec3::new(0.0, -s.y * 0.5, s.z * 0.9)),
+                )
+        })
+    }
+
+    fn handle(&mut self) -> u32 {
+        self.mesh("handle".into(), |b| {
+            MeshData::default()
+                .with(
+                    &prism(0.012, 0.18, b.seg(10), true, true),
+                    at(Vec3::new(0.0, -0.05, -0.09)),
+                )
+                .with(
+                    &prism(0.008, 0.05, b.seg(8), true, true),
+                    at_rot(Vec3::new(0.0, -0.05, 0.08), z_to_y()),
+                )
+                .with(
+                    &prism(0.008, 0.05, b.seg(8), true, true),
+                    at_rot(Vec3::new(0.0, -0.05, -0.08), z_to_y()),
+                )
+        })
+    }
+
+    fn robot_link(&mut self, len_mm: u32, r_mm: u32) -> u32 {
+        self.mesh(format!("robot_link_{len_mm}_{r_mm}"), |b| {
+            let (l, r) = (len_mm as f32 / 1000.0, r_mm as f32 / 1000.0);
+            MeshData::default()
+                .with(
+                    &prism(r, r * 2.2, b.seg(32), true, true),
+                    at_rot(Vec3::new(0.0, -r * 1.1, 0.0), z_to_y()),
+                )
+                .with(&cuboid(Vec3::new(r * 1.4, r * 1.6, l)), at(Vec3::Z * l * 0.5))
+                .with(
+                    &prism(r * 0.85, r * 2.0, b.seg(32), true, true),
+                    at_rot(Vec3::new(0.0, -r, l), z_to_y()),
+                )
+        })
+    }
+
+    fn robot_base(&mut self, r_mm: u32) -> u32 {
+        self.mesh(format!("robot_base_{r_mm}"), |b| {
+            let r = r_mm as f32 / 1000.0;
+            MeshData::default()
+                .with(&prism(r * 1.4, 0.04, b.seg(32), true, true), Affine3A::IDENTITY)
+                .with(&prism(r, r * 1.2, b.seg(40), true, true), at(Vec3::Z * 0.04))
+        })
+    }
+
+    fn crate_box(&mut self, size_mm: u32) -> u32 {
+        self.mesh(format!("crate_{size_mm}"), |_| {
+            let s = size_mm as f32 / 1000.0;
+            let mut m = block(Vec3::splat(s));
+            for z in [0.2, 0.8] {
+                m.append(&cuboid(Vec3::new(s * 1.02, s * 1.02, s * 0.06)), at(Vec3::Z * s * z));
+            }
+            m
+        })
+    }
+
+    fn pallet(&mut self) -> u32 {
+        self.mesh("pallet".into(), |_| {
+            let mut m = MeshData::default();
+            for y in [-0.5, 0.0, 0.5] {
+                m.append(&block(Vec3::new(1.2, 0.1, 0.1)), at(Vec3::new(0.0, y * 0.7, 0.0)));
+            }
+            for x in 0..7 {
+                m.append(
+                    &block(Vec3::new(0.1, 0.8, 0.022)),
+                    at(Vec3::new(-0.55 + x as f32 * 0.183, 0.0, 0.1)),
+                );
+            }
+            m
+        })
+    }
+
+    fn i_beam(&mut self, len_mm: u32, h_mm: u32) -> u32 {
+        self.mesh(format!("ibeam_{len_mm}x{h_mm}"), |_| {
+            let (l, h) = (len_mm as f32 / 1000.0, h_mm as f32 / 1000.0);
+            let (w, t) = (h * 0.5, h * 0.06);
+            MeshData::default()
+                .with(&block(Vec3::new(w, w, t)), Affine3A::IDENTITY)
+                .with(&block(Vec3::new(t, w, l - 2.0 * t)), at(Vec3::Z * t))
+                .with(&block(Vec3::new(w, w, t)), at(Vec3::Z * (l - t)))
+        })
+    }
+
+    // ---- assemblies ----------------------------------------------------------------------
+
+    /// Bolt circle of `n` bolts with radius `r` in the plane through `xf`.
+    fn bolt_circle(&mut self, xf: Affine3A, n: u32, r: f32, d_mm: u32, len_mm: u32) {
+        let bolt = self.bolt(d_mm, len_mm);
+        for i in 0..n {
+            let a = i as f32 / n as f32 * TAU;
+            self.put(
+                bolt,
+                xf * at(Vec3::new(a.cos() * r, a.sin() * r, 0.0)),
+                color::STEEL_DARK,
+            );
+        }
+    }
+
+    fn conveyor_segment(&mut self, o: Affine3A, len: f32, v: u32) {
+        let width = 0.8 + 0.05 * v as f32;
+        let rail = self.channel((len * 1000.0) as u32, 160 + 10 * v);
+        let leg = self.post(60, 760);
+        let roller = self.roller(60 + 5 * (v % 3), (width * 1000.0) as u32 - 20);
+        for side in [-1.0f32, 1.0] {
+            let mirror = if side > 0.0 {
+                Quat::from_rotation_z(PI)
+            } else {
+                Quat::IDENTITY
+            };
+            let pos = Vec3::new(if side > 0.0 { len } else { 0.0 }, side * width * 0.5, 0.85);
+            self.put(rail, o * at_rot(pos, mirror), color::BLUE);
+            for x in [0.1, len - 0.1] {
+                self.put(leg, o * at(Vec3::new(x, side * width * 0.5, 0.0)), color::STEEL);
+                self.bolt_circle(o * at(Vec3::new(x, side * width * 0.5, 0.01)), 4, 0.06, 10, 30);
+            }
+            // Rail-to-leg bolts.
+            let bolt = self.bolt(8, 20);
+            for x in [0.1, len - 0.1] {
+                for z in [0.8, 0.9] {
+                    let r = Quat::from_rotation_x(side * FRAC_PI_2);
+                    self.put(
+                        bolt,
+                        o * at_rot(Vec3::new(x, side * (width * 0.5 + 0.006), z), r),
+                        color::STEEL_DARK,
+                    );
+                }
+            }
+        }
+        let n = (len / 0.1) as u32;
+        for i in 0..n {
+            self.put(
+                roller,
+                o * at(Vec3::new(0.05 + i as f32 * 0.1, 0.0, 0.9)),
+                color::STEEL_LIGHT,
+            );
+        }
+    }
+
+    fn machine(&mut self, o: Affine3A, variant: u32, v: u32) {
+        let (w, d, h) = [
+            (2400, 1400, 2000),
+            (1800, 1200, 1800),
+            (3000, 1600, 2200),
+            (1500, 1000, 1600),
+        ][variant as usize % 4];
+        let (w, d, h) = (w + 100 * v, d + 50 * v, h + 50 * (v % 4));
+        let cab = self.cabinet(w, d, h);
+        let colors = [color::ORANGE, color::GREEN, color::CYAN, color::PURPLE];
+        self.put(cab, o, colors[variant as usize % 4]);
+        let (wf, df, hf) = (w as f32 / 1000.0, d as f32 / 1000.0, h as f32 / 1000.0);
+        // Doors with handles and hinges on the aisle side.
+        let door = self.plate((w / 3).max(400), 20, h - 400);
+        let handle = self.handle();
+        let hinge = self.bolt(8, 12);
+        for k in 0..3 {
+            let x = -wf * 0.5 + wf / 6.0 + k as f32 * wf / 3.0;
+            self.put(
+                door,
+                o * at(Vec3::new(x, -df * 0.5 - 0.01, 0.2)),
+                colors[variant as usize % 4],
+            );
+            self.put(
+                handle,
+                o * at(Vec3::new(x + wf / 8.0, -df * 0.5 - 0.02, hf * 0.5)),
+                color::STEEL_DARK,
+            );
+            for z in [0.4, hf * 0.5, hf - 0.4] {
+                self.put(
+                    hinge,
+                    o * at_rot(
+                        Vec3::new(x - wf / 7.0, -df * 0.5 - 0.02, z),
+                        Quat::from_rotation_x(FRAC_PI_2),
+                    ),
+                    color::STEEL_DARK,
+                );
+            }
+        }
+        // Control panel on a stand.
+        let panel = self.plate(600, 80, 400);
+        let stand = self.post(50, 1200);
+        self.put(stand, o * at(Vec3::new(wf * 0.5 + 0.4, -df * 0.5, 0.0)), color::STEEL);
+        self.put(
+            panel,
+            o * at(Vec3::new(wf * 0.5 + 0.4, -df * 0.5, 1.2)),
+            color::STEEL_LIGHT,
+        );
+        let button = self.mesh("button".into(), |b| prism(0.015, 0.02, b.seg(12), true, true));
+        for i in 0..12 {
+            let p = Vec3::new(
+                wf * 0.5 + 0.2 + (i % 4) as f32 * 0.12,
+                -df * 0.5 - 0.04,
+                1.3 + (i / 4) as f32 * 0.1,
+            );
+            self.put(
+                button,
+                o * at_rot(p, Quat::from_rotation_x(FRAC_PI_2)),
+                [color::GREEN, color::RED, color::YELLOW][i % 3],
+            );
+        }
+        // Motor on a bracket with a flanged process connection and bolts.
+        let frame = [90, 112, 132, 160][variant as usize % 4];
+        let motor = self.motor(frame);
+        let mp = Vec3::new(-wf * 0.25, 0.0, hf + frame as f32 / 1000.0 * 1.2);
+        self.put(motor, o * at(mp), color::BLUE);
+        let foot_bolt = self.bolt(12, 40);
+        for (dx, dy) in [(0.1, -0.15), (0.1, 0.15), (0.4, -0.15), (0.4, 0.15)] {
+            self.put(foot_bolt, o * at(mp + Vec3::new(dx, dy, -0.16)), color::STEEL_DARK);
+        }
+        let dn = [50, 80, 100, 65][variant as usize % 4];
+        let fl = self.flange(dn);
+        let elbow = self.elbow(dn);
+        let pipe = self.pipe(dn, 1500);
+        let r = dn as f32 / 2000.0;
+        for k in 0..2 {
+            let base = Vec3::new(wf * 0.25 + k as f32 * 0.6, 0.0, hf);
+            self.put(fl, o * at(base), color::STEEL);
+            self.bolt_circle(o * at(base + Vec3::Z * (0.02 + r * 0.1)), 8, r * 1.5, 12, 50);
+            let nut = self.nut(12);
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * TAU;
+                self.put(
+                    nut,
+                    o * at(base + Vec3::new(a.cos() * r * 1.5, a.sin() * r * 1.5, -0.02)),
+                    color::STEEL_DARK,
+                );
+            }
+            let up = Vec3::new(base.x - r * 3.0, base.y, base.z + 0.1);
+            self.put(
+                elbow,
+                o * at_rot(up, Quat::from_rotation_x(FRAC_PI_2)),
+                color::STEEL_LIGHT,
+            );
+            self.put(
+                pipe,
+                o * at_rot(up + Vec3::new(0.0, 0.0, r * 3.0), Quat::from_rotation_z(PI)),
+                color::STEEL_LIGHT,
+            );
+        }
+        // Anchor bolts at the plinth.
+        let anchor = self.bolt(16, 120);
+        for (sx, sy) in [
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (-1.0, 1.0),
+            (1.0, 1.0),
+            (0.0, -1.0),
+            (0.0, 1.0),
+        ] {
+            self.put(
+                anchor,
+                o * at(Vec3::new(sx * (wf * 0.5 - 0.06), sy * (df * 0.5 - 0.06), 0.01)),
+                color::STEEL_DARK,
+            );
+        }
+    }
+
+    fn robot(&mut self, o: Affine3A, variant: u32, phase: f32) {
+        let base = self.robot_base(300 + 50 * (variant % 3));
+        self.put(base, o, color::GOLD);
+        self.bolt_circle(o * at(Vec3::Z * 0.04), 12, 0.38 + 0.06 * (variant % 3) as f32, 16, 60);
+        let links = [(800, 140), (900, 110), (700, 90), (300, 70), (150, 55)];
+        let mut xf = o * at(Vec3::Z * (0.44 + 0.06 * (variant % 3) as f32)) * Affine3A::from_rotation_z(phase);
+        for (k, (len, r)) in links.iter().enumerate() {
+            let link = self.robot_link(*len, *r);
+            let bend_angle = [0.6, -1.2, 0.9, -0.5, 0.3][k] + phase * 0.2;
+            xf *= Affine3A::from_rotation_y(bend_angle);
+            self.put(link, xf, color::GOLD);
+            self.bolt_circle(
+                xf * at_rot(Vec3::new(0.0, -(*r as f32) / 1000.0 * 1.1, 0.0), z_to_y()),
+                8,
+                *r as f32 / 1000.0 * 0.7,
+                8,
+                20,
+            );
+            xf *= at(Vec3::Z * (*len as f32 / 1000.0));
+        }
+        let gripper = self.plate(160, 40, 120);
+        for s in [-1.0f32, 1.0] {
+            self.put(gripper, xf * at(Vec3::new(0.0, s * 0.06, 0.0)), color::STEEL_DARK);
+        }
+    }
+
+    fn pipe_rack(&mut self, o: Affine3A, len: f32, v: u32) {
+        let post = self.post(150, 6000 + 100 * v);
+        let beam = self.channel(1400 + 50 * v, 160);
+        let pipe = self.pipe(100, 6000);
+        let small = self.pipe(50, 6000);
+        let clamp = self.mesh("pipe_clamp".into(), |b| tube(0.07, 0.055, 0.04, b.seg(16)));
+        let bolt = self.bolt(10, 40);
+        let n = (len / 6.0) as u32;
+        for i in 0..=n {
+            let x = i as f32 * 6.0;
+            self.put(post, o * at(Vec3::new(x, 0.0, 0.0)), color::YELLOW);
+            self.bolt_circle(o * at(Vec3::new(x, 0.0, 0.01)), 4, 0.15, 16, 80);
+            self.put(
+                beam,
+                o * at_rot(Vec3::new(x, 0.0, 5.8), Quat::from_rotation_z(-FRAC_PI_2)),
+                color::YELLOW,
+            );
+            for k in 0..4 {
+                self.put(
+                    clamp,
+                    o * at_rot(Vec3::new(x, -0.2 - k as f32 * 0.3, 5.88), z_to_x()),
+                    color::STEEL,
+                );
+                self.put(
+                    bolt,
+                    o * at(Vec3::new(x, -0.12 - k as f32 * 0.3, 5.88)),
+                    color::STEEL_DARK,
+                );
+            }
+        }
+        for i in 0..n {
+            for k in 0..4 {
+                let p = if k < 2 { pipe } else { small };
+                self.put(
+                    p,
+                    o * at(Vec3::new(i as f32 * 6.0, -0.2 - k as f32 * 0.3, 5.95)),
+                    [color::GREEN, color::BLUE, color::RED, color::STEEL_LIGHT][k],
+                );
+            }
+        }
+    }
+
+    fn cable_tray(&mut self, o: Affine3A, len: f32) {
+        let tray = self.mesh("tray_3000".into(), |_| {
+            MeshData::default()
+                .with(&block(Vec3::new(3.0, 0.3, 0.003)), at(Vec3::new(1.5, 0.0, 0.0)))
+                .with(&block(Vec3::new(3.0, 0.003, 0.08)), at(Vec3::new(1.5, -0.15, 0.0)))
+                .with(&block(Vec3::new(3.0, 0.003, 0.08)), at(Vec3::new(1.5, 0.15, 0.0)))
+        });
+        let hanger = self.post(30, 600);
+        let bolt = self.bolt(6, 16);
+        let n = (len / 3.0) as u32;
+        for i in 0..n {
+            let x = i as f32 * 3.0;
+            self.put(tray, o * at(Vec3::new(x, 0.0, 0.0)), color::STEEL_LIGHT);
+            self.put(hanger, o * at(Vec3::new(x, 0.0, 0.0)), color::STEEL);
+            for k in 0..4 {
+                self.put(
+                    bolt,
+                    o * at(Vec3::new(x + 0.05 * k as f32, -0.1, 0.004)),
+                    color::STEEL_DARK,
+                );
+            }
+        }
+    }
+
+    fn fence(&mut self, o: Affine3A, len: f32) {
+        let post = self.post(50, 2000);
+        let panel = self.mesh("fence_panel".into(), |_| {
+            let mut m = MeshData::default();
+            for z in 0..5 {
+                m.append(
+                    &block(Vec3::new(1.95, 0.02, 0.02)),
+                    at(Vec3::new(1.0, 0.0, 0.1 + z as f32 * 0.4)),
+                );
+            }
+            for x in 0..10 {
+                m.append(
+                    &block(Vec3::new(0.01, 0.01, 1.8)),
+                    at(Vec3::new(0.05 + x as f32 * 0.2, 0.0, 0.1)),
+                );
+            }
+            m
+        });
+        let bolt = self.bolt(10, 80);
+        let n = (len / 2.0) as u32;
+        for i in 0..=n {
+            let x = i as f32 * 2.0;
+            self.put(post, o * at(Vec3::new(x, 0.0, 0.0)), color::YELLOW);
+            for k in 0..4 {
+                self.put(
+                    bolt,
+                    o * at(Vec3::new(
+                        x + if k % 2 == 0 { -0.06 } else { 0.06 },
+                        if k < 2 { -0.06 } else { 0.06 },
+                        0.01,
+                    )),
+                    color::STEEL_DARK,
+                );
+            }
+            if i < n {
+                self.put(panel, o * at(Vec3::new(x, 0.0, 0.0)), color::YELLOW);
+            }
+        }
+    }
+
+    fn storage(&mut self, o: Affine3A) {
+        let upright = self.post(90, 4000);
+        let beam = self.channel(2700, 120);
+        let crate_mesh = [self.crate_box(400), self.crate_box(600)];
+        let pallet = self.pallet();
+        for bay in 0..3 {
+            let x = bay as f32 * 2.8;
+            for (dx, dy) in [(0.0, 0.0), (0.0, 1.1), (2.8, 0.0), (2.8, 1.1)] {
+                self.put(upright, o * at(Vec3::new(x + dx, dy, 0.0)), color::ORANGE);
+            }
+            for level in 0..4 {
+                let z = 0.2 + level as f32 * 1.0;
+                for dy in [0.0, 1.1] {
+                    self.put(beam, o * at(Vec3::new(x + 0.05, dy, z)), color::BLUE);
+                }
+                for p in 0..2 {
+                    let px = x + 0.7 + p as f32 * 1.4;
+                    self.put(pallet, o * at(Vec3::new(px, 0.55, z + 0.06)), color::CONCRETE);
+                    let k = self.rng.u32(0..2) as usize;
+                    let c = [color::BLUE, color::ORANGE, color::GREEN][self.rng.usize(0..3)];
+                    self.put(crate_mesh[k], o * at(Vec3::new(px, 0.55, z + 0.18)), c);
+                }
+            }
+        }
+    }
+
+    /// One production line with its origin at the conveyor start, X along the line.
+    fn line(&mut self, o: Affine3A) {
+        let v = self.rng.u32(0..self.variety.max(1));
+        let seg_len = 3.0;
+        for i in 0..(LINE_LEN / seg_len) as u32 {
+            self.conveyor_segment(o * at(Vec3::new(i as f32 * seg_len, 0.0, 0.0)), seg_len, v);
+        }
+        for m in 0..6 {
+            let variant = self.rng.u32(0..4);
+            self.machine(o * at(Vec3::new(5.0 + m as f32 * 9.5, 2.8, 0.0)), variant, v);
+        }
+        for r in 0..4 {
+            let variant = self.rng.u32(0..3);
+            let phase = self.rng.f32() * TAU;
+            self.robot(o * at(Vec3::new(9.0 + r as f32 * 13.0, -2.2, 0.0)), variant, phase);
+        }
+        self.pipe_rack(o * at(Vec3::new(0.0, 5.2, 0.0)), LINE_LEN, v);
+        self.cable_tray(o * at(Vec3::new(0.0, -1.2, 3.6)), LINE_LEN);
+        self.fence(o * at(Vec3::new(0.0, -4.4, 0.0)), LINE_LEN);
+        self.storage(o * at(Vec3::new(LINE_LEN + 1.5, -3.0, 0.0)));
+    }
+
+    fn hall(&mut self, size: Vec3) {
+        let tile = self.plate(10_000, 10_000, 200);
+        let column = self.i_beam(12_000, 600);
+        let truss = self.mesh("truss_24m".into(), |_| {
+            let mut m = MeshData::default()
+                .with(&cuboid(Vec3::new(0.3, 24.0, 0.3)), at(Vec3::new(0.0, 12.0, 0.0)))
+                .with(&cuboid(Vec3::new(0.3, 24.0, 0.3)), at(Vec3::new(0.0, 12.0, 1.8)));
+            for k in 0..12 {
+                let y = k as f32 * 2.0 + 1.0;
+                let r = Quat::from_rotation_x(if k % 2 == 0 { 0.73 } else { -0.73 });
+                m.append(&cuboid(Vec3::new(0.12, 0.12, 2.6)), at_rot(Vec3::new(0.0, y, 0.9), r));
+            }
+            m
+        });
+        // 10 m tiles; the last row and column overlap the previous one to end at the hall edge.
+        let (nx, ny) = ((size.x / 10.0).ceil() as u32, (size.y / 10.0).ceil() as u32);
+        for i in 0..nx {
+            for j in 0..ny {
+                let x = (i as f32 * 10.0 + 5.0).min(size.x - 5.0);
+                let y = (j as f32 * 10.0 + 5.0).min(size.y - 5.0);
+                self.put(tile, at(Vec3::new(x, y, -0.2)), color::CONCRETE);
+            }
+        }
+        let (cx, cy) = ((size.x / 24.0).round() as u32, (size.y / 24.0).round() as u32);
+        for i in 0..=cx {
+            for j in 0..=cy {
+                self.put(
+                    column,
+                    at(Vec3::new(i as f32 * 24.0, j as f32 * 24.0, 0.0)),
+                    color::STEEL,
+                );
+                if j < cy {
+                    self.put(
+                        truss,
+                        at(Vec3::new(i as f32 * 24.0, j as f32 * 24.0, 12.0)),
+                        color::STEEL,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Builds a factory with exactly `params.parts` instances.
+pub fn factory(params: &FactoryParams) -> Scene {
+    let new_builder = || Builder {
+        meshes: Vec::new(),
+        by_name: HashMap::new(),
+        instances: Vec::new(),
+        rng: fastrand::Rng::with_seed(params.seed),
+        detail: params.detail,
+        variety: params.variety,
+    };
+    // Measure one line to size the hall grid.
+    let per_line = {
+        let mut probe = new_builder();
+        probe.line(Affine3A::IDENTITY);
+        probe.instances.len().max(1)
+    };
+    let lines = params.parts.div_ceil(per_line).max(1);
+    // Rows along Y and columns along X, close to a square footprint.
+    let rows = ((lines as f32 * PITCH_X / PITCH_Y).sqrt().round() as usize).clamp(1, lines);
+    let cols = lines.div_ceil(rows);
+    // Hall size on the 24 m column grid, covering every line.
+    let grid = |x: f32| (x / 24.0).ceil() * 24.0;
+    let size = Vec3::new(
+        grid(cols as f32 * PITCH_X + 4.0),
+        grid(rows as f32 * PITCH_Y + 8.0),
+        12.0,
+    );
+
+    let mut b = new_builder();
+    b.hall(size);
+    let mut placed = Vec::new();
+    'grid: for r in 0..rows {
+        for c in 0..cols {
+            if b.instances.len() >= params.parts {
+                break 'grid;
+            }
+            let origin = Vec3::new(c as f32 * PITCH_X + 4.0, r as f32 * PITCH_Y + 8.0, 0.0);
+            b.line(at(origin));
+            placed.push(origin);
+        }
+    }
+    b.instances.truncate(params.parts);
+
+    let bounds = (Vec3::new(0.0, 0.0, -0.2), size + Vec3::Z * 2.0);
+    debug_assert!(
+        placed
+            .iter()
+            .all(|p| p.x + LINE_LEN + 12.0 <= size.x && p.y + 6.0 <= size.y)
+    );
+    let views = views(bounds, &placed, rows, cols);
+    Scene {
+        meshes: b.meshes,
+        instances: b.instances,
+        bounds,
+        views,
+    }
+}
+
+/// Benchmark views. `overview` sees the whole factory; `aisle` stands at eye height between
+/// lines (heavy occlusion); `closeup` faces one machine; `mezzanine` looks across several
+/// lines from 8 m; `flythrough` moves from the overview down into the aisle.
+fn views(bounds: (Vec3, Vec3), lines: &[Vec3], rows: usize, cols: usize) -> Vec<View> {
+    let (lo, hi) = bounds;
+    let center = (lo + hi) * 0.5 * Vec3::new(1.0, 1.0, 0.0);
+    let extent = (hi - lo).truncate().length();
+    let fov = 60.0f32;
+    let dir = Vec3::new(-0.55, -0.65, 0.52).normalize();
+    let overview_eye = center + dir * (extent * 0.5 / (fov.to_radians() * 0.5).tan()) * 1.05;
+    // Middle line of the grid; the aisle runs along the robot side.
+    let mid = lines[(rows / 2 * cols + cols / 2).min(lines.len() - 1)];
+    let aisle_y = mid.y - 3.3;
+    let aisle_eye = Vec3::new(mid.x - 4.0, aisle_y, 1.7);
+    let aisle_target = Vec3::new(mid.x + 30.0, aisle_y, 1.4);
+    let machine = mid + Vec3::new(5.0 + 2.0 * 9.5, 2.8, 1.0);
+    let closeup_eye = machine + Vec3::new(-2.5, -4.5, 1.2);
+    let mezz_eye = Vec3::new(mid.x - 25.0, mid.y - 30.0, 8.0);
+    let mezz_target = Vec3::new(mid.x + 30.0, mid.y + 10.0, 0.0);
+    let v = |name: &str, keys: Vec<(Vec3, Vec3)>| View {
+        name: name.into(),
+        keys: keys.into_iter().map(|(e, t)| (e.to_array(), t.to_array())).collect(),
+        fov_y_deg: fov,
+    };
+    vec![
+        v("overview", vec![(overview_eye, center)]),
+        v("aisle", vec![(aisle_eye, aisle_target)]),
+        v("closeup", vec![(closeup_eye, machine)]),
+        v("mezzanine", vec![(mezz_eye, mezz_target)]),
+        v(
+            "flythrough",
+            vec![
+                (overview_eye, center),
+                (mezz_eye, mezz_target),
+                (aisle_eye, aisle_target),
+                (aisle_eye + Vec3::X * 50.0, aisle_target + Vec3::X * 50.0),
+            ],
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_part_count_and_deterministic() {
+        for parts in [1_000, 10_000, 50_000] {
+            let p = FactoryParams {
+                parts,
+                ..Default::default()
+            };
+            let a = factory(&p);
+            let b = factory(&p);
+            assert_eq!(a.instances.len(), parts);
+            assert_eq!(a.meshes.len(), b.meshes.len());
+            assert_eq!(a.instanced_triangles(), b.instanced_triangles());
+            let last = |s: &Scene| s.instances.last().map(|i| i.transform.translation);
+            assert_eq!(last(&a), last(&b));
+        }
+    }
+
+    #[test]
+    fn instances_reference_valid_meshes_inside_bounds() {
+        let s = factory(&FactoryParams {
+            parts: 20_000,
+            ..Default::default()
+        });
+        let (lo, hi) = s.bounds;
+        for i in &s.instances {
+            assert!((i.mesh as usize) < s.meshes.len());
+            let t = Vec3::from(i.transform.translation);
+            assert!(
+                t.cmpge(lo - 2.0).all() && t.cmple(hi + 2.0).all(),
+                "{t} outside {lo}..{hi}"
+            );
+        }
+        assert!(s.meshes.iter().all(|m| m.triangle_count() > 0));
+    }
+}

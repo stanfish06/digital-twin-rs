@@ -1,0 +1,17 @@
+[package]
+name = "dt-scenegen"
+description = "Deterministic factory scenes for renderer tests and benchmarks"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+fastrand.workspace = true
+glam.workspace = true
+serde.workspace = true
+
+[[bin]]
+name = "scenegen"
+path = "src/main.rs"
