@@ -41,7 +41,7 @@ struct Args {
     /// Request the adapter's limits instead of the WebGPU defaults.
     #[arg(long)]
     native_limits: bool,
-    /// Draw scheme: cluster size-class draws, or one indexed draw per mesh LOD (choice 3 comparator).
+    /// Draw scheme: cluster size-class draws, or one indexed draw per mesh LOD (D3 comparator).
     #[arg(long, value_enum, default_value_t = DrawMode::Clusters)]
     draw: DrawMode,
     /// Write the prepared scene for the browser build into this directory and exit.

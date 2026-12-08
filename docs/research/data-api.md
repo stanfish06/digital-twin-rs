@@ -25,7 +25,7 @@ Schema languages: DTDL Interfaces hold Telemetry, Property, Command, Relationshi
 
 Runtime scene edits: Rerun logs a `Clear` at an entity path, which affects latest-at queries only [V39]; Foxglove's `SceneUpdate` carries deletions + entities, replacing an entity whole when its id exists [V40].
 
-Status: Omniverse's IoT samples repo is archived (last push 2024-09-05) [V41]. 3D Scenes Studio is still preview (page updated 2025-08-27) [V7]. TwinMaker is absent from the AWS maintenance list [V42]; a reseller page (innfactory.de) says it is closed to new customers [U]. No first-party Unity or Unreal binding schema found.
+Product maintenance: Omniverse's IoT samples repo is archived (last push 2024-09-05) [V41]. 3D Scenes Studio is still preview (page updated 2025-08-27) [V7]. TwinMaker is absent from the AWS maintenance list [V42]; a reseller page (innfactory.de) says it is closed to new customers [U]. No first-party Unity or Unreal binding schema found.
 
 Recurring concepts [D]:
 

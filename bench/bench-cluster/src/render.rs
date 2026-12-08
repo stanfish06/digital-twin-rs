@@ -8,7 +8,7 @@
 //!   four size-class lists -> one indirect draw per list; vertices are pulled from storage buffers.
 //! - `Looped`: count visible instances per mesh LOD -> prefix-sum into draw arguments -> scatter
 //!   instance ids -> one indexed indirect draw per mesh LOD from a vertex and index buffer. This is
-//!   the comparator for design choice 3.
+//!   the comparator for design decision D3.
 
 use crate::prep::{CLASS_TRIS, GpuScene};
 use crate::timer::GpuTimer;

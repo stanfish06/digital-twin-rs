@@ -2,7 +2,35 @@
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-`design.md` gives the reason for each choice. `research/` holds the sources. Names with the `dt-` prefix and the `.dtpack` extension are placeholders.
+Records D1 to D18 in `design.md` give the reason for each choice. `research/` holds the sources. Names with the `dt-` prefix and the `.dtpack` extension are placeholders.
+
+## Scope
+
+**Required.**
+
+- Load existing CAD models and keep the part structure.
+- Draw text, panels and dashboards on screen and in the 3D scene.
+- Render meshes, point clouds and Gaussian splats in one scene.
+- Expose API endpoints that take in data and signals, map them to scene and UI elements, and send out UI events.
+- Include a simple physics engine for wind, water and similar effects.
+
+**Decided.**
+
+- Targets are native desktop (Vulkan, Metal, DX12) and browser (wasm32 + WebGPU).
+- The framework ships as library crates plus a runtime binary driven by a scene file.
+- First CAD sources are STEP and IGES, IFC, and tessellated formats (glTF, USD, FBX, OBJ).
+- The first twin is a factory or production line: thousands to about 1M parts, live PLC and sensor signals, local coordinates.
+- The performance target is 60 fps at 4K (3840x2160) for that scene.
+- Team size is not fixed. The work has to split across any number of people (see `plan.md`).
+
+**Assumed, not confirmed.**
+
+- The reference GPU is an NVIDIA RTX 3060 Laptop with 6 GB of memory, the card available for testing.
+- Point clouds up to about 1B points and splat sets of a few million splats as context for the CAD model.
+- 10k to 1M signals at 1 Hz to 1 kHz.
+- "Simple physics" means signal-driven fields for visualization and what-if exploration, not certified analysis.
+
+**Out of the first version.** WebGL2, geospatial reference systems and terrain, shadows, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
 
 ## Processes
 
@@ -398,3 +426,45 @@ app.run()
   "sinks": [{ "kind": "webhook", "url": "https://example.invalid/events", "types": ["dt.part.click"] }]
 }
 ```
+
+## Performance
+
+### Frame budget
+
+An initial allocation for 16.6 ms at 4K. These are targets to test against, not measurements.
+
+| Stage | ms |
+|---|---|
+| Signals, bindings, UI layout | 1.5 |
+| Simulation | 2.0 |
+| Cull and visibility | 3.5 |
+| Shading and post | 3.0 |
+| Points | 2.0 |
+| Splats | 2.5 |
+| Labels and UI paint | 1.5 |
+| Headroom | 0.6 |
+
+GPU memory on the reference card is 6 GB. The pools for meshes, points, splats, fields and UI textures share about 4 GB. The rest covers 4K render targets (about 0.5 GB) and the desktop. This split is also an allocation, not a measurement.
+
+## Risks
+
+1. **Scope.** The renderer, the UI layer, the data layer and the simulation module are each a project, and team size is not fixed. The build order in `plan.md` bounds what must be finished before something runs, and its parallel-work rules let more people shorten the schedule.
+2. **No measurements.** Every performance claim comes from other hardware, other APIs or vendor text.
+3. **Unproven draw scheme.** D3 has no shipped wgpu precedent.
+4. **STEP identity.** Bindings on STEP models depend on synthesized IDs.
+5. **Young dependencies.** vello_gpu 0.5 (experimental glyph cache), copc-streaming 0.2, async-opcua 0.19 (no PubSub, OpenSSL), srad 0.7, rumqttc (last release 2025-11-21).
+6. **wgpu churn.** A breaking release every 3 to 5 months, with UI crates trailing.
+7. **Simulation read as CFD.** See D17.
+
+## Open questions
+
+Remove an item once a decision record answers it.
+
+1. Is the RTX 3060 Laptop the reference GPU, or should the gates use a faster card?
+2. Must the browser build work without a native runtime behind it?
+3. Is write-back to PLCs in the first version, or are UI events out enough?
+4. Is 1 kHz needed on screen, or only in recordings?
+5. Which PLC families and protocols does the first factory scene use?
+6. Which tools produce the simulation results to import (Fluent, OpenFOAM, STAR-CCM+)?
+7. Is right-to-left or bidirectional text required?
+8. Which CAD systems export the STEP files, and do they write AP242 edition 4 UUIDs?

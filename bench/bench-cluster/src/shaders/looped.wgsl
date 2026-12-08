@@ -1,4 +1,4 @@
-// Looped mode culling, the comparator for design choice 3. Same instance selection as cull.wgsl,
+// Looped mode culling, the comparator for design decision D3. Same instance selection as cull.wgsl,
 // then the visible instances are grouped by mesh LOD for one indexed indirect draw per LOD:
 // count instances per LOD -> prefix sum into the draw arguments -> scatter instance ids.
 

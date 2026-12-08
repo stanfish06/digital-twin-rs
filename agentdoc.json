@@ -1,0 +1,16 @@
+{
+  "name": "digital-twin-rs",
+  "langs": [
+    "en"
+  ],
+  "modules": [
+    {
+      "path": "bench",
+      "stack": "Rust, wgpu, Bevy, wasm32"
+    },
+    {
+      "path": "crates/dt-scenegen",
+      "stack": "Rust"
+    }
+  ]
+}

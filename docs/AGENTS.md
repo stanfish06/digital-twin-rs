@@ -1,11 +1,15 @@
-# AGENTS.md - The documentation standard
+# Documentation standard
 
-This file defines rules for document naming, structure, and style.
+Rules for document naming, structure and style in this repo.
 
-All documentation should be in English. Words in name should be separated by the regular dash `-`. Document name should start with the target module, such as `io-`, `renderer-`, etc; documents about the whole system (`architecture`, `design`, `testing`) have no module prefix. `AGENTS.md` files and skills are written for agents and are English only.
+Write all documentation in English. Name documents in kebab-case. A document about one module starts with the module name, such as bench-g1.md for the `bench` module; documents about the whole system (`architecture`, `design`, `testing`, `plan`) have no prefix. Research notes with their sources live in `docs/research/`, named by the part of the system they inform, such as `renderer-core.md`. `AGENTS.md` files and skills are written for agents and are English only.
 
-All core modules have `AGENTS.md`: only put essential information for that module in it. Route to other files in `docs/` when needed.
+Every module has an `AGENTS.md` with only what an agent needs before editing that module: purpose, the decision records and architecture sections to read, layout and rules. Longer material goes in `docs/`, routed by section: "Read docs/architecture.md (Renderer, Assets)" loads two sections, not the whole file.
 
-In all documentation, be concise and explicit, say what it does, not how it feels. Use `mermaid` graph in addition to words when describing the architecture, lifecycle, system state, and workflow.
+Decisions live in `docs/design.md`, one record per decision, cited by ID (`D` and a number). To change a decision, edit its record and say what replaced what. `agentdoc add decision` adds a record; `agentdoc index` rebuilds the table from the records.
+
+Be concise and explicit: say what it does, not how it feels. Use `mermaid` diagrams alongside words for architecture, lifecycles, state and workflows.
 
 Do not add status or date lines such as "Draft, 2026-11-29" or "Last updated"; git history records when a document changed.
+
+`agentdoc check` enforces these rules and `make docs` runs it.

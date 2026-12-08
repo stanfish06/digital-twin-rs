@@ -33,6 +33,10 @@ test: ## Run unit tests
 .PHONY: check
 check: lint test ## Lint and test; run before each commit
 
+.PHONY: docs
+docs: ## Check docs with agentdoc (links, decision records, module routes); not part of check
+	agentdoc check --walk
+
 .PHONY: scene
 scene: ## Print statistics of the generated factory scene (PARTS=...)
 	$(CARGO) run -q --release -p dt-scenegen -- --parts $(PARTS)
@@ -42,7 +46,7 @@ g1-cluster: ## G1 cluster prototype benchmark with screenshots (PARTS=..., ARGS=
 	$(CARGO) run --release -p bench-cluster -- --parts $(PARTS) --screenshots $(ARGS)
 
 .PHONY: g1-looped
-g1-looped: ## G1 looped-indirect comparator (bench-cluster --draw looped) with screenshots (PARTS=..., ARGS=...)
+g1-looped: ## G1 looped-indirect comparator for D3 (bench-cluster --draw looped) with screenshots (PARTS=..., ARGS=...)
 	$(CARGO) run --release -p bench-cluster -- --parts $(PARTS) --screenshots --draw looped $(ARGS)
 
 .PHONY: g1-bevy

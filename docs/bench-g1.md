@@ -1,6 +1,6 @@
 # bench-g1 - Gate G1: cluster draw prototype and Bevy baseline
 
-Gate G1 decides design choice 1 (custom wgpu renderer instead of Bevy) and choice 3 (cluster vertex pulling with a visibility buffer). See `design.md`.
+Gate G1 decides records D1 (custom wgpu renderer instead of Bevy) and D3 (cluster vertex pulling with a visibility buffer) in `design.md`.
 
 ## Method
 
@@ -19,7 +19,7 @@ flowchart LR
   V -->|shade pass| S[swapchain]
 ```
 
-`looped` (`bench-cluster --draw looped`) is the choice 3 comparator. It uses the same instance selection (frustum, small-part cull, LOD pick), then groups visible instances by mesh LOD and draws each LOD with one `draw_indexed_indirect` from a vertex and index buffer. The CPU issues one draw per LOD every frame, including LODs with no visible instance. Its geometry pass writes (instance entry, octahedral face normal) instead of (cluster entry, triangle), and the shade pass lights the same way. Screenshots of the two modes differ by at most 1 of 255 levels per channel.
+`looped` (`bench-cluster --draw looped`) is the D3 comparator. It uses the same instance selection (frustum, small-part cull, LOD pick), then groups visible instances by mesh LOD and draws each LOD with one `draw_indexed_indirect` from a vertex and index buffer. The CPU issues one draw per LOD every frame, including LODs with no visible instance. Its geometry pass writes (instance entry, octahedral face normal) instead of (cluster entry, triangle), and the shade pass lights the same way. Screenshots of the two modes differ by at most 1 of 255 levels per channel.
 
 ```mermaid
 flowchart LR
@@ -68,7 +68,7 @@ All runs use 120 measured frames. `cluster` and `looped` ran back to back; the B
 | 1,000,000 | mezzanine | 4.31 | 4.29 | 16.4 | 27.2 | 4.74 | 4.72 | 17.4 | 29.8 |
 | 1,000,000 | flythrough | 4.44 | 4.14 | 16.3 | 26.0 | 4.99 | 4.70 | 18.2 | 28.4 |
 
-Choice 3 at 1M parts by unique mesh count (`--variety`): 8 gives 153 meshes and 539 LOD draws, 64 gives 816 meshes and 2,460 draws, 512 gives 3,111 meshes and 9,185 draws. GPU ms, p50.
+D3 at 1M parts by unique mesh count (`--variety`): 8 gives 153 meshes and 539 LOD draws, 64 gives 816 meshes and 2,460 draws, 512 gives 3,111 meshes and 9,185 draws. GPU ms, p50.
 
 | variety | view | cull cluster | cull looped | geometry cluster | geometry looped | total cluster | total looped | frame cluster | frame looped |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -110,7 +110,7 @@ Bevy passes at 1M parts, ms:
 ## Findings
 
 - At 1M parts the cluster prototype holds 4.3 to 5.5 ms GPU in every view; Bevy needs 12 to 52 ms.
-- Choice 3: with the default scene (153 meshes), looped draws are as fast or faster in every view at 1M parts (4.1 to 5.1 ms against 4.3 to 5.5 ms). The cull cost is the same; the cluster geometry pass is 0.2 to 0.4 ms slower because of padding.
+- D3: with the default scene (153 meshes), looped draws are as fast or faster in every view at 1M parts (4.1 to 5.1 ms against 4.3 to 5.5 ms). The cull cost is the same; the cluster geometry pass is 0.2 to 0.4 ms slower because of padding.
 - With 3,111 meshes (9,185 LOD draws), clusters are faster in four of five views (aisle 4.61 against 4.76, closeup 4.29 against 5.59, mezzanine 5.19 against 5.93, flythrough 5.12 against 5.65). Looped stays faster in the overview (5.75 against 7.63), where the cluster geometry pass draws the most padding.
 - The looped geometry cost grows with the number of draws, including empty ones; the cluster cost grows with padding slots. On the 780M (Vulkan) the crossover sits between about 800 and 3,000 unique meshes.
 - The comparison is not like for like. The prototype picks a LOD per instance (1 px error) and skips parts under 1 px, so the overview draws 1.57M triangles; Bevy draws every instance in the frustum at full detail (up to 112M triangles). The gap measures LOD and small-part culling as much as the draw scheme.
@@ -172,7 +172,7 @@ Times in ms, p50 except `synced`. GPU total is the sum of pass timestamps (bench
 
 Bevy synced values for 1M mezzanine and flythrough (187 to 254 ms) are inflated by the GPU backlog of earlier views: Bevy runs ahead of the GPU without a limit, and the queued work slows later frames. Run alone (`--views mezzanine`), mezzanine measures 51 ms synced and 50 ms frame. Use the frame column for Bevy at 1M.
 
-Choice 3 in the browser at 1M parts with 3,111 meshes (`--variety 512`, 9,185 LOD draws):
+D3 in the browser at 1M parts with 3,111 meshes (`--variety 512`, 9,185 LOD draws):
 
 | view | geometry cluster | geometry looped | GPU total cluster | GPU total looped | synced cluster | synced looped |
 |---|---:|---:|---:|---:|---:|---:|
@@ -184,9 +184,9 @@ Choice 3 in the browser at 1M parts with 3,111 meshes (`--variety 512`, 9,185 LO
 
 Browser findings:
 
-- Choice 1: Bevy holds 16.6 ms in Chrome at 10k parts (4.1 to 5.3 ms) and 100k parts (8.2 to 14.6 ms), but not at 1M (47 to 81 ms frame time in every view). Occlusion culling is slower in every row. The cluster prototype holds 5.7 to 7.5 ms at 1M.
+- D1: Bevy holds 16.6 ms in Chrome at 10k parts (4.1 to 5.3 ms) and 100k parts (8.2 to 14.6 ms), but not at 1M (47 to 81 ms frame time in every view). Occlusion culling is slower in every row. The cluster prototype holds 5.7 to 7.5 ms at 1M.
 - For the cluster prototype Chrome adds about 1.2 ms per frame over native at 10k parts (synced 1.7 to 2.0 ms against native frame 0.5 to 1.0 ms) and 1 to 1.5 ms at 1M parts.
-- Choice 3 in Chrome follows native: with 153 meshes at 1M parts, looped is equal or faster except in closeup; with 3,111 meshes clusters win in aisle, closeup and mezzanine, looped wins the overview. Per-draw cost in Chrome is not larger than in native Vulkan at 9,185 draws.
+- D3 in Chrome follows native: with 153 meshes at 1M parts, looped is equal or faster except in closeup; with 3,111 meshes clusters win in aisle, closeup and mezzanine, looped wins the overview. Per-draw cost in Chrome is not larger than in native Vulkan at 9,185 draws.
 
 ## Not measured yet
 
