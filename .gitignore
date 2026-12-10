@@ -13,3 +13,5 @@ node_modules
 /examples/embed/dist
 /examples/embed/test-results
 /examples/embed/playwright-report
+# Porting notes kept locally, not in the repo.
+/EVIDENCE.md

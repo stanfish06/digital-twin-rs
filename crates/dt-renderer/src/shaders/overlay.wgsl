@@ -3,7 +3,7 @@
 // Optional effects: a glow halo around bright panel content, a frosted-glass backdrop (the
 // blurred frame behind a rounded rect of the panel), and liquid glass in that rect: the frame bent
 // at the rim, colours split and saturated, tinted, lit, lined and casting a drop shadow. The glass
-// follows the WebGL2 lens of github.com/bilalgursen/liquid-glass (MIT); see EVIDENCE.md.
+// follows the WebGL2 lens of github.com/bilalgursen/liquid-glass (MIT).
 
 struct Quad {
     // x, y, width, height in target pixels.
