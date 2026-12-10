@@ -7,3 +7,9 @@ pre-commit:
     clippy:
       glob: "*.rs"
       run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+    oxfmt:
+      glob: "*.{ts,tsx,js,json,css,html}"
+      run: pnpm exec oxfmt --check packages examples
+    oxlint:
+      glob: "*.{ts,tsx,js}"
+      run: pnpm exec oxlint --deny-warnings packages examples

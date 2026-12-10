@@ -14,6 +14,10 @@ Read a module's `AGENTS.md` before editing in it.
 - `crates/dt-api/`: wire protocol, WebSocket client for native and browser, REST and WebSocket server (Rust, axum, tokio, Arrow IPC, wasm32).
 - `crates/dt-runtime/`: headless runtime that serves the API with a binding document (Rust, tokio).
 - `crates/dt-ui/`: UI panels: text layout, vello painting into textures, world and HUD placement, hit testing (Rust, vello, parley, wgpu, wasm32).
+- `crates/dt-web/`: browser embedding: a wasm-bindgen `Viewer` drawing into a page canvas, fed by the page or a runtime (Rust, wasm-bindgen, wgpu, wasm32).
+- `packages/web/`: the `<digital-twin>` custom element over `dt-web` (TypeScript, Web Components, effect, wasm32).
+- `packages/react/`: `<DigitalTwin>` React component over the element (TypeScript, React).
+- `examples/embed/`: Vite example app embedding the twin, with the Playwright embedding tests (TypeScript, Vite, React, Playwright).
 
 ## Tasks
 

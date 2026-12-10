@@ -16,11 +16,12 @@ mod signal;
 mod state;
 mod ui;
 
-pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, parse_color};
+pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
-pub use signal::{Catalog, Quality, Sample, SignalId, Store};
+pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use state::{InstanceState, InstanceStates};
 pub use ui::{
-    Action, Corner, Document, MISSING, PanelSpec, PanelView, Place, Resolver, RowSpec, RowView, Rule, Subject,
-    SubjectFrom, action_sample, expand, format_value, glob,
+    Action, Align, BoxSpec, Coord, Dock, Document, GlassKind, GlassLook, GlassSpec, Justify, LineSpec, MISSING,
+    MarkerShape, Node, NumberFormat, Paint, PanelSpec, PanelStyle, Place, Resolver, Rule, SceneSpec, SeriesSpec,
+    Subject, SubjectFrom, TextSize, action_sample, expand, format_value, glob,
 };

@@ -1,22 +1,29 @@
-//! Retained UI panels drawn over the 3D view (record D10 in `docs/design.md`).
+//! Retained UI panels drawn over the 3D view (records D10, D24 and D26 in `docs/design.md`).
 //!
-//! A panel is a title and rows of (label, value) or buttons. `Ui::show` sets a panel's content;
-//! `Ui::paint` lays out text with parley and paints changed panels with vello into their own
-//! textures; `Ui::place` positions them for the frame: world panels next to a point in the scene,
-//! at constant pixel size up to `FULL_SIZE_DISTANCE` and smaller beyond, HUD panels at a screen
-//! corner. The app draws the textures with `dt_renderer::Renderer::encode_overlays`. This crate
-//! does not depend on the renderer or the data layer.
+//! A panel is a title and a tree of nodes: rows, columns and grids of widgets (fields, readouts,
+//! gauges, tapes, bars, charts, timelines, status lines, buttons, text). `Ui::show` sets a
+//! panel's content; `Ui::tick` advances value springs and fade-ins; `Ui::paint` lays the tree
+//! out with taffy, shapes text with parley and paints changed panels with vello into their own
+//! textures; `Ui::place` positions them for the frame: world panels next to a point in the
+//! scene, at constant pixel size up to `FULL_SIZE_DISTANCE` and smaller beyond, HUD panels
+//! docked to the screen. The app draws the textures with `dt_renderer::Renderer::encode_overlays`.
+//! This crate does not depend on the renderer or the data layer.
+
+mod widgets;
 
 use glam::{Mat4, Vec3, Vec4};
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
 use parley::{FontContext, FontFamily, FontWeight, Layout, LayoutContext, PositionedLayoutItem, StyleProperty};
 use serde::Serialize;
-use vello::kurbo::{Affine, RoundedRect};
+use std::collections::HashMap;
+use vello::kurbo::Affine;
 use vello::peniko::{Color, Fill};
 
 const REGULAR: &[u8] = include_bytes!("../fonts/Geist-Regular.ttf");
 const SEMIBOLD: &[u8] = include_bytes!("../fonts/Geist-SemiBold.ttf");
-const FAMILY: &str = "Geist";
+const MONO: &[u8] = include_bytes!("../fonts/GeistMono-Medium.ttf");
+const SANS: &str = "Geist";
+const MONO_FAMILY: &str = "Geist Mono";
 
 type Text = Layout<[u8; 4]>;
 
@@ -26,72 +33,316 @@ pub const FULL_SIZE_DISTANCE: f32 = 12.0;
 pub const MIN_SCALE: f32 = 0.5;
 /// Opacity of the part of a world panel that scene geometry hides.
 pub const OCCLUDED_ALPHA: f32 = 0.25;
+/// Gap between a world panel and its anchor, and between a HUD panel and the screen edge.
+pub const OFFSET: f32 = 16.0;
 
-/// Panel look, in logical pixels.
-#[derive(Clone, Debug)]
-pub struct Style {
-    pub padding: f32,
-    pub radius: f32,
-    pub min_width: f32,
-    pub column_gap: f32,
-    pub title_size: f32,
-    pub text_size: f32,
-    pub row_height: f32,
-    pub button_height: f32,
-    /// Gap between a world panel and its anchor, and between a HUD panel and the screen edge.
-    pub offset: f32,
-    pub background: [u8; 4],
-    pub title: [u8; 4],
-    pub label: [u8; 4],
-    pub value: [u8; 4],
-    pub button: [u8; 4],
-    pub button_text: [u8; 4],
+/// A panel's background.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Background {
+    None,
+    Solid([u8; 4]),
+    /// Top to bottom.
+    Gradient(Vec<[u8; 4]>),
 }
 
-impl Default for Style {
-    fn default() -> Self {
-        Self {
-            padding: 12.0,
-            radius: 8.0,
-            min_width: 180.0,
-            column_gap: 24.0,
-            title_size: 14.0,
-            text_size: 13.0,
-            row_height: 22.0,
-            button_height: 26.0,
-            offset: 16.0,
-            background: [18, 20, 24, 225],
-            title: [242, 244, 247, 255],
-            label: [160, 166, 175, 255],
-            value: [235, 238, 242, 255],
-            button: [0x00, 0x72, 0xBD, 255],
-            button_text: [255, 255, 255, 255],
+/// A panel's resolved look and effects, in logical pixels and sRGB colors.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Look {
+    pub background: Background,
+    pub border: Option<[u8; 4]>,
+    pub accent: [u8; 4],
+    pub text: [u8; 4],
+    pub label: [u8; 4],
+    pub radius: f32,
+    pub padding: f32,
+    pub gap: f32,
+    pub min_width: f32,
+    /// Backdrop blur radius; 0 for none.
+    pub blur: f32,
+    /// Halo radius around bright content; 0 for none.
+    pub glow: f32,
+    pub glow_strength: f32,
+    /// Seconds values take to settle (critically damped spring); 0 jumps.
+    pub spring: f32,
+    /// Fade-in seconds.
+    pub fade: f32,
+    /// Monospaced digits for values.
+    pub mono: bool,
+    /// Liquid glass under the content instead of `background`, `border` and `blur`.
+    pub glass: Option<Glass>,
+}
+
+/// Liquid glass of a panel (the renderer draws it). Lengths are logical pixels; colours sRGB.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Glass {
+    /// Lens bend and light; false: card bend.
+    pub lens: bool,
+    pub tint: [u8; 4],
+    pub frost: f32,
+    pub saturation: f32,
+    pub refraction: f32,
+    /// Card: share of half the shorter side. Lens: bevel width.
+    pub depth: f32,
+    pub curve: f32,
+    pub dispersion: f32,
+    pub line: [u8; 4],
+    pub line_width: f32,
+    pub outline: [u8; 4],
+    pub outline_width: f32,
+    pub light: f32,
+    pub shadow: f32,
+    pub shadow_blur: f32,
+    pub shadow_offset: f32,
+}
+
+impl Glass {
+    /// Lengths times `k` (logical to target pixels); the card depth is a share and stays.
+    fn scaled(&self, k: f32) -> Glass {
+        Glass {
+            frost: self.frost * k,
+            refraction: self.refraction * k,
+            depth: if self.lens { self.depth * k } else { self.depth },
+            line_width: self.line_width * k,
+            outline_width: self.outline_width * k,
+            shadow_blur: self.shadow_blur * k,
+            shadow_offset: self.shadow_offset * k,
+            ..*self
         }
     }
 }
 
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            background: Background::Solid([18, 20, 24, 225]),
+            border: None,
+            accent: [0x4D, 0xBE, 0xEE, 255],
+            text: [235, 238, 242, 255],
+            label: [160, 166, 175, 255],
+            radius: 8.0,
+            padding: 12.0,
+            gap: 6.0,
+            min_width: 180.0,
+            blur: 0.0,
+            glow: 0.0,
+            glow_strength: 0.0,
+            spring: 0.0,
+            fade: 0.0,
+            mono: false,
+            glass: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    Between,
+}
+
+/// Layout properties of a node, in logical pixels.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct Content {
-    pub title: String,
-    pub rows: Vec<Row>,
+pub struct Boxed {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub padding: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grow: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align: Option<Align>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub justify: Option<Justify>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Size {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    Huge,
+}
+
+/// How a number is written.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Format {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digits: Option<u8>,
+    /// Seconds as `T-hh:mm:ss` / `T+hh:mm:ss`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clock: bool,
+}
+
+/// A value to show: fixed text, or a number that springs animate.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Value {
+    Text(String),
+    Number { value: Option<f64>, format: Format },
+}
+
+/// One chart line: (seconds ago, value) points, oldest first.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Series {
+    #[serde(rename = "points", serialize_with = "count")]
+    pub points: Vec<(f32, f32)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<f32>,
+    pub color: Option<[u8; 4]>,
+    pub label: String,
+}
+
+fn count<S: serde::Serializer>(p: &[(f32, f32)], s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u64(p.len() as u64)
+}
+
+/// A node: a container or a widget.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Node {
+    #[serde(flatten)]
+    pub kind: Kind,
+    #[serde(skip_serializing_if = "is_default")]
+    pub boxed: Boxed,
+}
+
+fn is_default(b: &Boxed) -> bool {
+    *b == Boxed::default()
+}
+
+impl Node {
+    pub fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            boxed: Boxed::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Row {
-    pub label: String,
-    pub value: String,
-    /// sRGB color of the value text.
-    pub color: Option<[u8; 4]>,
-    /// A button that shows `label`; `Ui::hit` reports its row index.
-    pub button: bool,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Kind {
+    Row {
+        children: Vec<Node>,
+    },
+    Column {
+        children: Vec<Node>,
+    },
+    Grid {
+        columns: u16,
+        children: Vec<Node>,
+    },
+    Text {
+        text: String,
+        size: Size,
+        color: Option<[u8; 4]>,
+    },
+    /// A label left, a value right.
+    Field {
+        label: String,
+        value: Value,
+        color: Option<[u8; 4]>,
+    },
+    /// A small label over a large value.
+    Readout {
+        label: String,
+        value: Value,
+        color: Option<[u8; 4]>,
+        size: Size,
+    },
+    Gauge {
+        label: String,
+        value: Option<f64>,
+        min: f64,
+        max: f64,
+        format: Format,
+        color: Option<[u8; 4]>,
+    },
+    Tape {
+        label: String,
+        value: Option<f64>,
+        span: f64,
+        step: f64,
+        format: Format,
+    },
+    Bar {
+        label: String,
+        value: Option<f64>,
+        min: f64,
+        max: f64,
+        format: Format,
+        color: Option<[u8; 4]>,
+    },
+    Chart {
+        label: String,
+        unit: String,
+        series: Vec<Series>,
+        /// Seconds shown.
+        window: f32,
+        min: Option<f32>,
+        max: Option<f32>,
+        fill: bool,
+    },
+    Timeline {
+        /// Current time in seconds.
+        now: Option<f64>,
+        events: Vec<(f64, String)>,
+        /// Visible (before, after) seconds around `now`; `None` shows every event.
+        window: Option<(f64, f64)>,
+    },
+    Status {
+        label: String,
+        state: String,
+        color: Option<[u8; 4]>,
+    },
+    /// `path` comes back in `Hit::button`.
+    Button {
+        label: String,
+        path: Vec<usize>,
+    },
+    Divider,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Content {
+    pub look: Look,
+    pub title: String,
+    /// Stacked under the title.
+    pub body: Vec<Node>,
+}
+
+/// Where a HUD panel sits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Corner {
+pub enum Dock {
     TopLeft,
+    Top,
     TopRight,
+    Left,
+    Center,
+    Right,
     BottomLeft,
+    Bottom,
     BottomRight,
 }
 
@@ -100,30 +351,48 @@ pub enum Corner {
 pub enum Anchor {
     /// Next to a world point (meters).
     World([f32; 3]),
-    Screen(Corner),
+    Screen(Dock),
 }
 
-/// Where a panel lands this frame.
+/// Where a panel lands this frame, in target pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Placed {
-    /// x, y, width, height in target pixels.
+    /// The panel box: x, y, width, height.
     pub rect: [f32; 4],
+    /// The texture, which adds a margin for the glow around the box.
+    pub texture: [f32; 4],
     /// Reverse-Z clip depth for world panels.
     pub depth: Option<f32>,
 }
 
-/// One panel to draw: its texture and placement.
+/// Frosted-glass backdrop: the panel's background shape in texture pixels and the blur radius
+/// in target pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    pub shape: [f32; 4],
+    pub radius: f32,
+    pub blur: f32,
+    /// Liquid glass in the shape, lengths in target pixels (`blur` is its frost).
+    pub glass: Option<Glass>,
+}
+
+/// One panel to draw.
 pub struct Drawn<'a> {
     pub view: &'a wgpu::TextureView,
     pub placed: Placed,
+    pub opacity: f32,
+    pub backdrop: Option<Backdrop>,
+    /// Halo radius in target pixels and strength.
+    pub glow: f32,
+    pub glow_strength: f32,
 }
 
 /// What a pointer position hits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub key: String,
-    /// Row index of the button under the pointer.
-    pub button: Option<usize>,
+    /// Path of the button under the pointer (`Kind::Button::path`).
+    pub button: Option<Vec<usize>>,
 }
 
 struct Texture {
@@ -131,44 +400,146 @@ struct Texture {
     size: (u32, u32),
 }
 
+/// A critically damped spring towards `target`.
+#[derive(Clone, Copy, Debug)]
+struct Spring {
+    x: f64,
+    v: f64,
+    target: f64,
+}
+
+impl Spring {
+    /// Advances `dt` seconds with response time `response`; returns whether it still moves.
+    fn step(&mut self, dt: f32, response: f32) -> bool {
+        let w = std::f64::consts::TAU / response.max(1e-3) as f64;
+        let mut left = dt as f64;
+        while left > 0.0 {
+            let h = left.min(1.0 / 240.0);
+            let a = w * w * (self.target - self.x) - 2.0 * w * self.v;
+            self.v += a * h;
+            self.x += self.v * h;
+            left -= h;
+        }
+        let eps = 1e-4 * self.target.abs().max(1.0);
+        if (self.x - self.target).abs() < eps && self.v.abs() < eps * w {
+            self.x = self.target;
+            self.v = 0.0;
+            return false;
+        }
+        true
+    }
+}
+
 struct Panel {
     key: String,
     anchor: Anchor,
     content: Content,
-    /// Logical size from the last paint.
+    /// Logical box size from the last paint.
     size: (f32, f32),
-    /// Button rects in logical panel coordinates: (row, x0, y0, x1, y1).
-    buttons: Vec<(usize, [f32; 4])>,
+    /// Logical margin around the box in the texture.
+    margin: f32,
+    /// Button rects in logical box coordinates.
+    buttons: Vec<(Vec<usize>, [f32; 4])>,
     texture: Option<Texture>,
     dirty: bool,
     placed: Option<Placed>,
     /// Camera distance, for drawing far world panels first.
     distance: f32,
+    /// Seconds since the panel opened.
+    age: f32,
+    /// Displayed numbers by node path.
+    springs: HashMap<String, Spring>,
+}
+
+/// Shapes text with the embedded fonts.
+pub(crate) struct Fonts {
+    fonts: FontContext,
+    layouts: LayoutContext<[u8; 4]>,
+}
+
+impl Fonts {
+    /// The embedded fonts only; system fonts would make layout differ between machines.
+    pub(crate) fn new() -> Self {
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        for data in [REGULAR, SEMIBOLD, MONO] {
+            collection.register_fonts(Blob::new(std::sync::Arc::new(data)), None);
+        }
+        Self {
+            fonts: FontContext {
+                collection,
+                source_cache: SourceCache::default(),
+            },
+            layouts: LayoutContext::new(),
+        }
+    }
+
+    pub(crate) fn text(&mut self, s: &str, size: f32, bold: bool, mono: bool) -> Text {
+        let mut b = self.layouts.ranged_builder(&mut self.fonts, s, 1.0, true);
+        b.push_default(StyleProperty::FontFamily(FontFamily::named(if mono {
+            MONO_FAMILY
+        } else {
+            SANS
+        })));
+        b.push_default(StyleProperty::FontSize(size));
+        b.push_default(StyleProperty::FontWeight(if bold && !mono {
+            FontWeight::SEMI_BOLD
+        } else {
+            FontWeight::NORMAL
+        }));
+        let mut layout = b.build(s);
+        layout.break_all_lines(None);
+        layout
+    }
 }
 
 pub struct Ui {
-    fonts: FontContext,
-    layouts: LayoutContext<[u8; 4]>,
+    fonts: Fonts,
     vello: vello::Renderer,
     panels: Vec<Panel>,
     scale: f32,
-    pub style: Style,
 }
 
-fn color(c: [u8; 4]) -> Color {
+pub(crate) fn color(c: [u8; 4]) -> Color {
     Color::from_rgba8(c[0], c[1], c[2], c[3])
+}
+
+/// Calls `f` with the path and target of every number a spring animates.
+fn numbers(nodes: &[Node], prefix: &mut Vec<usize>, f: &mut impl FnMut(String, f64)) {
+    for (i, n) in nodes.iter().enumerate() {
+        prefix.push(i);
+        let key = || prefix.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(".");
+        match &n.kind {
+            Kind::Row { children } | Kind::Column { children } | Kind::Grid { children, .. } => {
+                numbers(children, prefix, f)
+            }
+            Kind::Field {
+                value: Value::Number { value: Some(v), .. },
+                ..
+            }
+            | Kind::Readout {
+                value: Value::Number { value: Some(v), .. },
+                ..
+            }
+            | Kind::Gauge { value: Some(v), .. }
+            | Kind::Tape { value: Some(v), .. }
+            | Kind::Bar { value: Some(v), .. }
+                if v.is_finite() =>
+            {
+                f(key(), *v)
+            }
+            _ => {}
+        }
+        prefix.pop();
+    }
 }
 
 impl Ui {
     pub fn new(device: &wgpu::Device) -> Result<Self, String> {
         let start = web_time::Instant::now();
-        let mut collection = Collection::new(CollectionOptions {
-            shared: false,
-            system_fonts: false,
-        });
-        for data in [REGULAR, SEMIBOLD] {
-            collection.register_fonts(Blob::new(std::sync::Arc::new(data)), None);
-        }
+        let fonts = Fonts::new();
         let vello = vello::Renderer::new(
             device,
             vello::RendererOptions {
@@ -182,15 +553,10 @@ impl Ui {
         .map_err(|e| format!("vello: {e}"))?;
         log::info!("ui ready in {} ms", start.elapsed().as_millis());
         Ok(Self {
-            fonts: FontContext {
-                collection,
-                source_cache: SourceCache::default(),
-            },
-            layouts: LayoutContext::new(),
+            fonts,
             vello,
             panels: Vec::new(),
             scale: 1.0,
-            style: Style::default(),
         })
     }
 
@@ -204,26 +570,50 @@ impl Ui {
 
     /// Adds panel `key` or updates it; it repaints only when the content changed.
     pub fn show(&mut self, key: &str, anchor: Anchor, content: Content) {
-        match self.panels.iter_mut().find(|p| p.key == key) {
-            Some(p) => {
+        let i = match self.panels.iter().position(|p| p.key == key) {
+            Some(i) => {
+                let p = &mut self.panels[i];
                 p.anchor = anchor;
-                if p.content != content {
-                    p.content = content;
-                    p.dirty = true;
+                if p.content == content {
+                    return;
                 }
+                p.content = content;
+                p.dirty = true;
+                i
             }
-            None => self.panels.push(Panel {
-                key: key.to_owned(),
-                anchor,
-                content,
-                size: (0.0, 0.0),
-                buttons: Vec::new(),
-                texture: None,
-                dirty: true,
-                placed: None,
-                distance: 0.0,
-            }),
-        }
+            None => {
+                self.panels.push(Panel {
+                    key: key.to_owned(),
+                    anchor,
+                    content,
+                    size: (0.0, 0.0),
+                    margin: 0.0,
+                    buttons: Vec::new(),
+                    texture: None,
+                    dirty: true,
+                    placed: None,
+                    distance: 0.0,
+                    age: 0.0,
+                    springs: HashMap::new(),
+                });
+                self.panels.len() - 1
+            }
+        };
+        // Retarget the springs; new numbers start at their value.
+        let p = &mut self.panels[i];
+        let mut seen = Vec::new();
+        numbers(&p.content.body, &mut Vec::new(), &mut |k, v| {
+            p.springs
+                .entry(k.clone())
+                .and_modify(|s| s.target = v)
+                .or_insert(Spring {
+                    x: v,
+                    v: 0.0,
+                    target: v,
+                });
+            seen.push(k);
+        });
+        p.springs.retain(|k, _| seen.contains(k));
     }
 
     pub fn hide(&mut self, key: &str) {
@@ -239,18 +629,30 @@ impl Ui {
         self.panels.iter().any(|p| p.key == key)
     }
 
-    fn text(&mut self, s: &str, size: f32, bold: bool) -> Layout<[u8; 4]> {
-        let mut b = self.layouts.ranged_builder(&mut self.fonts, s, 1.0, true);
-        b.push_default(StyleProperty::FontFamily(FontFamily::named(FAMILY)));
-        b.push_default(StyleProperty::FontSize(size));
-        b.push_default(StyleProperty::FontWeight(if bold {
-            FontWeight::SEMI_BOLD
-        } else {
-            FontWeight::NORMAL
-        }));
-        let mut layout = b.build(s);
-        layout.break_all_lines(None);
-        layout
+    /// Advances springs and fade-ins by `dt` seconds; returns whether anything still moves, so
+    /// the app keeps drawing frames.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let mut moving = false;
+        for p in &mut self.panels {
+            p.age += dt;
+            moving |= p.age < p.content.look.fade;
+            let response = p.content.look.spring;
+            if response <= 0.0 {
+                for s in p.springs.values_mut() {
+                    s.x = s.target;
+                }
+                continue;
+            }
+            let (mut any, mut changed) = (false, false);
+            for s in p.springs.values_mut() {
+                let before = s.x;
+                any |= s.step(dt, response);
+                changed |= s.x != before;
+            }
+            p.dirty |= changed;
+            moving |= any;
+        }
+        moving
     }
 
     /// Lays out and paints every changed panel into its texture.
@@ -276,101 +678,28 @@ impl Ui {
     }
 
     fn paint_panel(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, i: usize) -> Result<(), String> {
-        let st = self.style.clone();
-        let content = self.panels[i].content.clone();
-        let title = self.text(&content.title, st.title_size, true);
-        let rows: Vec<(Text, Option<Text>)> = content
-            .rows
-            .iter()
-            .map(|r| {
-                let label = self.text(&r.label, st.text_size, r.button);
-                let value = (!r.button).then(|| self.text(&r.value, st.text_size, false));
-                (label, value)
-            })
-            .collect();
-        let label_w = rows
-            .iter()
-            .filter(|(_, v)| v.is_some())
-            .map(|(l, _)| l.width())
-            .fold(0.0, f32::max);
-        let value_w = rows
-            .iter()
-            .filter_map(|(_, v)| v.as_ref())
-            .map(|v| v.width())
-            .fold(0.0, f32::max);
-        let button_w = rows
-            .iter()
-            .filter(|(_, v)| v.is_none())
-            .map(|(l, _)| l.width() + 2.0 * st.padding)
-            .fold(0.0, f32::max);
-        let inner = (label_w + st.column_gap + value_w)
-            .max(title.width())
-            .max(button_w)
-            .max(st.min_width - 2.0 * st.padding);
-        let width = inner + 2.0 * st.padding;
-        let title_h = if content.title.is_empty() {
-            0.0
-        } else {
-            title.height() + 6.0
-        };
-        let rows_h: f32 = content
-            .rows
-            .iter()
-            .map(|r| {
-                if r.button {
-                    st.button_height + 6.0
-                } else {
-                    st.row_height
-                }
-            })
-            .sum();
-        let height = st.padding * 2.0 + title_h + rows_h;
-
+        let p = &self.panels[i];
+        let look = p.content.look.clone();
+        let mut body = Vec::with_capacity(p.content.body.len() + 1);
+        if !p.content.title.is_empty() {
+            body.push(Node::new(Kind::Text {
+                text: p.content.title.clone(),
+                size: Size::Medium,
+                color: None,
+            }));
+        }
+        let title = body.len();
+        body.extend(p.content.body.iter().cloned());
+        let values: HashMap<String, f64> = p.springs.iter().map(|(k, s)| (k.clone(), s.x)).collect();
+        // A halo needs room around the box; one pixel keeps the anti-aliased edge.
+        let margin = if look.glow > 0.0 { look.glow.ceil() + 2.0 } else { 1.0 };
         let mut scene = vello::Scene::new();
-        let base = Affine::scale(self.scale as f64);
-        scene.fill(
-            Fill::NonZero,
-            base,
-            color(st.background),
-            None,
-            &RoundedRect::new(0.0, 0.0, width as f64, height as f64, st.radius as f64),
-        );
-        let mut y = st.padding;
-        if !content.title.is_empty() {
-            draw_text(&mut scene, base, &title, st.padding, y, st.title);
-            y += title_h;
-        }
-        let mut buttons = Vec::new();
-        for (k, (row, (label, value))) in content.rows.iter().zip(&rows).enumerate() {
-            if row.button {
-                let top = y + 3.0;
-                let r = [st.padding, top, width - st.padding, top + st.button_height];
-                scene.fill(
-                    Fill::NonZero,
-                    base,
-                    color(st.button),
-                    None,
-                    &RoundedRect::new(r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64, 6.0),
-                );
-                let tx = (width - label.width()) / 2.0;
-                let ty = top + (st.button_height - label.height()) / 2.0;
-                draw_text(&mut scene, base, label, tx, ty, st.button_text);
-                buttons.push((k, r));
-                y += st.button_height + 6.0;
-            } else {
-                let ty = y + (st.row_height - label.height()) / 2.0;
-                draw_text(&mut scene, base, label, st.padding, ty, st.label);
-                if let Some(v) = value {
-                    let vx = width - st.padding - v.width();
-                    draw_text(&mut scene, base, v, vx, ty, row.color.unwrap_or(st.value));
-                }
-                y += st.row_height;
-            }
-        }
-
+        let base = Affine::scale(self.scale as f64) * Affine::translate((margin as f64, margin as f64));
+        let out = widgets::paint(&mut self.fonts, &mut scene, base, &look, &body, title, &values);
+        let (width, height) = out.size;
         let size = (
-            (width * self.scale).ceil().max(1.0) as u32,
-            (height * self.scale).ceil().max(1.0) as u32,
+            ((width + 2.0 * margin) * self.scale).ceil().max(1.0) as u32,
+            ((height + 2.0 * margin) * self.scale).ceil().max(1.0) as u32,
         );
         let p = &mut self.panels[i];
         if p.texture.as_ref().is_none_or(|t| t.size != size) {
@@ -395,7 +724,8 @@ impl Ui {
             });
         }
         p.size = (width, height);
-        p.buttons = buttons;
+        p.margin = margin;
+        p.buttons = out.buttons;
         let view = &p.texture.as_ref().expect("texture created above").view;
         self.vello
             .render_to_texture(
@@ -417,21 +747,25 @@ impl Ui {
     /// on a target of `viewport` pixels. World panels behind the camera are not placed.
     pub fn place(&mut self, view_proj: Mat4, eye: Vec3, viewport: (u32, u32)) {
         let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
-        let off = self.style.offset * self.scale;
+        let off = OFFSET * self.scale;
         for p in &mut self.panels {
             let (w, h) = (p.size.0 * self.scale, p.size.1 * self.scale);
-            p.placed = match p.anchor {
-                Anchor::Screen(c) => {
-                    let x = match c {
-                        Corner::TopLeft | Corner::BottomLeft => off,
+            let placed = match p.anchor {
+                Anchor::Screen(d) => {
+                    use Dock::*;
+                    let x = match d {
+                        TopLeft | Left | BottomLeft => off,
+                        Top | Center | Bottom => (vw - w) / 2.0,
                         _ => vw - off - w,
                     };
-                    let y = match c {
-                        Corner::TopLeft | Corner::TopRight => off,
+                    let y = match d {
+                        TopLeft | Top | TopRight => off,
+                        Left | Center | Right => (vh - h) / 2.0,
                         _ => vh - off - h,
                     };
                     Some(Placed {
                         rect: [x, y, w, h],
+                        texture: [x, y, w, h],
                         depth: None,
                     })
                 }
@@ -440,6 +774,16 @@ impl Ui {
                     place_world(view_proj, eye, Vec3::from(a), (vw, vh), (w, h), off)
                 }
             };
+            p.placed = placed.map(|mut pl| {
+                let m = p.margin * self.scale * pl.rect[2] / w.max(1e-3);
+                pl.texture = [
+                    pl.rect[0] - m,
+                    pl.rect[1] - m,
+                    pl.rect[2] + 2.0 * m,
+                    pl.rect[3] + 2.0 * m,
+                ];
+                pl
+            });
         }
     }
 
@@ -462,9 +806,37 @@ impl Ui {
             .into_iter()
             .map(|i| {
                 let p = &self.panels[i];
+                let placed = p.placed.expect("filtered in order");
+                let look = &p.content.look;
+                // Device pixels per logical pixel on screen, including the distance scale.
+                let k = placed.rect[2] / p.size.0.max(1e-3);
+                let px = self.scale * p.margin;
+                let opacity = if look.fade > 0.0 {
+                    let t = (p.age / look.fade).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                } else {
+                    1.0
+                };
                 Drawn {
                     view: &p.texture.as_ref().expect("filtered in order").view,
-                    placed: p.placed.expect("filtered in order"),
+                    placed,
+                    opacity,
+                    backdrop: match look.glass {
+                        Some(g) => Some(Backdrop {
+                            shape: [px, px, px + p.size.0 * self.scale, px + p.size.1 * self.scale],
+                            radius: look.radius * self.scale,
+                            blur: g.frost * k,
+                            glass: Some(g.scaled(k)),
+                        }),
+                        None => (look.blur > 0.0 && look.background != Background::None).then_some(Backdrop {
+                            shape: [px, px, px + p.size.0 * self.scale, px + p.size.1 * self.scale],
+                            radius: look.radius * self.scale,
+                            blur: look.blur * k,
+                            glass: None,
+                        }),
+                    },
+                    glow: look.glow * k,
+                    glow_strength: look.glow_strength,
                 }
             })
             .collect()
@@ -485,7 +857,7 @@ impl Ui {
                 .buttons
                 .iter()
                 .find(|(_, b)| lx >= b[0] && lx <= b[2] && ly >= b[1] && ly <= b[3])
-                .map(|(row, _)| *row);
+                .map(|(path, _)| path.clone());
             Some(Hit {
                 key: p.key.clone(),
                 button,
@@ -505,7 +877,9 @@ impl Ui {
                         "anchor": p.anchor,
                         "rect": p.placed.map(|pl| pl.rect),
                         "occlusion_tested": p.placed.is_some_and(|pl| pl.depth.is_some()),
-                        "content": p.content,
+                        "title": p.content.title,
+                        "body": p.content.body,
+                        "buttons": p.buttons.iter().map(|(path, _)| path).collect::<Vec<_>>(),
                     })
                 })
                 .collect(),
@@ -547,11 +921,12 @@ pub fn place_world(
     let fc = view_proj * Vec4::from((front, 1.0));
     Some(Placed {
         rect: [x, y, w, h],
+        texture: [x, y, w, h],
         depth: Some(if fc.w > 1e-3 { fc.z / fc.w } else { 1.0 }),
     })
 }
 
-fn draw_text(scene: &mut vello::Scene, base: Affine, layout: &Layout<[u8; 4]>, x: f32, y: f32, c: [u8; 4]) {
+pub(crate) fn draw_text(scene: &mut vello::Scene, base: Affine, layout: &Layout<[u8; 4]>, x: f32, y: f32, c: [u8; 4]) {
     let at = base * Affine::translate((x as f64, y as f64));
     for line in layout.lines() {
         for item in line.items() {
@@ -628,5 +1003,102 @@ mod tests {
         )
         .unwrap();
         assert_eq!(very_far.rect[2], 200.0 * MIN_SCALE);
+    }
+
+    #[test]
+    fn springs_settle_on_the_target_without_overshoot() {
+        let mut s = Spring {
+            x: 0.0,
+            v: 0.0,
+            target: 100.0,
+        };
+        // Critically damped: monotone, close after one response time, at rest after three.
+        let mut last = 0.0;
+        for _ in 0..18 {
+            s.step(1.0 / 60.0, 0.3);
+            assert!(s.x >= last && s.x <= 100.0);
+            last = s.x;
+        }
+        assert!(s.x > 95.0, "after 0.3 s: {}", s.x);
+        while s.step(1.0 / 60.0, 0.3) {}
+        assert_eq!((s.x, s.v), (100.0, 0.0));
+    }
+
+    fn field(label: &str, v: f64) -> Node {
+        Node::new(Kind::Field {
+            label: label.into(),
+            value: Value::Number {
+                value: Some(v),
+                format: Format::default(),
+            },
+            color: None,
+        })
+    }
+
+    #[test]
+    fn layout_stacks_columns_spreads_rows_and_reports_buttons() {
+        let mut fonts = Fonts::new();
+        let look = Look::default();
+        let values = HashMap::new();
+        let mut paint = |body: &[Node]| {
+            let mut scene = vello::Scene::new();
+            widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, body, 0, &values)
+        };
+        let one = paint(&[field("A", 1.0)]);
+        let three = paint(&[field("A", 1.0), field("B", 2.0), field("C", 3.0)]);
+        // A column grows by one row and one gap per field; width keeps the minimum.
+        assert_eq!(one.size.0, look.min_width);
+        assert!(
+            (three.size.1 - one.size.1 - 2.0 * (22.0 + look.gap)).abs() < 0.5,
+            "{:?} {:?}",
+            one.size,
+            three.size
+        );
+        // A row of two gauges is about twice as wide as one gauge.
+        let gauge = || {
+            Node::new(Kind::Gauge {
+                label: "G".into(),
+                value: Some(1.0),
+                min: 0.0,
+                max: 2.0,
+                format: Format::default(),
+                color: None,
+            })
+        };
+        let single = paint(&[gauge()]);
+        let row = paint(&[Node::new(Kind::Row {
+            children: vec![gauge(), gauge()],
+        })]);
+        assert!(row.size.0 > single.size.0.max(2.0 * 128.0) && row.size.1 == single.size.1);
+        // A button inside a grid comes back with its path and a rect inside the panel.
+        let out = paint(&[Node::new(Kind::Grid {
+            columns: 2,
+            children: vec![
+                field("A", 1.0),
+                Node::new(Kind::Button {
+                    label: "Ack".into(),
+                    path: vec![0, 1],
+                }),
+            ],
+        })]);
+        let [(path, [x0, _, x1, y1])] = out.buttons.as_slice() else {
+            panic!("{:?}", out.buttons)
+        };
+        assert_eq!(path, &[0, 1]);
+        assert!(*x0 > out.size.0 / 2.0 - 1.0 && *x1 <= out.size.0 && *y1 <= out.size.1);
+    }
+
+    #[test]
+    fn numbers_take_digits_from_the_target_and_clocks_count_mission_time() {
+        let f = |unit: &str, digits: Option<u8>, clock: bool| Format {
+            unit: unit.into(),
+            digits,
+            clock,
+        };
+        assert_eq!(widgets::format_number(12.34, 12.0, &f("", None, false)), "12");
+        assert_eq!(widgets::format_number(12.34, 12.5, &f("km", None, false)), "12.3 km");
+        assert_eq!(widgets::format_number(1.0, 1.0, &f("g", Some(2), false)), "1.00 g");
+        assert_eq!(widgets::format_number(-12.7, 0.0, &f("", None, true)), "T-00:00:12");
+        assert_eq!(widgets::format_number(3725.0, 0.0, &f("", None, true)), "T+01:02:05");
     }
 }

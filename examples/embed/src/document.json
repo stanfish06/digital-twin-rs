@@ -1,0 +1,162 @@
+{
+  "bindings": [
+    {
+      "id": "motor-temp",
+      "select": {
+        "family": "motor"
+      },
+      "source": "plant/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [60, "#77AC30"],
+          [80, "#EDB120"]
+        ],
+        "else": "#A2142F"
+      },
+      "target": "color",
+      "opacity": 0.85
+    },
+    {
+      "id": "motor-service",
+      "select": {
+        "family": "motor"
+      },
+      "source": "local/motor/{n}/service",
+      "map": {
+        "thresholds": [[0.5, "#00000000"]],
+        "else": "#4DBEEE"
+      },
+      "target": "outline"
+    }
+  ],
+  "panels": [
+    {
+      "id": "line",
+      "place": {
+        "hud": "top-right"
+      },
+      "title": "Line",
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "plant/line/speed",
+                "label": "Speed",
+                "unit": "m/min",
+                "min": 0,
+                "max": 120,
+                "digits": 0,
+                "width": 132
+              },
+              {
+                "readout": "plant/line/count",
+                "label": "Units",
+                "digits": 0
+              }
+            ],
+            "gap": 8
+          },
+          {
+            "chart": [
+              {
+                "signal": "plant/line/speed",
+                "color": "#4DBEEE"
+              }
+            ],
+            "label": "Speed",
+            "unit": "m/min",
+            "window": 60,
+            "min": 0,
+            "max": 120,
+            "width": 280
+          },
+          {
+            "status": "plant/line/running",
+            "label": "Line",
+            "states": [
+              [0, "Stopped"],
+              [1, "Running"]
+            ],
+            "colors": {
+              "thresholds": [[0.5, "#8D96A3"]],
+              "else": "#77AC30"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "motor-info",
+      "title": "Motor {n}",
+      "rows": [
+        {
+          "gauge": "plant/motor/{n}/temp",
+          "label": "Temperature",
+          "unit": "°C",
+          "min": 20,
+          "max": 100,
+          "digits": 1,
+          "width": 120,
+          "colors": {
+            "thresholds": [
+              [60, "#77AC30"],
+              [80, "#EDB120"]
+            ],
+            "else": "#FF453A"
+          }
+        },
+        {
+          "status": "local/motor/{n}/service",
+          "label": "Service",
+          "states": [
+            [0, "None"],
+            [1, "Requested"]
+          ],
+          "colors": {
+            "thresholds": [[0.5, "#A0A6AF"]],
+            "else": "#4DBEEE"
+          }
+        },
+        {
+          "button": "Request service",
+          "do": [
+            {
+              "toggle": "local/motor/{n}/service"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "motor"
+      },
+      "do": [
+        {
+          "open": "motor-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
+    }
+  ],
+  "theme": {
+    "glass": {},
+    "radius": 22,
+    "accent": "#4DBEEE",
+    "mono": true,
+    "spring": 0.3,
+    "fade": 0.25
+  }
+}

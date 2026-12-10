@@ -161,9 +161,79 @@ impl Store {
     }
 }
 
+/// Recent samples of the signals that charts and trails read (record D25). Only tracked signals
+/// are kept, each in a ring of at most `capacity` samples.
+#[derive(Clone, Debug, Default)]
+pub struct History {
+    rings: HashMap<SignalId, Ring>,
+}
+
+#[derive(Clone, Debug)]
+struct Ring {
+    capacity: usize,
+    samples: std::collections::VecDeque<(i64, f64)>,
+}
+
+impl History {
+    /// Samples kept per signal unless `track` asks for more: 60 s at 60 Hz.
+    pub const DEFAULT_CAPACITY: usize = 3600;
+
+    /// Starts keeping samples of `id` (from the next `record`), or grows its ring.
+    pub fn track(&mut self, id: SignalId, capacity: usize) {
+        let r = self.rings.entry(id).or_insert_with(|| Ring {
+            capacity,
+            samples: Default::default(),
+        });
+        r.capacity = r.capacity.max(capacity);
+    }
+
+    pub fn is_tracked(&self, id: SignalId) -> bool {
+        self.rings.contains_key(&id)
+    }
+
+    /// Appends samples of tracked signals; a sample older than the newest kept one is dropped.
+    pub fn record(&mut self, samples: &[Sample]) {
+        for s in samples {
+            let Some(r) = self.rings.get_mut(&s.id) else { continue };
+            if r.samples.back().is_some_and(|&(t, _)| s.time_ns < t) {
+                continue;
+            }
+            if r.samples.len() == r.capacity {
+                r.samples.pop_front();
+            }
+            r.samples.push_back((s.time_ns, s.value));
+        }
+    }
+
+    /// Kept samples of `id` at or after `from_ns`, oldest first.
+    pub fn since(&self, id: SignalId, from_ns: i64) -> impl Iterator<Item = (i64, f64)> + '_ {
+        let r = self.rings.get(&id);
+        let start = r.map_or(0, |r| r.samples.partition_point(|&(t, _)| t < from_ns));
+        r.into_iter().flat_map(move |r| r.samples.range(start..).copied())
+    }
+
+    /// Time of the newest kept sample of `id`.
+    pub fn latest(&self, id: SignalId) -> Option<i64> {
+        self.rings.get(&id)?.samples.back().map(|&(t, _)| t)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_keeps_tracked_signals_in_bounded_rings() {
+        let mut h = History::default();
+        h.track(1, 3);
+        h.record(&[s(1, 10, 1.0), s(2, 10, 5.0), s(1, 20, 2.0), s(1, 15, 9.0)]);
+        h.record(&[s(1, 30, 3.0), s(1, 40, 4.0)]);
+        assert!(!h.is_tracked(2));
+        assert_eq!(h.since(1, 0).collect::<Vec<_>>(), [(20, 2.0), (30, 3.0), (40, 4.0)]);
+        assert_eq!(h.since(1, 30).count(), 2);
+        assert_eq!(h.latest(1), Some(40));
+        assert_eq!(h.since(2, 0).count(), 0);
+    }
 
     fn s(id: SignalId, t: i64, v: f64) -> Sample {
         Sample {

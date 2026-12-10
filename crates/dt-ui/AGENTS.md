@@ -1,16 +1,20 @@
 # crates/dt-ui
 
-Panels drawn over the 3D view: a title and rows, laid out with parley, painted with vello into one texture per panel, placed next to a world point or at a screen corner, and hit-tested. Read `docs/architecture.md` (UI) and records D10 and D24 in `docs/design.md`.
+Panels drawn over the 3D view: a tree of rows, columns, grids and widgets laid out with taffy and parley, painted with vello into one texture per panel, placed next to a world point or at one of nine screen docks, animated and hit-tested. Read `docs/architecture.md` (UI) and records D10, D24, D26, D28 and D29 in `docs/design.md`.
 
 ## Layout
 
-- `src/lib.rs`: `Ui` (`show`, `hide`, `retain`, `paint`, `place`, `drawn`, `hit`, `tree`), `Content` and `Row`, `Anchor` and `Corner`, `Style`, `place_world`.
-- `fonts/`: Geist Regular and SemiBold (OFL, `fonts/OFL.txt`), compiled in so the browser build needs no font files.
+- `src/lib.rs`: `Ui` (`show`, `hide`, `retain`, `tick`, `paint`, `place`, `drawn`, `hit`, `tree`), `Content`, `Node` and `Kind`, `Look`, `Background` and `Glass`, `Anchor` and `Dock`, `Placed`, `Drawn`, `Spring`, `Fonts`, `place_world`.
+- `src/widgets.rs`: the taffy tree built from `Node`s (intrinsic leaf sizes in `measure`), `paint` (background, border, every leaf), the gauge, tape, chart and timeline painters, `format_number`.
+- `fonts/`: Geist Regular and SemiBold and Geist Mono Medium (OFL, `fonts/OFL.txt`), compiled in so the browser build needs no font files.
 
 ## Rules
 
-- No dependency on `dt-renderer` or `dt-data` (`docs/plan.md` (Parallel work)). The viewer turns `dt_data::PanelView` into `Content` and `Drawn` into `dt_renderer::Overlay`.
+- No dependency on `dt-renderer` or `dt-data` (`docs/plan.md` (Parallel work)). The viewer (`src/present.rs`) turns `dt_data::Node` into `Node` and `Drawn` into `dt_renderer::Overlay`.
 - Panel textures are `rgba8unorm` with straight alpha and sRGB-encoded values, as vello writes them; the renderer's overlay shader converts them. Keep both sides in step.
-- `paint` repaints only panels whose content changed; call `show` every frame with the current content and it costs a comparison.
+- `paint` repaints only panels whose content or animated values changed; call `show` every frame with the current content and it costs a comparison. Call `tick` once a frame; it returns whether springs or fades still move.
+- Leaves have fixed intrinsic sizes; there is no taffy measure callback. A new widget needs a `measure` arm and a painter arm.
+- The texture is the box plus a glow margin: `Placed.rect` is the box (hit tests, `tree`), `Placed.texture` the drawn rect.
 - `place` takes the renderer's `view_proj` (reverse-Z, clip depth 0 to 1). `hit` uses the placement of the last `place`.
-- `tree` is the JSON the viewer writes next to screenshots; `scripts/check-panels.ts` reads its `key`, `rect` and `content` fields.
+- `tree` is the JSON the viewer writes next to screenshots; `scripts/check-panels.ts` and `scripts/check-hud.ts` read its `key`, `rect`, `title` and `body` fields.
+- With `Look.glass` set, `paint` draws no background or border: the renderer draws the glass under the texture. `drawn` scales glass lengths to target pixels.

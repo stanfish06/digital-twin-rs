@@ -66,7 +66,7 @@ fn producer_to_viewer_to_monitor() {
         max_rate_hz: 100.0,
     });
     let got = viewer.wait_for(|i| match i {
-        Incoming::Control(ServerMsg::Document { document }) => Some(document.clone()),
+        Incoming::Control(ServerMsg::Document { document }) => Some(*document.clone()),
         _ => None,
     });
     assert_eq!(got, document, "viewer receives the document first");
@@ -133,7 +133,7 @@ fn producer_to_viewer_to_monitor() {
     );
     rt.block_on(async { hub.set_document(Document::default()) });
     let got = viewer.wait_for(|i| match i {
-        Incoming::Control(ServerMsg::Document { document }) => Some(document.clone()),
+        Incoming::Control(ServerMsg::Document { document }) => Some(*document.clone()),
         _ => None,
     });
     assert!(got.panels.is_empty(), "a document update reaches the viewer");

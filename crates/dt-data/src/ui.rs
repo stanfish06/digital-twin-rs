@@ -1,17 +1,18 @@
-//! The document a runtime sends viewers (bindings, panels, rules), and panel content resolved
-//! from the signal store.
+//! The document a runtime sends viewers: bindings, panels, scene overlays, rules and a theme.
 //!
-//! Panels read signals the same way bindings do: external streams and values that components
-//! write (a button's `set` or `toggle`) live in one `Store`, so a panel row, a count or a
-//! binding can show either.
+//! Panels and scene overlays read signals the same way bindings do: external streams and values
+//! that components write (a button's `set` or `toggle`) live in one `Store`, so a widget, a
+//! count, an overlay or a binding can show either. This module holds the document schema and the
+//! store lookups; the viewer turns specs into drawable `dt_ui` nodes and renderer paths.
 
-use crate::binding::{Binding, Bindings, ColorMap, Mapping, Selector};
+use crate::binding::{Binding, Mapping, Selector};
 use crate::event::Event;
-use crate::signal::{Catalog, Quality, Sample, SignalId, Store};
+use crate::signal::{Catalog, History, Quality, Sample, SignalId, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// The control-plane document: what drives the scene, which panels exist and what events do.
+/// The control-plane document: what drives the scene, which panels and overlays exist, what
+/// events do, and the default panel style.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     #[serde(default)]
@@ -20,9 +21,15 @@ pub struct Document {
     pub panels: Vec<PanelSpec>,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Paths, trails and markers drawn in the scene (record D27).
+    #[serde(default)]
+    pub scene: Vec<SceneSpec>,
+    /// Style every panel starts from; a panel's `style` overrides it field by field.
+    #[serde(default)]
+    pub theme: PanelStyle,
 }
 
-/// A panel template. `title`, row labels, texts and signal paths are templates: `{part}` is the
+/// A panel template. Titles, labels, texts and signal paths are templates: `{part}` is the
 /// subject's PartId, `{family}` its mesh family and `{n}` its position among its family's parts
 /// (the same `{n}` a family binding uses).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -35,33 +42,67 @@ pub struct PanelSpec {
     /// Where the subject part comes from.
     #[serde(default)]
     pub subject: SubjectFrom,
-    /// Open when the document loads. Defaults to true for HUD panels.
+    /// Open when the document loads. Defaults to true for HUD panels and for world panels with
+    /// `at`.
     #[serde(default)]
     pub open: Option<bool>,
-    pub rows: Vec<RowSpec>,
+    /// A world panel's anchor when it is not opened by an event; coordinates may be signals,
+    /// so the panel follows a moving point.
+    #[serde(default)]
+    pub at: Option<[Coord; 3]>,
+    /// Shorthand for a `body` that is one column of these nodes.
+    #[serde(default)]
+    pub rows: Vec<Node>,
+    /// The panel's node tree, laid out under the title (record D26).
+    #[serde(default)]
+    pub body: Option<Node>,
+    #[serde(default)]
+    pub style: PanelStyle,
 }
 
 impl PanelSpec {
     pub fn opens_at_load(&self) -> bool {
-        self.open.unwrap_or(matches!(self.place, Place::Hud(_)))
+        self.open
+            .unwrap_or(matches!(self.place, Place::Hud(_)) || self.at.is_some())
+    }
+
+    /// The nodes under the title: `body` and then `rows`.
+    pub fn nodes(&self) -> impl Iterator<Item = &Node> {
+        self.body.iter().chain(&self.rows)
+    }
+
+    /// The node at `path` (child indices from `nodes()`), for buttons.
+    pub fn node_at(&self, path: &[usize]) -> Option<&Node> {
+        let (first, rest) = path.split_first()?;
+        let mut node = self.nodes().nth(*first)?;
+        for &i in rest {
+            node = node.children()?.get(i)?;
+        }
+        Some(node)
     }
 }
 
-/// A world panel floats next to a point in the scene; a HUD panel is pinned to a screen corner.
+/// A world panel floats next to a point in the scene; a HUD panel is docked to the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Place {
     #[default]
     World,
-    Hud(Corner),
+    Hud(Dock),
 }
 
+/// Where a HUD panel sits: a corner, the middle of an edge, or the centre.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Corner {
+pub enum Dock {
     TopLeft,
+    Top,
     TopRight,
+    Left,
+    Center,
+    Right,
     BottomLeft,
+    Bottom,
     BottomRight,
 }
 
@@ -75,12 +116,431 @@ pub enum SubjectFrom {
     Selection,
 }
 
-/// One row of a panel.
+/// A number or the latest value of a signal (a template).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum RowSpec {
-    /// The latest value of a signal. `states` names values (`[[0, "Closed"], [1, "Open"]]`);
-    /// `colors` colors the value like a color binding.
+pub enum Coord {
+    Number(f64),
+    Signal(String),
+}
+
+/// A color, or a vertical gradient from the first color at the top to the last at the bottom.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Paint {
+    Solid(String),
+    Gradient(Vec<String>),
+}
+
+/// Panel look and effects. Every field is optional so a panel style can override the theme
+/// field by field (`PanelStyle::over`). Lengths are logical pixels.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelStyle {
+    /// Background color or gradient; `"none"` for no background.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<Paint>,
+    /// Hairline border color.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<String>,
+    /// Color of gauges, charts, tapes and bars without a color map.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub padding: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<f32>,
+    /// Blur radius of the scene behind the panel (frosted glass); 0 for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blur: Option<f32>,
+    /// Halo radius around bright content; 0 for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glow: Option<f32>,
+    /// Halo strength, 0 to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glow_strength: Option<f32>,
+    /// Seconds numbers and needles take to settle on a new value (a critically damped spring);
+    /// 0 jumps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spring: Option<f32>,
+    /// Seconds a panel takes to fade in when it opens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fade: Option<f32>,
+    /// Monospaced digits for values.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mono: Option<bool>,
+    /// Liquid glass instead of `background`, `border` and `blur` (D29). A panel's `glass`
+    /// replaces the theme's whole; `{}` is the dark card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass: Option<GlassSpec>,
+}
+
+/// How liquid glass bends what is behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassKind {
+    /// Frosted card: the rim pulls the scene towards the centre under a tint.
+    #[default]
+    Card,
+    /// Clear lens: a bevel bends the scene, splits its colours and catches a rim light.
+    Lens,
+}
+
+/// Liquid glass of a panel; unset fields take the defaults of `kind` (see `GlassSpec::resolved`).
+/// Lengths are logical pixels.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlassSpec {
+    pub kind: GlassKind,
+    /// Tint colour, and how much of the glass it covers (0 to 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<f32>,
+    /// Blur of the scene behind, like CSS `blur()`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frost: Option<f32>,
+    /// Colour intensity of what shows through; 1 keeps it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f32>,
+    /// Push of the scene at the rim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refraction: Option<f32>,
+    /// Card: share of half the shorter side the bend reaches in. Lens: bevel width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<f32>,
+    /// Bend falloff exponent: higher keeps the bend nearer the rim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curve: Option<f32>,
+    /// Colour split along the bend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispersion: Option<f32>,
+    /// Line just inside the rim (colour with alpha) and its width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f32>,
+    /// Outline on the very edge and its width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_width: Option<f32>,
+    /// Lens rim light, inner shading, top reflection and caustic; 0 for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<f32>,
+    /// Drop shadow opacity (0 for none), softness and downward offset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_blur: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_offset: Option<f32>,
+}
+
+/// A `GlassSpec` with every field set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlassLook {
+    pub kind: GlassKind,
+    pub tint: String,
+    pub cover: f32,
+    pub frost: f32,
+    pub saturation: f32,
+    pub refraction: f32,
+    pub depth: f32,
+    pub curve: f32,
+    pub dispersion: f32,
+    pub line: String,
+    pub line_width: f32,
+    pub outline: String,
+    pub outline_width: f32,
+    pub light: f32,
+    pub shadow: f32,
+    pub shadow_blur: f32,
+    pub shadow_offset: f32,
+}
+
+impl GlassSpec {
+    /// Unset fields from the kind's defaults. Card: the dark GlassCard of the reference kit
+    /// (a 62% #282828 tint, 3 px frost, 1.5 times the saturation, a white line at 45% and a
+    /// black outline at 17%, the rim bend reaching 0.7 of the half size with a curve of 12).
+    /// Lens: its clear slider lens (no tint, a light frost, colour split, rim light).
+    pub fn resolved(&self) -> GlassLook {
+        let card = self.kind == GlassKind::Card;
+        let pick = |v: Option<f32>, c: f32, l: f32| v.unwrap_or(if card { c } else { l });
+        let text =
+            |v: &Option<String>, c: &str, l: &str| v.clone().unwrap_or_else(|| (if card { c } else { l }).to_owned());
+        GlassLook {
+            kind: self.kind,
+            tint: text(&self.tint, "#282828", "#FFFFFF"),
+            cover: pick(self.cover, 0.62, 0.0),
+            frost: pick(self.frost, 3.0, 0.6),
+            saturation: pick(self.saturation, 1.5, 1.1),
+            refraction: pick(self.refraction, 40.0, 18.0),
+            depth: pick(self.depth, 0.7, 20.0),
+            curve: pick(self.curve, 12.0, 2.0),
+            dispersion: pick(self.dispersion, 0.0, 0.12),
+            line: text(&self.line, "#FFFFFF73", "#FFFFFF00"),
+            line_width: pick(self.line_width, 0.95, 0.0),
+            outline: text(&self.outline, "#0000002B", "#00000000"),
+            outline_width: pick(self.outline_width, 0.1, 0.0),
+            light: pick(self.light, 0.0, 0.55),
+            shadow: pick(self.shadow, 0.16, 0.12),
+            shadow_blur: pick(self.shadow_blur, 36.0, 24.0),
+            shadow_offset: pick(self.shadow_offset, 16.0, 12.0),
+        }
+    }
+}
+
+impl PanelStyle {
+    /// `self` with unset fields taken from `base`.
+    pub fn over(&self, base: &PanelStyle) -> PanelStyle {
+        macro_rules! pick {
+            ($($f:ident),*) => { PanelStyle { $($f: self.$f.clone().or_else(|| base.$f.clone()),)* } };
+        }
+        pick!(
+            background,
+            border,
+            accent,
+            text,
+            label,
+            radius,
+            padding,
+            gap,
+            blur,
+            glow,
+            glow_strength,
+            spring,
+            fade,
+            mono,
+            glass
+        )
+    }
+}
+
+/// Layout properties every node takes, in logical pixels.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoxSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub padding: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    /// Share of the free space along the parent's main axis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grow: Option<f32>,
+    /// Alignment of children across the main axis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align: Option<Align>,
+    /// Distribution of children along the main axis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub justify: Option<Justify>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    Between,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    Huge,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberFormat {
+    #[default]
+    Number,
+    /// Seconds as a mission clock: `T-00:01:05`, `T+00:02:30`.
+    Clock,
+}
+
+/// One chart series: a signal path, or a path with a color and a legend label.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SeriesSpec {
+    Path(String),
+    Styled {
+        signal: String,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        label: String,
+    },
+}
+
+impl SeriesSpec {
+    pub fn signal(&self) -> &str {
+        match self {
+            SeriesSpec::Path(p) | SeriesSpec::Styled { signal: p, .. } => p,
+        }
+    }
+}
+
+/// A node of a panel: a container or a widget. Each variant is told apart by its one required
+/// key (`row`, `gauge`, `signal`, ...); the shared `BoxSpec` keys sit next to it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Node {
+    /// Children side by side.
+    Row {
+        row: Vec<Node>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// Children stacked.
+    Column {
+        column: Vec<Node>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// Children in `columns` equal columns.
+    Grid {
+        grid: Vec<Node>,
+        columns: u16,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// A large number with a label and unit.
+    Readout {
+        readout: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        unit: String,
+        #[serde(default)]
+        digits: Option<u8>,
+        #[serde(default)]
+        states: Vec<(f64, String)>,
+        #[serde(default)]
+        colors: Option<Mapping>,
+        #[serde(default)]
+        size: TextSize,
+        #[serde(default)]
+        format: NumberFormat,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// An arc gauge from `min` to `max` with the value in the middle.
+    Gauge {
+        gauge: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        unit: String,
+        #[serde(default)]
+        digits: Option<u8>,
+        min: f64,
+        max: f64,
+        #[serde(default)]
+        colors: Option<Mapping>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// A vertical scale that moves under a fixed pointer; `span` is the visible range and
+    /// `step` the tick spacing.
+    Tape {
+        tape: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        unit: String,
+        #[serde(default)]
+        digits: Option<u8>,
+        span: f64,
+        step: f64,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// A horizontal fill from `min` to `max`.
+    Bar {
+        bar: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        unit: String,
+        #[serde(default)]
+        digits: Option<u8>,
+        min: f64,
+        max: f64,
+        #[serde(default)]
+        colors: Option<Mapping>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// Line chart of the last `window` seconds of each series, or of the last `window` units of
+    /// signal `x` (a mission clock, a distance). Axis limits default to the data.
+    Chart {
+        chart: Vec<SeriesSpec>,
+        #[serde(default = "default_window")]
+        window: f64,
+        #[serde(default)]
+        x: Option<String>,
+        #[serde(default)]
+        min: Option<f64>,
+        #[serde(default)]
+        max: Option<f64>,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        unit: String,
+        /// Fill under the first series with a fading gradient.
+        #[serde(default)]
+        fill: bool,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// Events on a time axis; signal `timeline` is the current time in seconds. `window` is the
+    /// visible (before, after) seconds around it.
+    Timeline {
+        timeline: String,
+        events: Vec<(f64, String)>,
+        #[serde(default)]
+        window: Option<(f64, f64)>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// A status dot and a label, with the named state on the right.
+    Status {
+        status: String,
+        label: String,
+        #[serde(default)]
+        states: Vec<(f64, String)>,
+        #[serde(default)]
+        colors: Option<Mapping>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// A label and the latest value of a signal. `states` names values
+    /// (`[[0, "Closed"], [1, "Open"]]`); `colors` colors the value like a color binding.
     Signal {
         label: String,
         signal: String,
@@ -92,6 +552,8 @@ pub enum RowSpec {
         states: Vec<(f64, String)>,
         #[serde(default)]
         colors: Option<Mapping>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
     },
     /// How many signals matching `count` (`*` matches any text) are above `above`.
     Count {
@@ -101,21 +563,148 @@ pub enum RowSpec {
         above: f64,
         #[serde(default)]
         colors: Option<Mapping>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
     },
-    /// One row per binding that drives the subject part.
-    Bound {
-        bound: bool,
-    },
+    /// One field per binding that drives the subject part.
+    Bound { bound: bool },
     /// A button that runs `do` with this panel's subject.
     Button {
         button: String,
         #[serde(rename = "do")]
         actions: Vec<Action>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
     },
-    Text {
+    /// A label and a text.
+    Field {
         label: String,
         text: String,
+        #[serde(flatten)]
+        boxed: BoxSpec,
     },
+    /// A line of text.
+    Text {
+        text: String,
+        #[serde(default)]
+        size: TextSize,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// A hairline across the parent.
+    Divider { divider: bool },
+}
+
+fn default_window() -> f64 {
+    60.0
+}
+
+impl Node {
+    pub fn children(&self) -> Option<&[Node]> {
+        match self {
+            Node::Row { row: c, .. } | Node::Column { column: c, .. } | Node::Grid { grid: c, .. } => Some(c),
+            _ => None,
+        }
+    }
+}
+
+/// Something drawn in the scene. Coordinates are meters, Z up; signal coordinates move it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SceneSpec {
+    /// A polyline through fixed or signal-driven points.
+    Path {
+        path: Vec<[Coord; 3]>,
+        #[serde(flatten)]
+        line: LineSpec,
+    },
+    /// The track of a moving point over the last `seconds`, from its x and y signals.
+    Trail {
+        trail: [String; 2],
+        #[serde(default = "default_trail")]
+        seconds: f64,
+        #[serde(flatten)]
+        line: LineSpec,
+    },
+    /// A ring on the floor at `at`, or under every part `on` selects. With `on`, the line's
+    /// signal templates (`when`, `value`) take that part as the subject.
+    Marker {
+        marker: MarkerShape,
+        #[serde(default)]
+        at: Option<[Coord; 3]>,
+        #[serde(default)]
+        on: Option<Selector>,
+        #[serde(default = "default_radius")]
+        radius: f32,
+        #[serde(flatten)]
+        line: LineSpec,
+    },
+}
+
+fn default_trail() -> f64 {
+    10.0
+}
+
+fn default_radius() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerShape {
+    Ring,
+}
+
+/// How a scene overlay line looks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LineSpec {
+    pub color: String,
+    /// Signal whose value picks the color through `colors`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colors: Option<Mapping>,
+    /// Shown only while this signal is non-zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// Core width in meters.
+    pub width: f32,
+    /// Halo, 0 for none; it reaches `width * (1 + 3 * glow)`.
+    pub glow: f32,
+    /// Dash period in meters, 0 for a solid line.
+    pub dash: f32,
+    /// Dash motion along the line in m/s.
+    pub speed: Coord,
+    /// Lie on the floor (true) or face the camera.
+    pub flat: bool,
+    /// Brightness multiplier.
+    pub intensity: f32,
+    /// Pulses per second of a marker's radius and brightness, 0 for none.
+    pub pulse: f32,
+    /// Height above the floor for floor coordinates that are not given.
+    pub z: f32,
+}
+
+impl Default for LineSpec {
+    fn default() -> Self {
+        Self {
+            color: "#4DBEEE".into(),
+            value: None,
+            colors: None,
+            when: None,
+            width: 0.08,
+            glow: 0.6,
+            dash: 0.0,
+            speed: Coord::Number(0.0),
+            flat: true,
+            intensity: 1.5,
+            pulse: 0.0,
+            z: 0.02,
+        }
+    }
 }
 
 /// "When an event of type `on` about a part that `select` picks happens, run `do`."
@@ -181,25 +770,6 @@ pub fn expand(template: &str, subject: Option<&Subject>) -> Option<String> {
     )
 }
 
-/// A resolved panel: what to draw.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct PanelView {
-    pub title: String,
-    pub rows: Vec<RowView>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RowView {
-    pub label: String,
-    pub value: String,
-    /// sRGB color of the value, from `colors`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub color: Option<[u8; 4]>,
-    /// Index of the row in the spec when it is a button.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub button: Option<usize>,
-}
-
 /// Shown for a value that is missing: no subject, or no sample yet.
 pub const MISSING: &str = "\u{2013}";
 
@@ -223,98 +793,100 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Resolves panel templates against the store. Keeps the signals each `count` pattern matched,
-/// extended as the catalog grows.
+/// Store lookups for panel and overlay templates. Keeps the signals each `count` pattern
+/// matched, extended as the catalog grows.
 #[derive(Default)]
 pub struct Resolver {
     counts: HashMap<String, (usize, Vec<SignalId>)>,
 }
 
 impl Resolver {
-    pub fn panel(
-        &mut self,
-        spec: &PanelSpec,
+    /// The id of template `path` for `subject`; `None` when it needs a subject and has none.
+    pub fn id(path: &str, subject: Option<&Subject>, catalog: &mut Catalog) -> Option<SignalId> {
+        expand(path, subject).map(|p| catalog.intern(&p))
+    }
+
+    /// The latest value of template `path`.
+    pub fn value(path: &str, subject: Option<&Subject>, catalog: &mut Catalog, store: &Store) -> Option<f64> {
+        store.get(Self::id(path, subject, catalog)?)
+    }
+
+    pub fn coord(c: &Coord, subject: Option<&Subject>, catalog: &mut Catalog, store: &Store) -> Option<f64> {
+        match c {
+            Coord::Number(v) => Some(*v),
+            Coord::Signal(p) => Self::value(p, subject, catalog, store),
+        }
+    }
+
+    /// How many signals matching `pattern` are above `above`.
+    pub fn count(&mut self, pattern: &str, above: f64, catalog: &Catalog, store: &Store) -> usize {
+        let (seen, ids) = self.counts.entry(pattern.to_owned()).or_default();
+        ids.extend(
+            catalog
+                .entries_from(*seen)
+                .filter(|(_, p)| glob(pattern, p))
+                .map(|(id, _)| id),
+        );
+        *seen = catalog.len();
+        ids.iter()
+            .filter(|&&id| store.get(id).is_some_and(|v| v > above))
+            .count()
+    }
+
+    /// The last `seconds` of template `path` as (seconds before `now_ns`, value), oldest
+    /// first. Starts tracking the signal in `history` on first use.
+    pub fn series(
+        path: &str,
         subject: Option<&Subject>,
+        seconds: f64,
+        now_ns: i64,
         catalog: &mut Catalog,
-        store: &Store,
-        bindings: Option<&Bindings>,
-    ) -> PanelView {
-        let text = |t: &str| expand(t, subject).unwrap_or_else(|| MISSING.to_owned());
-        let mut rows = Vec::new();
-        for (i, row) in spec.rows.iter().enumerate() {
-            match row {
-                RowSpec::Signal {
-                    label,
-                    signal,
-                    unit,
-                    digits,
-                    states,
-                    colors,
-                } => {
-                    let value = expand(signal, subject).and_then(|p| store.get(catalog.intern(&p)));
-                    rows.push(RowView {
-                        label: text(label),
-                        value: format_value(value, unit, *digits, states),
-                        color: value.and_then(|v| ColorMap::new(colors).ok()?.eval(v)),
-                        button: None,
-                    });
-                }
-                RowSpec::Count {
-                    label,
-                    count,
-                    above,
-                    colors,
-                } => {
-                    let (seen, ids) = self.counts.entry(count.clone()).or_default();
-                    ids.extend(
-                        catalog
-                            .entries_from(*seen)
-                            .filter(|(_, p)| glob(count, p))
-                            .map(|(id, _)| id),
-                    );
-                    *seen = catalog.len();
-                    let n = ids
-                        .iter()
-                        .filter(|&&id| store.get(id).is_some_and(|v| v > *above))
-                        .count();
-                    rows.push(RowView {
-                        label: text(label),
-                        value: n.to_string(),
-                        color: ColorMap::new(colors).ok().and_then(|c| c.eval(n as f64)),
-                        button: None,
-                    });
-                }
-                RowSpec::Bound { bound: true } => {
-                    if let (Some(s), Some(b)) = (subject, bindings) {
-                        for (id, sid) in b.signals_for(s.instance) {
-                            rows.push(RowView {
-                                label: id.to_owned(),
-                                value: format_value(store.get(sid), "", None, &[]),
-                                color: None,
-                                button: None,
-                            });
-                        }
-                    }
-                }
-                RowSpec::Bound { bound: false } => {}
-                RowSpec::Button { button, .. } => rows.push(RowView {
-                    label: text(button),
-                    value: String::new(),
-                    color: None,
-                    button: Some(i),
-                }),
-                RowSpec::Text { label, text: t } => rows.push(RowView {
-                    label: text(label),
-                    value: text(t),
-                    color: None,
-                    button: None,
-                }),
+        history: &mut History,
+    ) -> Vec<(f32, f32)> {
+        let Some(id) = Self::id(path, subject, catalog) else {
+            return Vec::new();
+        };
+        history.track(id, History::DEFAULT_CAPACITY);
+        let from = now_ns - (seconds * 1e9) as i64;
+        history
+            .since(id, from)
+            .map(|(t, v)| (((now_ns - t) as f64 * 1e-9) as f32, v as f32))
+            .collect()
+    }
+
+    /// Template `path` against signal `x` (written at the same times) over the last `span` of
+    /// `x`, as (newest x minus x, value), oldest first. Starts tracking both signals.
+    pub fn series_by(
+        path: &str,
+        x: &str,
+        subject: Option<&Subject>,
+        span: f64,
+        catalog: &mut Catalog,
+        history: &mut History,
+    ) -> Vec<(f32, f32)> {
+        let (Some(id), Some(xid)) = (Self::id(path, subject, catalog), Self::id(x, subject, catalog)) else {
+            return Vec::new();
+        };
+        history.track(id, History::DEFAULT_CAPACITY);
+        history.track(xid, History::DEFAULT_CAPACITY);
+        let xs: Vec<(i64, f64)> = history.since(xid, i64::MIN).collect();
+        let Some(&(_, newest)) = xs.last() else {
+            return Vec::new();
+        };
+        let mut xi = xs.iter().peekable();
+        let mut out = Vec::new();
+        for (t, v) in history.since(id, i64::MIN) {
+            while xi.peek().is_some_and(|&&(tx, _)| tx < t) {
+                xi.next();
+            }
+            if let Some(&&(tx, xv)) = xi.peek()
+                && tx == t
+                && newest - xv <= span
+            {
+                out.push(((newest - xv) as f32, v as f32));
             }
         }
-        PanelView {
-            title: text(&spec.title),
-            rows,
-        }
+        out
     }
 }
 
@@ -363,20 +935,34 @@ pub fn action_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signal::Quality;
 
     const DOC: &str = r##"{
+      "theme": {"background": ["#0B0D10E0", "#0B0D1080"], "glow": 6, "spring": 0.25},
       "panels": [
         {"id": "cabinet", "title": "Cabinet {n}", "rows": [
           {"label": "Door", "signal": "cab/{n}/door", "states": [[0, "Closed"], [1, "Open"]],
            "colors": {"thresholds": [[0.5, "#77AC30"]], "else": "#EDB120"}},
-          {"label": "Temp", "signal": "cab/{n}/temp", "unit": "degC"},
           {"button": "Acknowledge", "do": [{"toggle": "local/cab/{n}/ack"}]},
           {"label": "Part", "text": "{part}"}
         ]},
-        {"id": "hud", "place": {"hud": "top-right"}, "rows": [
-          {"label": "Open doors", "count": "cab/*/door"},
-          {"label": "Acknowledged", "count": "local/cab/*/ack"}
-        ]}
+        {"id": "hud", "place": {"hud": "bottom"}, "style": {"glow": 0, "blur": 12},
+         "body": {"row": [
+           {"gauge": "s1/speed", "label": "Speed", "unit": "km/h", "min": 0, "max": 30000, "width": 140},
+           {"column": [
+             {"readout": "t", "format": "clock", "size": "huge"},
+             {"timeline": "t", "events": [[0, "Liftoff"], [62, "Max-Q"]]}
+           ], "grow": 1, "align": "center"},
+           {"chart": ["s1/alt", {"signal": "s2/alt", "color": "#D95319"}], "window": 120, "fill": true},
+           {"text": "Stage 1", "size": "large"},
+           {"divider": true},
+           {"label": "Open doors", "count": "cab/*/door"}
+         ], "gap": 16}}
+      ],
+      "scene": [
+        {"path": [[0, 0, 0.02], [10, 0, 0.02], ["agv/0/x", "agv/0/y", 0.02]], "dash": 1, "speed": "belt/speed"},
+        {"trail": ["agv/0/x", "agv/0/y"], "seconds": 20, "color": "#77AC30"},
+        {"marker": "ring", "on": {"family": "cabinet"}, "when": "cab/{n}/alarm", "radius": 1.2, "pulse": 1}
       ],
       "rules": [
         {"on": "dt.part.click", "select": {"family": "cabinet"}, "do": [{"open": "cabinet"}]},
@@ -395,55 +981,131 @@ mod tests {
     }
 
     #[test]
-    fn panels_show_named_states_counts_and_component_written_values() {
+    fn documents_parse_every_node_kind_scene_overlays_and_style_layers() {
         let doc: Document = serde_json::from_str(DOC).unwrap();
-        assert!(!doc.panels[0].opens_at_load() && doc.panels[1].opens_at_load());
-        let (mut cat, mut store, mut r) = (Catalog::default(), Store::default(), Resolver::default());
+        let hud = &doc.panels[1];
+        assert!(!doc.panels[0].opens_at_load() && hud.opens_at_load());
+        assert_eq!(hud.place, Place::Hud(Dock::Bottom));
+        let Some(Node::Row { row, boxed }) = &hud.body else {
+            panic!("{:?}", hud.body)
+        };
+        assert_eq!(boxed.gap, Some(16.0));
+        let kinds: Vec<&str> = row
+            .iter()
+            .map(|n| match n {
+                Node::Gauge { .. } => "gauge",
+                Node::Column { .. } => "column",
+                Node::Chart { .. } => "chart",
+                Node::Text { .. } => "text",
+                Node::Divider { .. } => "divider",
+                Node::Count { .. } => "count",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["gauge", "column", "chart", "text", "divider", "count"]);
+        let Node::Column { column, .. } = &row[1] else { panic!() };
+        assert!(matches!(
+            column[0],
+            Node::Readout {
+                format: NumberFormat::Clock,
+                size: TextSize::Huge,
+                ..
+            }
+        ));
+        assert!(matches!(column[1], Node::Timeline { .. }));
+        // Rows parse as nodes: a labeled signal, a button and a text field.
+        let rows = &doc.panels[0].rows;
+        assert!(matches!(rows[0], Node::Signal { .. }));
+        assert!(matches!(rows[1], Node::Button { .. }));
+        assert!(matches!(rows[2], Node::Field { .. }));
+        assert!(matches!(doc.panels[0].node_at(&[1]), Some(Node::Button { .. })));
+        assert!(matches!(hud.node_at(&[0, 1, 0]), Some(Node::Readout { .. })));
+        // The panel style overrides the theme field by field.
+        let st = hud.style.over(&doc.theme);
+        assert_eq!((st.glow, st.blur, st.spring), (Some(0.0), Some(12.0), Some(0.25)));
+        assert!(matches!(st.background, Some(Paint::Gradient(ref g)) if g.len() == 2));
+        assert_eq!(doc.scene.len(), 3);
+        assert!(
+            matches!(&doc.scene[0], SceneSpec::Path { line, .. } if line.speed == Coord::Signal("belt/speed".into()))
+        );
+        assert!(matches!(
+            &doc.scene[2],
+            SceneSpec::Marker {
+                on: Some(Selector::Family(_)),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn lookups_read_component_written_values_counts_and_history() {
+        let doc: Document = serde_json::from_str(DOC).unwrap();
+        let (mut cat, mut store, mut r, mut hist) = (
+            Catalog::default(),
+            Store::default(),
+            Resolver::default(),
+            History::default(),
+        );
         write(&mut cat, &mut store, "cab/2/door", 1.0, 1);
         write(&mut cat, &mut store, "cab/3/door", 0.0, 1);
-        write(&mut cat, &mut store, "cab/2/temp", 41.25, 1);
         let s = Subject {
             instance: 9,
             part_id: 77,
             family: "cabinet",
             n: 2,
         };
-        let v = r.panel(&doc.panels[0], Some(&s), &mut cat, &store, None);
-        assert_eq!(v.title, "Cabinet 2");
-        let cells: Vec<(&str, &str)> = v.rows.iter().map(|r| (r.label.as_str(), r.value.as_str())).collect();
-        assert_eq!(
-            cells,
-            [
-                ("Door", "Open"),
-                ("Temp", "41.2 degC"),
-                ("Acknowledge", ""),
-                ("Part", "77")
-            ]
-        );
-        assert_eq!(v.rows[0].color, Some([0xED, 0xB1, 0x20, 255]));
-        assert_eq!(v.rows[2].button, Some(2));
+        assert_eq!(Resolver::value("cab/{n}/door", Some(&s), &mut cat, &store), Some(1.0));
+        assert_eq!(Resolver::value("cab/{n}/door", None, &mut cat, &store), None);
+        assert_eq!(r.count("cab/*/door", 0.0, &cat, &store), 1);
 
-        // The button writes a local signal; the HUD count reads it like any other signal.
-        let RowSpec::Button { actions, .. } = &doc.panels[0].rows[2] else {
+        // The button writes a local signal; a count reads it like any other signal.
+        let Node::Button { actions, .. } = &doc.panels[0].rows[1] else {
             panic!()
         };
         let sample = action_sample(&actions[0], Some(&s), &mut cat, &store, 2).unwrap();
         store.write(&[sample]);
-        let hud = r.panel(&doc.panels[1], None, &mut cat, &store, None);
-        let counts: Vec<&str> = hud.rows.iter().map(|r| r.value.as_str()).collect();
-        assert_eq!(counts, ["1", "1"]);
-        // Toggling again clears it.
+        assert_eq!(r.count("local/cab/*/ack", 0.0, &cat, &store), 1);
         let sample = action_sample(&actions[0], Some(&s), &mut cat, &store, 3).unwrap();
-        assert_eq!(sample.value, 0.0);
+        assert_eq!(sample.value, 0.0, "toggling again clears it");
+
+        // Series: tracked on first use, then recorded.
+        assert!(Resolver::series("s1/alt", None, 10.0, 0, &mut cat, &mut hist).is_empty());
+        let id = cat.get("s1/alt").unwrap();
+        let samples: Vec<Sample> = (0..5)
+            .map(|k| Sample {
+                id,
+                time_ns: k * 1_000_000_000,
+                quality: Quality::Good,
+                value: k as f64,
+            })
+            .collect();
+        hist.record(&samples);
+        let pts = Resolver::series("s1/alt", None, 2.0, 4_000_000_000, &mut cat, &mut hist);
+        assert_eq!(pts, [(2.0, 2.0), (1.0, 3.0), (0.0, 4.0)]);
+        // Against a clock written at the same times: x is the clock's distance from its newest value.
+        let mut hist = History::default();
+        Resolver::series_by("s1/alt", "met", None, 25.0, &mut cat, &mut hist);
+        let met = cat.get("met").unwrap();
+        let clock: Vec<Sample> = samples
+            .iter()
+            .map(|s| Sample {
+                id: met,
+                value: 100.0 + 10.0 * s.value,
+                ..*s
+            })
+            .collect();
+        hist.record(&samples);
+        hist.record(&clock);
+        let by = Resolver::series_by("s1/alt", "met", None, 25.0, &mut cat, &mut hist);
+        assert_eq!(by, [(20.0, 2.0), (10.0, 3.0), (0.0, 4.0)]);
     }
 
     #[test]
-    fn missing_subjects_and_values_show_a_dash() {
-        let doc: Document = serde_json::from_str(DOC).unwrap();
-        let (mut cat, store, mut r) = (Catalog::default(), Store::default(), Resolver::default());
-        let v = r.panel(&doc.panels[0], None, &mut cat, &store, None);
-        assert_eq!(v.title, MISSING);
-        assert!(v.rows.iter().filter(|r| r.button.is_none()).all(|r| r.value == MISSING));
+    fn values_format_with_states_units_and_clock_free_digits() {
+        assert_eq!(format_value(Some(1.0), "", None, &[(1.0, "Open".into())]), "Open");
+        assert_eq!(format_value(Some(41.25), "degC", None, &[]), "41.2 degC");
+        assert_eq!(format_value(Some(3.0), "", None, &[]), "3");
+        assert_eq!(format_value(None, "", None, &[]), MISSING);
     }
 
     #[test]
@@ -461,5 +1123,19 @@ mod tests {
     fn glob_matches_wildcards() {
         assert!(glob("a/*/b", "a/12/b") && glob("*", "x") && glob("a/*", "a/") && glob("a/b", "a/b"));
         assert!(!glob("a/*/b", "a/12/c") && !glob("a/b", "a/bc") && !glob("x*y*z", "xzy"));
+    }
+
+    #[test]
+    fn glass_takes_its_kind_defaults_and_a_panel_glass_replaces_the_theme_glass() {
+        let theme: PanelStyle = serde_json::from_str(r##"{"glass": {}}"##).unwrap();
+        let card = theme.glass.as_ref().unwrap().resolved();
+        assert_eq!(
+            (card.kind, card.cover, card.frost, card.curve),
+            (GlassKind::Card, 0.62, 3.0, 12.0)
+        );
+        let panel: PanelStyle = serde_json::from_str(r##"{"glass": {"kind": "lens", "cover": 0.3}}"##).unwrap();
+        let lens = panel.over(&theme).glass.unwrap().resolved();
+        assert_eq!((lens.kind, lens.cover, lens.light), (GlassKind::Lens, 0.3, 0.55));
+        assert_eq!(PanelStyle::default().over(&theme).glass, theme.glass);
     }
 }

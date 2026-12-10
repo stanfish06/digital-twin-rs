@@ -41,7 +41,7 @@ Three executables share one set of library crates. A Rust application can also l
 |---|---|---|
 | `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
 | `dt-runtime` | native | Loads a scene file, renders in a window or runs headless, serves the API, runs protocol adapters. |
-| `dt-web` | wasm32 + WebGPU | Renders in a browser canvas as a client of a `dt-runtime` server. |
+| `dt-web` | wasm32 + WebGPU | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
 flowchart LR
@@ -178,7 +178,9 @@ flowchart LR
 
 - **Picking.** The renderer copies the ID and depth texel under the cursor into a buffer and maps it asynchronously. The result arrives one or more frames later as kind, PartId (or point or splat index) and world position.
 - **Ghosting and sections.** Ghosted parts draw with weighted blended order-independent transparency. Section planes discard fragments, and a stencil pass per plane draws the cap.
-- **Outlines.** A jump-flood pass grows the selection mask taken from the visibility buffer.
+- **Outlines.** A jump-flood pass grows the selection mask taken from the visibility buffer. Bound outlines (D27) use a separate pass: `InstanceStyle.outline` gives a color per part, and the pass adds a glowing silhouette into the HDR buffer, grouped by color.
+- **Paths (D27).** `set_paths` uploads ribbons (flat on the floor or camera-facing) with width, glow, dash and dash speed; the dash moves with `settings.time` on the GPU. Paths are depth-tested and drawn into HDR before bloom.
+- **Panel effects (D28, D29).** `Overlay` takes an optional backdrop (blurred scene from the bloom mip chain behind a rounded rect), optionally liquid glass in that rect (`Glass`: bend, colour split, saturation, tint, rim light, lines, drop shadow), and a glow around the panel.
 - **Anti-aliasing.** FXAA after tone mapping. The visibility buffer rules out MSAA.
 
 **Shading.** The full-screen pass rebuilds each pixel's position, barycentrics and screen derivatives by intersecting the view ray with the triangle from the visibility buffer, so no attributes are stored per pixel.
@@ -259,7 +261,7 @@ flowchart TD
 ```
 
 - **Layout and paint.** A bound value that keeps a node the same size triggers a repaint of that node and no layout. The painter draws rectangles, paths, glyph runs and images through vello into any texture view, so one tree targets the screen or a world-space panel. A panel texture is redrawn only when its subtree is dirty.
-- **Built so far.** Panels are a title and rows (signal value, count, bound signals, button, text), declared in the document's `panels` and resolved from the signal store by `dt_data::Resolver`. `dt-ui` lays out text with parley (Geist), paints each changed panel with vello into its own texture, and places world panels next to an anchor point and HUD panels at screen corners (D24). The renderer draws them in `encode_overlays`. Layout is a single column, so taffy is not used yet.
+- **Built so far.** A panel's `body` is a tree of rows, columns, grids and widgets (readout, gauge, tape, bar, chart, timeline, status, field, button, text, divider), declared in the document's `panels` with a `theme` and per-panel `style` and resolved from the signal store and history by `dt_data::Resolver` (D25, D26). `dt-ui` lays the tree out with taffy, shapes text with parley (Geist, Geist Mono), paints each changed panel with vello into its own texture, and places world panels next to an anchor point (a part, or signal coordinates with `at`) and HUD panels at one of nine docks (D24). Springs, fade-in, glow, backdrop blur and gradients come from the style (D28); `style.glass` makes the background liquid glass (D29). The renderer draws panels in `encode_overlays`. The document's `scene` adds paths, trails and markers drawn by the renderer (D27).
 - **Widgets.** Container (flex, grid), scroll, text, value readout, gauge, bar, time-series chart, table, image, button, toggle, slider, select. Charts reduce history to one min and max per pixel column.
 - **Labels.** Labels are a renderer pass: instanced glyph quads from a coverage atlas at device pixel size, anchored to nodes, depth-tested or always on top. A screen-space grid drops overlapping labels by priority.
 - **Input.** Hit order is screen UI, then world-space panels (pointer mapped to panel coordinates), then the scene pick. A click on a panel button emits `dt.ui.button`.
@@ -321,8 +323,8 @@ flowchart LR
 | `dt.part.click` | `part_id` (null on empty space), `instance`, `position`, `pixel` |
 | `dt.part.hover` | `part_id`; sent when the hovered part changes |
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
-| `dt.ui.button` | `panel`, `row`, `label`, `part_id`, `instance` |
-| `dt.key.down` | `key`; Escape closes world panels |
+| `dt.ui.button` | `panel`, `node` (index path in the panel body), `label`, `part_id`, `instance` |
+| `dt.key.down` | `key`; Escape closes pop-up world panels (those without `at`) |
 
 ### API
 
@@ -403,6 +405,27 @@ trait Solver {
 ```
 
 Three adapters implement the trait: GPU (compute passes in WGSL), CPU (rapier3d or user Rust) and external (a process that reads parameters and writes field chunks through the API).
+
+## Web embedding
+
+Web applications embed the twin with the `<digital-twin>` element (`packages/web`) or the `<DigitalTwin>` React component (`packages/react`); record D30.
+
+| Piece | Role |
+|---|---|
+| `dt_viewer::Stage` | Renderer, panels, twin and camera; pointer, wheel and key input; renders a frame into a texture view |
+| `dt-web` `Viewer` | wasm-bindgen class over `Stage` drawing into a page canvas; JSON in and out |
+| `<digital-twin>` | Fetches the wasm module and scene, sizes the canvas, forwards input, runs the frame loop, validates results, dispatches events |
+
+| Direction | Element API |
+|---|---|
+| Scene and look | attributes `scene` (scene file URL), `view`, `hdr`, `exposure`, `wasm` (module URL override) |
+| Data in, from the app | `load(document)`, `write({path: value}, time?)` |
+| Data in, from a runtime | attribute `runtime` (stream URL); the runtime sends the document and signals |
+| Commands | `select(partId)`, `focusPart(partId)`, `goTo(view)`, `emit(type, data)` |
+| Events out | `twin-event` DOM events and `on(pattern, handler)` (`*`, `dt.part.*`, or one type): part clicks (with family and `n`) and hovers, panel buttons, keys, camera moves, app events |
+| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `connected()` |
+
+Calls made before the viewer is ready run in order once it is. With a runtime the twin also sends its events to the runtime. The element renders a frame only when input, data, animation or a pending pick needs one.
 
 ## Platform differences
 

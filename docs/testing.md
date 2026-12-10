@@ -43,17 +43,36 @@ naga, which `make test` uses, accepts some WGSL that Chromium's compiler rejects
 The agreed end-to-end check for data in and UI events out:
 
 1. `make runtime` serves the API with `crates/dt-runtime/documents/factory.json` (bindings, panels, rules).
-2. `make signal-gen` streams motor temperatures (25 to 95 degC), cabinet alarms and cabinet door states over the WebSocket.
+2. `make signal-gen` streams motor temperatures (25 to 95 degC), cabinet alarms and door states, belt speed and two AGVs (position, speed, battery, state and a planned path) over the WebSocket.
 3. A viewer joins with `ARGS="--connect ws://127.0.0.1:8320/v1/stream"` (`make viewer` natively, `make viewer-web` in Chromium). Motors recolor green, amber or red at the 60 and 80 degC thresholds, and cabinets in alarm turn amber.
 4. `make events` prints the `dt.part.click`, `dt.part.hover`, `dt.camera.move` and `dt.ui.button` events the viewer sends. A click selects the part (blue).
 5. A click on a motor opens its panel with the live temperature; a click on a cabinet opens a panel with door and alarm state and an Acknowledge button. The button sets `local/cabinet/{n}/ack`: the panel shows "Yes", the Line 1 HUD count goes up, and the cabinet is tinted light blue by the `cabinet-ack` binding. A click on empty space or Escape closes the panel. The panel stays next to its part as the camera moves and shows through at 25% where geometry is in front.
 
-Every step has to work natively and in Chromium. `make live-check` and `make live-check-web` script it: they start the runtime, the generator and an event monitor, render the closeup view with `--pick` and pass when the click event arrives and `scripts/check-panels.ts` finds the motor panel in `closeup-picked-ui.json` with a temperature, at a different place in `closeup-moved-ui.json`. `dt-viewer --shots` writes a `<shot>-ui.json` UI tree (panel keys, rects, row text) next to each shot that has panels.
+6. The aisle view shows the AGV overlays (D27): dashed planned paths, trails and pulsing rings on the floor, an AGV label panel following each AGV, red outlines on cabinets in alarm and amber outlines on motors at 85 degC or more.
+
+Every step has to work natively and in Chromium. `make live-check` and `make live-check-web` script it: they start the runtime, the generator and an event monitor, render the closeup and aisle views with `--pick` and 60 timed frames, and pass when the click event arrives and `scripts/check-panels.ts` finds the motor panel in `closeup-picked-ui.json` with a temperature, at a different place in `closeup-moved-ui.json`, at least 7 scene overlays in `aisle-scene.json`, and the `agv-0` panel placed in `aisle-ui.json`. `dt-viewer --shots` writes a `<shot>-ui.json` UI tree (panel keys, rects, widget values) next to each shot that has panels, and `<shot>-scene.json` (points, color, dash per overlay) when the document has a scene.
+
+The launch HUD check covers the widgets and their cost: `make hud-check` (and `hud-check-web` in Chromium) serves `documents/launch.json`, runs `signal-gen --mode launch` at 30 Hz with the flight clock 40 times faster, and renders the closeup view after 240 frames paced to 60 fps (`--frames`). `scripts/check-hud.ts` passes when the gauges, mission clock and timeline have values, every chart series holds at least 30 points, and `closeup-timing.json` shows frame p95 at most 33 ms, UI paint p95 at most 8 ms and UI paint max at most 50 ms.
 
 | Run | Passes when |
 | --- | --- |
 | `make live-check` | `shots/live-native` holds `closeup.png` with recolored motors and the HUD panels, `closeup-picked.png` with the picked motor in blue and its panel, `closeup-moved.png` with the panel still next to the motor, and `events.jsonl` holds the `dt.part.click` event; `check-panels` prints the panel's title, temperature and rects |
 | `make live-check-web` | The same in `shots/live-web` from Chromium |
+| `make hud-check` | `shots/hud-native/closeup.png` shows the webcast bar (two gauge pairs, the T+ clock, the event timeline), the trajectory charts filled from launch and the vehicle panel with tape and bars; `check-hud` prints the widget counts and frame and paint times |
+| `make hud-check-web` | The same in `shots/hud-web` from Chromium |
+
+## Embedding checks
+
+`make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium (headed, WebGPU on Vulkan). `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`.
+
+| Test | Passes when |
+| --- | --- |
+| renders (plain page and React) | the `line` HUD panel's Speed gauge shows the value the page wrote, and `shots/embed/<page>.png` shows the scene with the panel |
+| page write | moving the speed slider and unchecking Running change the gauge to 95, then 0 |
+| click | a click on the scene puts a `dt.part.click` event with a part id in the page's log |
+| app selection | `select` and `focusPart` on motor 3 come back as a click event with `source: app`, and the `motor-info` panel opens titled "Motor 3" with a temperature (`shots/embed/<page>-selected.png`) |
+| no freeze | no long task reaches 500 ms from page load through orbit, zoom and slider moves |
+| runtime | the runtime page connects, the runtime's `line` panel shows signal values, and a click reaches the page (`shots/embed/runtime.png`) |
 
 ## Benchmark runs
 

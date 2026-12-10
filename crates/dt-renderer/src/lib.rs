@@ -16,8 +16,8 @@ mod shadow;
 pub use env::EnvImage;
 pub use material::{Material, Pattern};
 pub use renderer::{
-    Camera, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT,
-    STATE_SELECTED, Settings,
+    Backdrop, Camera, Glass, GlassBend, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, Path, Pick, PickHit, Renderer,
+    STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SELECTED, Settings,
 };
 pub use scene::{GpuCluster, GpuInstance, GpuLod, GpuMesh, InstanceInput, MeshInput, RenderScene};
 #[cfg(not(target_arch = "wasm32"))]

@@ -13,6 +13,7 @@ log.workspace = true
 parley = { version = "0.14.0", default-features = false, features = ["std", "bytemuck"] }
 serde.workspace = true
 serde_json.workspace = true
+taffy = { version = "0.16.1", default-features = false, features = ["std", "flexbox", "grid", "taffy_tree", "content_size"] }
 vello = { version = "0.12.1", default-features = false, features = ["wgpu"] }
 web-time.workspace = true
 wgpu.workspace = true

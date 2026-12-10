@@ -1,4 +1,5 @@
-// Post: exposure and Khronos PBR Neutral tone mapping into an sRGB target, then FXAA.
+// Post: exposure and Khronos PBR Neutral tone mapping into an sRGB target, then FXAA. The
+// downsample section builds the backdrop blur chain for overlays from the tone-mapped image.
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -73,4 +74,25 @@ fn fs_fxaa(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(a, 1.0);
     }
     return vec4<f32>(b, 1.0);
+}
+
+//@ downsample
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var lin: sampler;
+
+// Dual-filter (Kawase) downsample to half size: the center and four diagonal bilinear taps one
+// source texel away cover a 4x4 source block.
+@fragment
+fn fs_downsample(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let sd = vec2<f32>(textureDimensions(src));
+    // Output size matches the chain's mip sizes: half the source, at least 1.
+    let od = vec2<f32>(max(textureDimensions(src) / 2u, vec2<u32>(1u)));
+    let uv = frag.xy / od;
+    let h = 1.0 / sd;
+    var c = textureSampleLevel(src, lin, uv, 0.0).rgb * 4.0;
+    c += textureSampleLevel(src, lin, uv + vec2<f32>(-h.x, -h.y), 0.0).rgb;
+    c += textureSampleLevel(src, lin, uv + vec2<f32>(h.x, -h.y), 0.0).rgb;
+    c += textureSampleLevel(src, lin, uv + vec2<f32>(-h.x, h.y), 0.0).rgb;
+    c += textureSampleLevel(src, lin, uv + vec2<f32>(h.x, h.y), 0.0).rgb;
+    return vec4<f32>(c / 8.0, 1.0);
 }

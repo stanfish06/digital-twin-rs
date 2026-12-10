@@ -47,6 +47,8 @@ pub enum Target {
     Highlight,
     /// Visible while the value is non-zero.
     Visible,
+    /// Outline color from `map`; no outline where the map gives none.
+    Outline,
 }
 
 /// "Signal `source` drives `target` of the parts `select` picks."
@@ -149,6 +151,20 @@ struct Resolved {
     opacity: u8,
 }
 
+impl Resolved {
+    /// The mapped color of `v` as packed RGBA8 with `opacity` applied, 0 for none.
+    fn packed(&self, v: f64) -> u32 {
+        self.colors.eval(v).map_or(0, |c| {
+            u32::from_le_bytes([c[0], c[1], c[2], ((c[3] as u32 * self.opacity as u32) / 255) as u8])
+        })
+    }
+}
+
+/// The color `map` gives value `v`; `None` without a map, for NaN, or for a bad map.
+pub fn map_color(map: &Option<Mapping>, v: f64) -> Option<[u8; 4]> {
+    ColorMap::new(map).ok()?.eval(v)
+}
+
 /// A binding document resolved against one scene: for each signal, the (binding, instance)
 /// pairs it drives.
 pub struct Bindings {
@@ -168,8 +184,8 @@ impl Bindings {
         let mut bound = 0;
         for (bi, b) in doc.iter().enumerate() {
             let colors = ColorMap::new(&b.map).map_err(|e| format!("binding {:?}: {e}", b.id))?;
-            if b.target == Target::Color && matches!(colors, ColorMap::None) {
-                return Err(format!("binding {:?}: target color needs a map", b.id));
+            if matches!(b.target, Target::Color | Target::Outline) && matches!(colors, ColorMap::None) {
+                return Err(format!("binding {:?}: target {:?} needs a map", b.id, b.target));
             }
             resolved.push(Resolved {
                 id: b.id.clone(),
@@ -243,14 +259,8 @@ impl Bindings {
                 let i = inst as usize;
                 let mut s = states.get(i);
                 match r.target {
-                    Target::Color => {
-                        s.color = match r.colors.eval(v) {
-                            Some(c) => {
-                                u32::from_le_bytes([c[0], c[1], c[2], ((c[3] as u32 * r.opacity as u32) / 255) as u8])
-                            }
-                            None => 0,
-                        };
-                    }
+                    Target::Color => s.color = r.packed(v),
+                    Target::Outline => s.outline = r.packed(v),
                     Target::Highlight => {
                         s.flags = if v != 0.0 {
                             s.flags | InstanceState::HIGHLIGHT

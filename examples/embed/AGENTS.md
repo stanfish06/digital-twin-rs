@@ -1,0 +1,16 @@
+# examples/embed
+
+Vite app that embeds the twin next to page controls, and the Playwright tests for the embedding. Read `docs/testing.md` (Embedding checks) and record D30 in `docs/design.md`.
+
+## Layout
+
+- `index.html`, `src/vanilla.ts`: plain-HTML page; the app feeds `src/document.json` and simulated plant data (`src/plant.ts`) and logs twin events.
+- `react.html`, `src/react.tsx`: the same with `<DigitalTwin>`.
+- `runtime.html`, `src/runtime.ts`: the element joined to a runtime (`?runtime=ws://...`).
+- `tests/embed.spec.ts`: per page: renders, page write changes a panel value, a click reaches the page, app selection opens the part's panel, no long task over 500 ms. `tests/runtime.spec.ts`: the runtime page (needs `DT_RUNTIME_URL`).
+- `public/scenes/factory.bin`: scene file written by `make web-embed` (gitignored).
+
+## Rules
+
+- Tests run in the nix Chromium with the `dt-browser` WebGPU flags, headed, one worker; run them through `make embed-test`, which also starts the runtime and signal generator.
+- Read panel values through `panels()` (the UI tree), not from pixels; screenshots go to `shots/embed` for visual review.

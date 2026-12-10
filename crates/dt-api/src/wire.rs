@@ -68,7 +68,7 @@ pub enum ServerMsg {
     },
     /// The current document (bindings, panels, rules); replaces any earlier one.
     Document {
-        document: Document,
+        document: Box<Document>,
     },
     Event {
         event: Event,

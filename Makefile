@@ -18,13 +18,23 @@ doctor: ## Print tool versions and the Vulkan device
 	@$(RUN) bash -c 'rustc --version; cargo --version; chromium --version; echo "VK_DRIVER_FILES=$${VK_DRIVER_FILES:-unset}"; vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverName" | head -4'
 
 .PHONY: fmt
-fmt: ## Format Rust code
+fmt: ## Format Rust and TypeScript code
 	$(CARGO) fmt --all
+	pnpm exec oxfmt $(JS_DIRS)
 
 .PHONY: lint
-lint: ## Check formatting and run clippy
+lint: js-lint ## Check formatting and run clippy, oxlint and oxfmt
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
+
+# TypeScript packages and examples (pnpm workspace).
+JS_DIRS := packages examples
+
+.PHONY: js-lint
+js-lint: ## Check TypeScript formatting (oxfmt) and lint (oxlint)
+	pnpm install --frozen-lockfile --silent
+	pnpm exec oxfmt --check $(JS_DIRS)
+	pnpm exec oxlint --deny-warnings $(JS_DIRS)
 
 .PHONY: test
 test: ## Run unit tests
@@ -84,6 +94,14 @@ STREAM := ws://$(API)/v1/stream
 DOCUMENT ?= crates/dt-runtime/documents/factory.json
 DENO := $(RUN) deno run --allow-net
 CHECK_PANELS := $(RUN) deno run --allow-read scripts/check-panels.ts
+CHECK_HUD := $(RUN) deno run --allow-read scripts/check-hud.ts
+LAUNCH := crates/dt-runtime/documents/launch.json
+# The live checks: the closeup with a click, then the aisle with the AGVs; timed frames fill charts.
+LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 60 --connect $(STREAM) --pick $(PICK)
+LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
+# The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
+HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
+HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 240 --connect $(STREAM)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
 
@@ -92,7 +110,7 @@ runtime: ## API server with the example document (DOCUMENT=...); viewers join wi
 	$(CARGO) run --release -p dt-runtime -- --listen $(API) --document $(DOCUMENT)
 
 .PHONY: signal-gen
-signal-gen: ## Stream synthetic motor temperatures and cabinet alarms to the runtime (ARGS=..., e.g. ARGS="--hz 30")
+signal-gen: ## Stream synthetic factory signals (or ARGS="--mode launch" for the launch HUD) to the runtime (ARGS=..., e.g. ARGS="--hz 30")
 	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(ARGS)
 
 .PHONY: events
@@ -100,32 +118,56 @@ events: ## Print UI events from the runtime (ARGS=..., e.g. ARGS="--types dt.par
 	$(DENO) scripts/events.ts --url $(STREAM) $(ARGS)
 
 .PHONY: live-check
-live-check: ## Scripted run: runtime, signals, a native viewer shot with a click; passes when the click event arrives and the motor panel opens and follows the camera
+live-check: ## Scripted run: runtime, signals, native viewer shots with a click; passes when the click event arrives, the motor panel opens and follows the camera, and the AGV overlays draw
 	$(CARGO) build --release -p dt-runtime -p dt-viewer
 	@mkdir -p shots/live-native
 	@set -e; \
-	$(RUN) ./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) & rt=$$!; \
+	./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) & rt=$$!; \
 	trap 'kill $$rt $$gen $$ev 2>/dev/null || true' EXIT; sleep 1; \
-	$(DENO) scripts/signal-gen.ts --url $(STREAM) --seconds 30 > /dev/null & gen=$$!; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --hz 30 --seconds 40 > /dev/null & gen=$$!; \
 	$(DENO) scripts/events.ts --url $(STREAM) --types dt.part.click --count 1 --seconds 25 > shots/live-native/events.jsonl & ev=$$!; \
 	sleep 2; \
-	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --connect $(STREAM) --pick $(PICK) --shots shots/live-native $(ARGS); \
+	$(RUN) ./target/release/dt-viewer $(LIVE_ARGS) --shots shots/live-native $(ARGS); \
 	wait $$ev; echo "click event:"; cat shots/live-native/events.jsonl; \
-	$(CHECK_PANELS) shots/live-native
+	$(CHECK_PANELS) shots/live-native $(LIVE_CHECK)
 
 .PHONY: live-check-web
 live-check-web: web-viewer ## live-check with the viewer in Chromium; shots and events in shots/live-web
 	$(CARGO) build --release -p dt-runtime
 	@mkdir -p shots/live-web
 	@set -e; \
-	$(RUN) ./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) & rt=$$!; \
+	./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) & rt=$$!; \
 	trap 'kill $$rt $$gen $$ev 2>/dev/null || true' EXIT; sleep 1; \
-	$(DENO) scripts/signal-gen.ts --url $(STREAM) --seconds 40 > /dev/null & gen=$$!; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --hz 30 --seconds 50 > /dev/null & gen=$$!; \
 	$(DENO) scripts/events.ts --url $(STREAM) --types dt.part.click --count 1 --seconds 35 > shots/live-web/events.jsonl & ev=$$!; \
 	sleep 2; \
-	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --connect $(STREAM) --pick $(PICK) --shots live-web $(ARGS)"; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(LIVE_ARGS) --shots live-web $(ARGS)"; \
 	wait $$ev; echo "click event:"; cat shots/live-web/events.jsonl; \
-	$(CHECK_PANELS) shots/live-web
+	$(CHECK_PANELS) shots/live-web $(LIVE_CHECK)
+
+.PHONY: hud-check
+hud-check: ## Launch HUD run: runtime with documents/launch.json, launch signals at 30 Hz, 240 timed native frames; passes when widgets show values, charts hold history and frame and UI paint times stay in budget (shots/hud-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/hud-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(LAUNCH) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(HUD_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(HUD_ARGS) --shots shots/hud-native $(ARGS); \
+	$(CHECK_HUD) shots/hud-native
+
+.PHONY: hud-check-web
+hud-check-web: web-viewer ## hud-check with the viewer in Chromium (shots/hud-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/hud-web
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(LAUNCH) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(HUD_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(HUD_ARGS) --shots hud-web $(ARGS)"; \
+	$(CHECK_HUD) shots/hud-web
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000
@@ -153,6 +195,33 @@ web-viewer: ## Build dt-viewer for the browser into target/web/viewer, with its 
 	cp bench/web/index.html $(WEB)/viewer/
 	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) --export-scene $(WEB)/scenes
 	@mkdir -p $(WEB)/env && if [ -d assets/env ]; then cp assets/env/*.hdr $(WEB)/env/; fi
+
+# Web embedding: dt-web compiled into packages/web/wasm, the TypeScript packages built, and the
+# example app's scene file in examples/embed/public/scenes.
+EMBED := examples/embed
+
+.PHONY: web-embed
+web-embed: ## Build the <digital-twin> element (dt-web wasm, packages/web, packages/react) and the example's scene
+	$(CARGO) build --release --target wasm32-unknown-unknown -p dt-web
+	$(RUN) wasm-bindgen --target web --out-dir packages/web/wasm $(WASM_OUT)/dt_web.wasm
+	pnpm install --frozen-lockfile --silent
+	pnpm -r --filter './packages/**' build
+	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) --export-scene $(EMBED)/public/scenes
+	mv $(EMBED)/public/scenes/viewer-$(VIEW_PARTS)-s1-v8.bin $(EMBED)/public/scenes/factory.bin
+
+.PHONY: embed-dev
+embed-dev: web-embed ## Serve the embedding example on http://127.0.0.1:5173 (/ plain HTML, /react.html React); open it with dt-browser
+	pnpm --dir $(EMBED) exec vite --host 127.0.0.1
+
+.PHONY: embed-test
+embed-test: web-embed ## Type-check the example and run its Playwright tests in Chromium (app-fed pages, and one against a runtime with signal-gen); screenshots in shots/embed
+	pnpm --dir $(EMBED) exec tsc --noEmit
+	$(CARGO) build --release -p dt-runtime
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) > /dev/null 2>&1 & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --hz 30 --seconds 120 > /dev/null 2>&1 & gen=$$!; \
+	DT_RUNTIME_URL=$(STREAM) $(RUN) pnpm --dir $(EMBED) exec playwright test
 
 .PHONY: viewer-web
 viewer-web: web-viewer ## Interactive viewer in Chromium (VIEW_PARTS=..., ARGS=..., e.g. ARGS="--hdr brick_factory_01.hdr")

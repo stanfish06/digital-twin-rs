@@ -1,5 +1,6 @@
 //! Frame graph: cull -> visibility buffer -> 4 shadow cascades (each culled and drawn depth-only)
-//! -> GTAO -> material and lighting pass into HDR -> tone map -> FXAA into the target.
+//! -> GTAO -> material and lighting pass into HDR -> part outlines -> scene paths -> tone map
+//! -> FXAA into the target. Overlays (UI panels) are drawn over the target afterwards.
 
 use crate::env::{EnvGpu, EnvImage, SPEC_MIPS};
 use crate::gpu::{
@@ -22,6 +23,8 @@ const AO: &str = include_str!("shaders/ao.wgsl");
 const POST: &str = include_str!("shaders/post.wgsl");
 const PICK: &str = include_str!("shaders/pick.wgsl");
 const OVERLAY: &str = include_str!("shaders/overlay.wgsl");
+const OUTLINE: &str = include_str!("shaders/outline.wgsl");
+const PATH: &str = include_str!("shaders/path.wgsl");
 
 /// WGSL source of each renderer module, composed from the shared files.
 fn source(name: &str) -> String {
@@ -31,17 +34,30 @@ fn source(name: &str) -> String {
         "shade" => vec![COMMON.into(), PATTERN.into(), BRDF.into(), SHADE.into()],
         "gtao" | "blur" => vec![COMMON.into(), wgsl_section(AO, name)],
         "tonemap" => vec![COMMON.into(), wgsl_section(POST, name)],
-        "fxaa" => vec![wgsl_section(POST, name)],
+        "fxaa" | "downsample" => vec![wgsl_section(POST, name)],
         "pick" => vec![COMMON.into(), PICK.into()],
         "overlay" => vec![OVERLAY.into()],
+        "outline" => vec![OUTLINE.into()],
+        "path" => vec![COMMON.into(), PATH.into()],
         _ => panic!("no shader module {name}"),
     };
     parts.join("\n")
 }
 
 #[cfg(test)]
-const MODULES: [&str; 9] = [
-    "cull", "raster", "shade", "gtao", "blur", "tonemap", "fxaa", "pick", "overlay",
+const MODULES: [&str; 12] = [
+    "cull",
+    "raster",
+    "shade",
+    "gtao",
+    "blur",
+    "tonemap",
+    "fxaa",
+    "pick",
+    "overlay",
+    "outline",
+    "path",
+    "downsample",
 ];
 
 const VIS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
@@ -106,6 +122,12 @@ pub struct Settings {
     pub shadow_min_texels: f32,
     /// GTAO radius in meters.
     pub ao_radius: f32,
+    /// Seconds; drives the dash motion of paths. The app sets it every frame before `prepare`.
+    pub time: f32,
+    /// Crisp core of part outlines, in pixels.
+    pub outline_width: f32,
+    /// Reach of the outline glow halo, in pixels.
+    pub outline_glow: f32,
 }
 
 impl Default for Settings {
@@ -118,6 +140,9 @@ impl Default for Settings {
             shadow_lod_texels: 1.5,
             shadow_min_texels: 1.0,
             ao_radius: 0.8,
+            time: 0.0,
+            outline_width: 2.0,
+            outline_glow: 8.0,
         }
     }
 }
@@ -216,6 +241,9 @@ struct Layouts {
     fxaa: wgpu::BindGroupLayout,
     pick: wgpu::BindGroupLayout,
     overlay: wgpu::BindGroupLayout,
+    outline: wgpu::BindGroupLayout,
+    path: wgpu::BindGroupLayout,
+    downsample: wgpu::BindGroupLayout,
 }
 
 struct SceneBuffers {
@@ -227,7 +255,7 @@ struct SceneBuffers {
     cluster_triangles: wgpu::Buffer,
     vertices: wgpu::Buffer,
     materials: wgpu::Buffer,
-    /// Per instance (color, flags) for the shading pass.
+    /// Per instance `InstanceStyle` for the shading and outline passes.
     states: wgpu::Buffer,
     pick_at: wgpu::Buffer,
     pick_out: wgpu::Buffer,
@@ -245,6 +273,12 @@ struct Targets {
     tonemap_bg: wgpu::BindGroup,
     fxaa_bg: wgpu::BindGroup,
     pick_bg: wgpu::BindGroup,
+    outline_bg: wgpu::BindGroup,
+    /// Backdrop blur chain for overlays: all levels for sampling, one render view per level, and
+    /// the bind group reading each level's source (the LDR image for level 0).
+    blur_chain: wgpu::TextureView,
+    blur_levels: Vec<wgpu::TextureView>,
+    blur_sources: Vec<wgpu::BindGroup>,
 }
 
 pub struct Renderer {
@@ -290,10 +324,29 @@ pub struct Renderer {
     overlay: wgpu::RenderPipeline,
     /// One `OverlayQuad` per overlay at `OVERLAY_STRIDE`.
     overlay_quads: wgpu::Buffer,
+    downsample: wgpu::RenderPipeline,
+    /// (outline width, outline glow, time, 1 / exposure) for the outline and path passes.
+    fx: wgpu::Buffer,
+    outline: wgpu::RenderPipeline,
+    /// Instances whose outline alpha is above zero; the outline pass is skipped at 0.
+    outlined: Vec<bool>,
+    outline_count: usize,
+    path_pipe: wgpu::RenderPipeline,
+    path_bg: wgpu::BindGroup,
+    path_vertices: Option<wgpu::Buffer>,
+    path_indices: Option<wgpu::Buffer>,
+    path_index_count: u32,
+    path_warned: bool,
 }
 
 const PICK_BYTES: u64 = 32;
-const OVERLAY_QUAD_SIZE: u64 = 32;
+const OVERLAY_QUAD_SIZE: u64 = size_of::<OverlayQuad>() as u64;
+const _: () = assert!(OVERLAY_QUAD_SIZE <= OVERLAY_STRIDE);
+/// Levels of the backdrop blur chain, the half-resolution base included.
+const BLUR_LEVELS: u32 = 6;
+const FX_SIZE: u64 = 16;
+/// Path vertices per frame; points beyond it are dropped.
+const MAX_PATH_VERTICES: usize = 65536;
 /// Uniform offsets must be multiples of 256 bytes.
 const OVERLAY_STRIDE: u64 = 256;
 /// Overlays drawn per frame; more are dropped.
@@ -309,8 +362,83 @@ pub struct Overlay<'a> {
     pub depth: Option<f32>,
     /// Alpha factor where scene geometry is in front of the quad.
     pub occluded_alpha: f32,
+    /// Multiplies the final alpha (fade in and out).
+    pub opacity: f32,
+    /// Frosted-glass blur of the frame behind the panel's background shape.
+    pub backdrop: Option<Backdrop>,
+    /// Halo radius around bright panel content, in target pixels; 0 for none. The texture needs
+    /// a transparent margin this wide for the halo to show.
+    pub glow: f32,
+    /// Halo strength in [0, 1].
+    pub glow_strength: f32,
 }
 
+/// Blurred scene behind an overlay, inside a rounded rectangle of the panel texture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    /// x0, y0, x1, y1 of the panel's background rounded rect, in panel texture pixels.
+    pub shape: [f32; 4],
+    /// Corner radius in texture pixels.
+    pub radius: f32,
+    /// Blur radius in target pixels (the frost, with `glass`).
+    pub blur: f32,
+    /// Liquid glass in the shape instead of a plain blur.
+    pub glass: Option<Glass>,
+}
+
+/// How liquid glass bends the scene behind a panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassBend {
+    /// The rim pulls the scene towards the centre, by `refraction` at the edge, fading as
+    /// (1 - |d| / (depth * half the shorter side))^curve.
+    Card,
+    /// A bevel `depth` pixels wide bends the scene inwards by `refraction * edge^curve`, and lights
+    /// the rim (`light`).
+    Lens,
+}
+
+/// Liquid glass over the blurred scene: bend, colour split, saturation, tint, rim light, lines and
+/// a drop shadow. Lengths are target pixels; colours are sRGB with alpha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glass {
+    pub bend: GlassBend,
+    /// Push at the rim.
+    pub refraction: f32,
+    /// Card: share of half the shorter side the bend reaches in. Lens: bevel width.
+    pub depth: f32,
+    pub curve: f32,
+    /// Colour split along the bend, as a share of it.
+    pub dispersion: f32,
+    /// 1 keeps the scene's colours; above 1 makes them more vivid.
+    pub saturation: f32,
+    /// Tint colour; its alpha is how much of the glass it covers.
+    pub tint: [u8; 4],
+    /// Line just inside the rim, and its width.
+    pub line: [u8; 4],
+    pub line_width: f32,
+    /// Outline on the very edge, and its width.
+    pub outline: [u8; 4],
+    pub outline_width: f32,
+    /// Lens rim light, inner shading, top reflection and caustic, 0 for none.
+    pub light: f32,
+    /// Drop shadow opacity (0 for none), softness and downward offset.
+    pub shadow: f32,
+    pub shadow_blur: f32,
+    pub shadow_offset: f32,
+}
+
+impl Glass {
+    /// Target pixels the drop shadow reaches past the rect.
+    fn reach(&self) -> f32 {
+        if self.shadow > 0.0 {
+            1.5 * self.shadow_blur + 1.6 * self.shadow_offset + 4.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Mirrors `Quad` in `overlay.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OverlayQuad {
@@ -318,6 +446,157 @@ struct OverlayQuad {
     viewport: [f32; 2],
     depth: f32,
     occluded_alpha: f32,
+    shape: [f32; 4],
+    style: [f32; 4],
+    extra: [f32; 4],
+    glass: [f32; 4],
+    glass2: [f32; 4],
+    tint: [f32; 4],
+    line: [f32; 4],
+    outline: [f32; 4],
+    shadow: [f32; 4],
+}
+
+fn unit_rgba(c: [u8; 4]) -> [f32; 4] {
+    c.map(|v| v as f32 / 255.0)
+}
+
+/// A glowing ribbon through world points: an AGV route, a flow line, a ring under a part.
+#[derive(Clone, Copy, Debug)]
+pub struct Path<'a> {
+    /// World meters, Z up.
+    pub points: &'a [Vec3],
+    /// Core width in meters.
+    pub width: f32,
+    /// sRGB, alpha = opacity.
+    pub color: [u8; 4],
+    /// 0 for none; the halo reaches `width * (1 + 3 * glow)` across.
+    pub glow: f32,
+    /// Dash period in meters along the path (half on, half off); 0 for solid.
+    pub dash: f32,
+    /// Dash motion along the path in m/s; negative runs backwards.
+    pub speed: f32,
+    /// Joins the last point to the first.
+    pub closed: bool,
+    /// True: the ribbon lies in the XY plane (floor markings). False: it faces the camera.
+    pub flat: bool,
+    /// HDR multiplier of the color; 1 keeps it as is (before exposure).
+    pub intensity: f32,
+}
+
+/// Mirrors `PathIn` in `path.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct PathVertex {
+    point: [f32; 4],
+    dir: [f32; 4],
+    color: [f32; 4],
+    params: [f32; 4],
+    mode: u32,
+}
+
+fn srgb_to_linear(c: u8) -> f32 {
+    let c = c as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Ribbon geometry for `paths`: two vertices per point (sides -1 and 1) and two triangles per
+/// segment. Paths that would take the vertex count past `max_vertices` are dropped; the flag
+/// says whether any were.
+fn path_geometry(paths: &[Path], max_vertices: usize) -> (Vec<PathVertex>, Vec<u32>, bool) {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    let perp = |d: Vec3| {
+        let v = Vec3::new(-d.y, d.x, 0.0);
+        if v.length_squared() > 1e-10 {
+            v.normalize()
+        } else {
+            Vec3::X
+        }
+    };
+    for path in paths {
+        let mut pts: Vec<Vec3> = Vec::with_capacity(path.points.len());
+        for &q in path.points {
+            if pts.last().is_none_or(|l| l.distance_squared(q) > 1e-12) {
+                pts.push(q);
+            }
+        }
+        if path.closed && pts.len() > 2 && pts[0].distance_squared(pts[pts.len() - 1]) <= 1e-12 {
+            pts.pop();
+        }
+        let closed = path.closed && pts.len() > 2;
+        if pts.len() < 2 || path.width <= 0.0 {
+            continue;
+        }
+        let n = pts.len();
+        // A closed path repeats its first point at the end.
+        let count = if closed { n + 1 } else { n };
+        if verts.len() + 2 * count > max_vertices {
+            return (verts, indices, true);
+        }
+        let i = path.intensity;
+        let color = [
+            srgb_to_linear(path.color[0]) * i,
+            srgb_to_linear(path.color[1]) * i,
+            srgb_to_linear(path.color[2]) * i,
+            path.color[3] as f32 / 255.0,
+        ];
+        let params = [path.width, path.glow.max(0.0), path.dash.max(0.0), path.speed];
+        let base = verts.len() as u32;
+        let mut along = 0.0;
+        for k in 0..count {
+            let at = k % n;
+            let p = pts[at];
+            if k > 0 {
+                along += pts[(k - 1) % n].distance(p);
+            }
+            let d_in = (closed || k > 0).then(|| (p - pts[(at + n - 1) % n]).normalize());
+            let d_out = (closed || k + 1 < count).then(|| (pts[(at + 1) % n] - p).normalize());
+            let dir = match (d_in, d_out) {
+                (Some(a), Some(b)) if path.flat => {
+                    // Miter in the XY plane, its length capped at about 3.3 half-widths.
+                    let (pa, pb) = (perp(a), perp(b));
+                    let m = pa + pb;
+                    if m.length_squared() < 1e-6 {
+                        pb
+                    } else {
+                        let m = m.normalize();
+                        m / m.dot(pa).max(0.3)
+                    }
+                }
+                (Some(a), Some(b)) => {
+                    let t = a + b;
+                    if t.length_squared() < 1e-6 { b } else { t.normalize() }
+                }
+                (Some(d), None) | (None, Some(d)) => {
+                    if path.flat {
+                        perp(d)
+                    } else {
+                        d
+                    }
+                }
+                (None, None) => unreachable!("a path has at least two points"),
+            };
+            for side in [-1.0, 1.0] {
+                verts.push(PathVertex {
+                    point: [p.x, p.y, p.z, along],
+                    dir: [dir.x, dir.y, dir.z, side],
+                    color,
+                    params,
+                    mode: path.flat as u32,
+                });
+            }
+        }
+        for k in 0..count as u32 - 1 {
+            let a = base + 2 * k;
+            indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+        }
+    }
+    (verts, indices, false)
 }
 /// `GpuInstance` size and the offset of its `mesh` field.
 const INSTANCE_BYTES: u64 = 64;
@@ -337,6 +616,11 @@ pub struct InstanceStyle {
     pub color: u32,
     /// `STATE_HIDDEN`, `STATE_HIGHLIGHT`, `STATE_SELECTED`.
     pub flags: u32,
+    /// Silhouette outline color, sRGB RGBA8 with red in the low byte; alpha scales intensity and
+    /// 0 means no outline. Adjacent instances with the same outline color outline as one part.
+    pub outline: u32,
+    /// Padding to 16 bytes; leave it 0 (`..Default::default()`).
+    pub _pad: u32,
 }
 
 /// What is under a pixel.
@@ -378,6 +662,7 @@ fn fullscreen_pipeline(
     pl: &wgpu::PipelineLayout,
     fs: &str,
     format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fs),
@@ -392,7 +677,11 @@ fn fullscreen_pipeline(
             module,
             entry_point: Some(fs),
             compilation_options: Default::default(),
-            targets: &[Some(format.into())],
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
         primitive: Default::default(),
         depth_stencil: None,
@@ -608,6 +897,30 @@ impl Renderer {
                     texture(1, fs, T::Float { filterable: true }, D::D2),
                     sampler(2, fs, wgpu::SamplerBindingType::Filtering),
                     texture(3, fs, T::Depth, D::D2),
+                    texture(4, fs, T::Float { filterable: true }, D::D2),
+                ],
+            ),
+            outline: layout(
+                device,
+                "outline",
+                &[
+                    uniform(0, fs, false, FX_SIZE),
+                    texture(1, fs, T::Uint, D::D2),
+                    storage(2, true, fs),
+                    storage(3, true, fs),
+                ],
+            ),
+            path: layout(
+                device,
+                "path",
+                &[uniform(0, vf, true, CAMERA_SIZE), uniform(1, vf, false, FX_SIZE)],
+            ),
+            downsample: layout(
+                device,
+                "downsample",
+                &[
+                    texture(0, fs, T::Float { filterable: true }, D::D2),
+                    sampler(1, fs, wgpu::SamplerBindingType::Filtering),
                 ],
             ),
         };
@@ -639,7 +952,7 @@ impl Renderer {
             states: empty_buffer(
                 device,
                 "instance states",
-                (scene.instances.len().max(1) * 8) as u64,
+                (scene.instances.len().max(1) * size_of::<InstanceStyle>()) as u64,
                 st | wgpu::BufferUsages::COPY_DST,
             ),
             pick_at: empty_buffer(
@@ -666,6 +979,12 @@ impl Renderer {
             device,
             "ao params",
             16,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let fx = empty_buffer(
+            device,
+            "fx params",
+            FX_SIZE,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
         let limits = device.limits();
@@ -764,6 +1083,75 @@ impl Renderer {
             &pipeline_layout(device, "shade", &[Some(&layouts.geo), Some(&layouts.shade)]),
             "fs_shade",
             HDR_FORMAT,
+            None,
+        );
+        let additive = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let outline = fullscreen_pipeline(
+            device,
+            &m("outline"),
+            &pipeline_layout(device, "outline", &[Some(&layouts.outline)]),
+            "fs_outline",
+            HDR_FORMAT,
+            Some(wgpu::BlendState {
+                color: additive,
+                alpha: additive,
+            }),
+        );
+        let downsample = fullscreen_pipeline(
+            device,
+            &m("downsample"),
+            &pipeline_layout(device, "downsample", &[Some(&layouts.downsample)]),
+            "fs_downsample",
+            LDR_FORMAT,
+            None,
+        );
+        let path_module = m("path");
+        let path_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("path"),
+            layout: Some(&pipeline_layout(device, "path", &[Some(&layouts.path)])),
+            vertex: wgpu::VertexState {
+                module: &path_module,
+                entry_point: Some("vs_path"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<PathVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Uint32
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &path_module,
+                entry_point: Some("fs_path"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            // Reverse-Z: tested against the scene, never written.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let path_bg = bind_group_entries(
+            device,
+            &layouts.path,
+            &[camera_binding(&cameras), fx.as_entire_binding()],
         );
         let tonemap = fullscreen_pipeline(
             device,
@@ -771,6 +1159,7 @@ impl Renderer {
             &pipeline_layout(device, "tonemap", &[Some(&layouts.tonemap)]),
             "fs_tonemap",
             LDR_FORMAT,
+            None,
         );
         let fxaa = fullscreen_pipeline(
             device,
@@ -778,6 +1167,7 @@ impl Renderer {
             &pipeline_layout(device, "fxaa", &[Some(&layouts.fxaa)]),
             "fs_fxaa",
             target_format,
+            None,
         );
         let gtao = compute_with_layout(
             device,
@@ -843,6 +1233,7 @@ impl Renderer {
             &lighting,
             &cameras,
             &ao_params,
+            &fx,
             &shadow_array,
             &env,
             &lin,
@@ -894,6 +1285,17 @@ impl Renderer {
         Self {
             overlay,
             overlay_quads,
+            downsample,
+            fx,
+            outline,
+            outlined: vec![false; scene.instances.len()],
+            outline_count: 0,
+            path_pipe,
+            path_bg,
+            path_vertices: None,
+            path_indices: None,
+            path_index_count: 0,
+            path_warned: false,
             pick: compute_with_layout(
                 device,
                 &pick_module,
@@ -948,6 +1350,7 @@ impl Renderer {
         lighting: &wgpu::Buffer,
         cameras: &wgpu::Buffer,
         ao_params: &wgpu::Buffer,
+        fx: &wgpu::Buffer,
         shadow_array: &wgpu::TextureView,
         env: &EnvGpu,
         lin: &wgpu::Sampler,
@@ -1018,7 +1421,54 @@ impl Renderer {
         );
         let tonemap_bg = bind_group_entries(device, &l.tonemap, &[lighting.as_entire_binding(), TextureView(&hdr)]);
         let fxaa_bg = bind_group_entries(device, &l.fxaa, &[TextureView(&ldr), Sampler(lin)]);
+        let outline_bg = bind_group_entries(
+            device,
+            &l.outline,
+            &[
+                fx.as_entire_binding(),
+                TextureView(&vis),
+                visible.as_entire_binding(),
+                b.states.as_entire_binding(),
+            ],
+        );
+        // Backdrop blur chain: half resolution, each level half the one before.
+        let half = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+        let levels = BLUR_LEVELS.min(half.0.min(half.1).ilog2() + 1);
+        let blur_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("backdrop blur"),
+            size: wgpu::Extent3d {
+                width: half.0,
+                height: half.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: LDR_FORMAT,
+            usage: rt,
+            view_formats: &[],
+        });
+        let blur_chain = blur_tex.create_view(&Default::default());
+        let blur_levels: Vec<wgpu::TextureView> = (0..levels)
+            .map(|k| {
+                blur_tex.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: k,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let blur_sources = (0..levels as usize)
+            .map(|k| {
+                let src = if k == 0 { &ldr } else { &blur_levels[k - 1] };
+                bind_group_entries(device, &l.downsample, &[TextureView(src), Sampler(lin)])
+            })
+            .collect();
         Targets {
+            outline_bg,
+            blur_chain,
+            blur_levels,
+            blur_sources,
             vis,
             depth,
             hdr,
@@ -1040,6 +1490,7 @@ impl Renderer {
             &self.lighting,
             &self.cameras,
             &self.ao_params,
+            &self.fx,
             &self.shadow_array,
             &self.env,
             &self.lin,
@@ -1187,6 +1638,11 @@ impl Renderer {
             0,
             bytemuck::cast_slice(&[s.ao_radius, 0.6, 96.0, self.frame as f32]),
         );
+        queue.write_buffer(
+            &self.fx,
+            0,
+            bytemuck::cast_slice(&[s.outline_width, s.outline_glow, s.time, 1.0 / light.exposure.max(1e-4)]),
+        );
     }
 
     fn cull(&self, encoder: &mut wgpu::CommandEncoder, lists: &Lists, camera: u32) {
@@ -1319,6 +1775,50 @@ impl Renderer {
             &self.shade,
             &[(&self.main.geo_bg, &[0]), (&t.shade_bg, &[])],
         );
+        let hdr_load = wgpu::RenderPassColorAttachment {
+            view: &t.hdr,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        };
+        if self.outline_count > 0 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("outline"),
+                color_attachments: &[Some(hdr_load.clone())],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.outline);
+            pass.set_bind_group(0, &t.outline_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let (Some(vb), Some(ib), true) = (&self.path_vertices, &self.path_indices, self.path_index_count > 0) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("paths"),
+                color_attachments: &[Some(hdr_load)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.path_pipe);
+            pass.set_bind_group(0, &self.path_bg, &[0]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.path_index_count, 0, 0..1);
+        }
         fullscreen(encoder, "tonemap", &t.ldr, &self.tonemap, &[(&t.tonemap_bg, &[])]);
         fullscreen(encoder, "fxaa", target_view, &self.fxaa, &[(&t.fxaa_bg, &[])]);
         if let PickState::Requested(..) = self.pick_state {
@@ -1348,13 +1848,58 @@ impl Renderer {
         if overlays.is_empty() {
             return;
         }
+        let t = &self.targets;
+        let max_level = (t.blur_levels.len() as f32 - 1.0).max(0.0);
         let mut data = vec![0u8; overlays.len() * OVERLAY_STRIDE as usize];
         for (i, o) in overlays.iter().enumerate() {
+            let b = o.backdrop.unwrap_or(Backdrop {
+                shape: [0.0; 4],
+                radius: 0.0,
+                blur: 0.0,
+                glass: None,
+            });
+            let g = b.glass;
+            let mode = match g.map(|g| g.bend) {
+                None => 0.0,
+                Some(GlassBend::Card) => 1.0,
+                Some(GlassBend::Lens) => 2.0,
+            };
+            let g0 = g.unwrap_or(Glass {
+                bend: GlassBend::Card,
+                refraction: 0.0,
+                depth: 0.0,
+                curve: 1.0,
+                dispersion: 0.0,
+                saturation: 1.0,
+                tint: [0; 4],
+                line: [0; 4],
+                line_width: 0.0,
+                outline: [0; 4],
+                outline_width: 0.0,
+                light: 0.0,
+                shadow: 0.0,
+                shadow_blur: 0.0,
+                shadow_offset: 0.0,
+            });
             let q = OverlayQuad {
                 rect: o.rect,
                 viewport: [self.size.0 as f32, self.size.1 as f32],
                 depth: o.depth.unwrap_or(0.0),
                 occluded_alpha: o.occluded_alpha,
+                shape: b.shape,
+                style: [b.radius, b.blur, o.glow.max(0.0), o.glow_strength.clamp(0.0, 1.0)],
+                extra: [
+                    o.opacity.clamp(0.0, 1.0),
+                    if o.backdrop.is_some() { 1.0 } else { 0.0 },
+                    max_level,
+                    g0.shadow_offset,
+                ],
+                glass: [mode, g0.refraction, g0.depth.max(1e-3), g0.curve.max(1e-3)],
+                glass2: [g0.dispersion, g0.saturation, g0.light, g0.reach()],
+                tint: unit_rgba(g0.tint),
+                line: unit_rgba(g0.line),
+                outline: unit_rgba(g0.outline),
+                shadow: [g0.line_width, g0.outline_width, g0.shadow, g0.shadow_blur.max(1.0)],
             };
             let at = i * OVERLAY_STRIDE as usize;
             data[at..at + OVERLAY_QUAD_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&q));
@@ -1386,12 +1931,40 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.targets.depth),
+                            resource: wgpu::BindingResource::TextureView(&t.depth),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&t.blur_chain),
                         },
                     ],
                 })
             })
             .collect();
+        // Blur chain from the tone-mapped frame (still intact in the LDR target after `encode`).
+        if overlays.iter().any(|o| o.backdrop.is_some()) {
+            for (view, source) in t.blur_levels.iter().zip(&t.blur_sources) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("backdrop downsample"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.downsample);
+                pass.set_bind_group(0, source, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("overlay"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1426,9 +1999,22 @@ impl Renderer {
         if styles.is_empty() {
             return;
         }
-        queue.write_buffer(&self.buffers.states, first as u64 * 8, bytemuck::cast_slice(styles));
+        queue.write_buffer(
+            &self.buffers.states,
+            (first * size_of::<InstanceStyle>()) as u64,
+            bytemuck::cast_slice(styles),
+        );
         for (k, s) in styles.iter().enumerate() {
             let i = first + k;
+            let outlined = s.outline >> 24 != 0;
+            if self.outlined[i] != outlined {
+                self.outlined[i] = outlined;
+                if outlined {
+                    self.outline_count += 1;
+                } else {
+                    self.outline_count -= 1;
+                }
+            }
             let hide = s.flags & STATE_HIDDEN != 0;
             if self.hidden[i] != hide {
                 self.hidden[i] = hide;
@@ -1440,6 +2026,46 @@ impl Renderer {
                 );
             }
         }
+    }
+
+    /// Replaces the scene paths drawn by `encode`; an empty slice clears them. Paths past
+    /// `MAX_PATH_VERTICES` vertices (two per point) are dropped with a warning.
+    pub fn set_paths(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paths: &[Path]) {
+        let (verts, indices, dropped) = path_geometry(paths, MAX_PATH_VERTICES);
+        if dropped && !self.path_warned {
+            log::warn!("scene paths exceed {MAX_PATH_VERTICES} vertices; the rest are not drawn");
+            self.path_warned = true;
+        }
+        self.path_index_count = indices.len() as u32;
+        if indices.is_empty() {
+            return;
+        }
+        // Grow each buffer to the next power of two that fits.
+        let fit = |slot: &mut Option<wgpu::Buffer>, bytes: &[u8], label: &str, usage: wgpu::BufferUsages| {
+            if slot.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+                *slot = Some(empty_buffer(
+                    device,
+                    label,
+                    (bytes.len() as u64).next_power_of_two(),
+                    usage | wgpu::BufferUsages::COPY_DST,
+                ));
+            }
+            if let Some(b) = slot {
+                queue.write_buffer(b, 0, bytes);
+            }
+        };
+        fit(
+            &mut self.path_vertices,
+            bytemuck::cast_slice(&verts),
+            "path vertices",
+            wgpu::BufferUsages::VERTEX,
+        );
+        fit(
+            &mut self.path_indices,
+            bytemuck::cast_slice(&indices),
+            "path indices",
+            wgpu::BufferUsages::INDEX,
+        );
     }
 
     /// Asks for what is under pixel (x, y) in the next encoded frame. Returns false while an
@@ -1522,5 +2148,62 @@ mod tests {
         for name in crate::env::SECTIONS {
             validate(name, &wgsl_section(crate::env::ENV_WGSL, name));
         }
+    }
+
+    /// GPU-side mirrors: `InstanceStyle` is one vec4<u32>, `OverlayQuad` fits its uniform slot.
+    #[test]
+    fn mirrored_layouts() {
+        assert_eq!(size_of::<InstanceStyle>(), 16);
+        assert_eq!(size_of::<OverlayQuad>(), 176);
+        assert_eq!(size_of::<PathVertex>(), 68);
+    }
+
+    fn path(points: &[Vec3], closed: bool, flat: bool) -> Path<'_> {
+        Path {
+            points,
+            width: 0.2,
+            color: [255, 128, 0, 255],
+            glow: 1.0,
+            dash: 0.0,
+            speed: 0.0,
+            closed,
+            flat,
+            intensity: 1.0,
+        }
+    }
+
+    #[test]
+    fn path_geometry_open_and_closed() {
+        let square = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let (v, i, dropped) = path_geometry(&[path(&square, false, true)], MAX_PATH_VERTICES);
+        assert!(!dropped);
+        assert_eq!((v.len(), i.len()), (8, 18));
+        assert_eq!(v[7].point[3], 3.0);
+        // Flat miter at the 90 degree corner (1, 0): length sqrt(2), bisecting the sides.
+        let m = Vec3::from_slice(&v[2].dir[..3]);
+        assert!((m.length() - 2f32.sqrt()).abs() < 1e-4);
+        assert!(m.z == 0.0);
+
+        // Closed: the first point repeats at the end, distance runs the full perimeter, and a
+        // duplicate closing point in the input is ignored.
+        let mut closed = square.to_vec();
+        closed.push(square[0]);
+        let (v, i, _) = path_geometry(&[path(&closed, true, false)], MAX_PATH_VERTICES);
+        assert_eq!((v.len(), i.len()), (10, 24));
+        assert_eq!(v[9].point[3], 4.0);
+        assert_eq!(v[0].dir, [v[8].dir[0], v[8].dir[1], v[8].dir[2], -1.0]);
+        assert!(i.iter().all(|&k| (k as usize) < v.len()));
+
+        // Degenerate paths draw nothing; the vertex cap drops whole paths.
+        let (v, _, _) = path_geometry(&[path(&square[..1], false, true)], MAX_PATH_VERTICES);
+        assert!(v.is_empty());
+        let both = [path(&square, false, true), path(&square, false, true)];
+        let (v, _, dropped) = path_geometry(&both, 10);
+        assert_eq!((v.len(), dropped), (8, true));
     }
 }

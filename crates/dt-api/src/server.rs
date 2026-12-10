@@ -200,7 +200,7 @@ async fn connection(hub: Hub, mut socket: WebSocket) -> Result<(), String> {
     let mut epoch_sent = 0u64;
     if role == Role::Viewer {
         let d = document.borrow_and_update().clone();
-        send_msg(&mut socket, &ServerMsg::Document { document: d }).await?;
+        send_msg(&mut socket, &ServerMsg::Document { document: Box::new(d) }).await?;
     }
     let period = Duration::from_secs_f32(1.0 / max_rate_hz.clamp(0.1, 1000.0));
     let mut tick = tokio::time::interval(period);
@@ -232,7 +232,7 @@ async fn connection(hub: Hub, mut socket: WebSocket) -> Result<(), String> {
             r = document.changed(), if role == Role::Viewer => {
                 if r.is_err() { return Ok(()) }
                 let d = document.borrow_and_update().clone();
-                send_msg(&mut socket, &ServerMsg::Document { document: d }).await?;
+                send_msg(&mut socket, &ServerMsg::Document { document: Box::new(d) }).await?;
             }
             _ = tick.tick() => {
                 while let Some(e) = sink.pop() {

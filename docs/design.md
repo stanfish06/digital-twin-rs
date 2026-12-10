@@ -30,6 +30,12 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D22 | Khronos PBR Neutral tone mapping | ACES filmic |
 | D23 | One event bus with Rust hooks and document rules | Callbacks owned by each widget |
 | D24 | World panels as camera-facing textures that fade behind geometry | Panels as fixed planes in the scene |
+| D25 | Per-signal history rings for charts and trails | keeping only the latest value per signal |
+| D26 | Declarative widget tree laid out with taffy | fixed label and value rows |
+| D27 | Scene overlays as GPU ribbons and outlines from bindings | drawing overlays into panel textures |
+| D28 | Panel effects: glow, backdrop blur, gradients, springs, fade | flat panels with instant value changes |
+| D29 | Liquid glass as a panel material | CSS backdrop-filter or an SVG displacement map |
+| D30 | Embed the viewer as a custom element over a page-driven wasm Viewer | Run the dt-viewer winit app in the page |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -446,3 +452,81 @@ Alternatives:
 
 Consequences: panels stay readable and attached; text is sampled from a texture painted at device pixel scale, so it stays sharp while the panel is at full size. A panel behind a pillar shows through at 25%. Panels are not lit and cast no shadows.
 
+## D25. Per-signal history rings for charts and trails
+
+Context: launch and fleet HUDs plot the last seconds or minutes of a signal (altitude against mission time, an AGV's trail). The signal store (D14) keeps only the newest value per signal, so a chart would start empty each time a panel opens.
+
+Decision: `dt_data::History` keeps a bounded ring (`DEFAULT_CAPACITY`, 3600 samples) per tracked signal. The viewer records every batch and every action write into it. A signal is tracked when a chart or trail first reads it, and at document load and on catalog growth through glob patterns taken from the document's chart and trail signals (`{n}`, `{part}` and `{family}` become `*`), so history starts before a panel opens. `Resolver::series` returns (seconds before the newest sample, value); `Resolver::series_by` pairs a signal with another written at the same times (a mission clock, a distance) and returns (newest x minus x, value).
+
+Alternatives:
+
+- Keeping only the latest value per signal: charts would show only what arrived while the panel was open.
+- History on the runtime, fetched over REST: adds a round trip and a server query per chart; the viewer already receives every sample.
+
+Consequences: memory grows with tracked signals only (about 58 KB per signal at full capacity). History starts at connection; older data needs the runtime's history endpoint, which does not exist yet. Charts use the producer's clock, so a viewer with a skewed clock still draws the newest sample at the right edge.
+
+## D26. Declarative widget tree laid out with taffy
+
+Context: a SpaceX-style webcast bar or an FSD-style status column needs gauges, tapes, charts and timelines arranged in rows, columns and grids. The label and value rows of D10 could not express that, and app code should not be needed to build a HUD.
+
+Decision: a panel in the document has `body` (or the older `rows`), a tree of `dt_data::Node`. Containers are `row`, `column` and `grid`; widgets are readout, gauge, tape, bar, chart, timeline, status, signal, count, bound, button, field, text and divider. Each variant is told apart by its one required key, and shared box fields (gap, padding, width, height, grow, align, justify) sit next to it. The viewer resolves the tree to `dt_ui::Node`s with values, and `dt-ui` lays it out with taffy (flexbox and grid). Leaves have fixed intrinsic sizes from their text and kind, so there is no measure callback. A `theme` in the document gives the default `style`, and each panel's style is layered over it. Button events carry the node's index path (`"node": [0, 2]`).
+
+Alternatives:
+
+- Fixed label and value rows: cannot place gauges side by side or a chart under a clock.
+- Rendering HTML in a webview: not available natively, and the panel texture path (D24) would need a second renderer.
+
+Consequences: documents describe complete HUDs; `launch.json` and `factory.json` are the examples. Text-measured leaves keep layout deterministic across native and browser, since only the embedded fonts are used. A panel repaints in full when any value in it changes.
+
+## D27. Scene overlays as GPU ribbons and outlines from bindings
+
+Context: an FSD-style view draws in the scene: planned paths and trails on the floor, rings under objects, flow along a conveyor, and outlines on parts in a state. These must sit in 3D, be hidden by geometry and stay cheap at 60 Hz.
+
+Decision: the document's `scene` lists `path`, `trail` and `marker` entries whose coordinates and colors come from signals. The viewer turns them into `dt_renderer::Path` ribbons each frame (`set_paths`): flat ribbons lifted 2 cm or camera-facing lines, with width, glow, an animated dash moved by `settings.time` on the GPU, and an `intensity` above 1 for bloom. A `marker` with `on` repeats under every part the selector picks, filtered by `when`. Outlines are a binding target: `outline` maps a value to a color in `InstanceState.outline`, and the renderer's outline pass draws the silhouette of those parts additively into HDR, grouped by color.
+
+Alternatives:
+
+- Drawing overlays into panel textures: no depth, no perspective, and nothing ties them to the floor.
+- Extra meshes in the scene: rebuilding meshes for moving paths costs more than one ribbon buffer, and outlines would need per-part mesh copies.
+
+Consequences: paths and outlines are depth-tested and get bloom like lit geometry. Geometry is rebuilt every frame on the CPU (632 points in the factory document); paths past 65536 vertices are dropped whole. Outlines need the visibility buffer, so they follow the renderer's culling.
+
+## D28. Panel effects: glow, backdrop blur, gradients, springs, fade
+
+Context: HUD panels over a moving scene need contrast without hiding it, and values that jump at 30 Hz are hard to read.
+
+Decision: `PanelStyle` sets per-panel effects, all off by default. `blur` blurs the scene behind the panel's rounded box (from the bloom mip chain with a 3x3 tent); `glow` adds a soft halo outside the box, for which the texture gets a margin of ceil(glow) + 2 logical px; `background` takes a solid color or a vertical gradient. `spring` animates numbers with a critically damped spring (response time T, stiffness (2 pi / T)^2, substeps of at most 1/240 s), keyed by node path. `fade` fades a panel in with smoothstep over its first seconds. `Ui::tick` advances springs and fades and reports whether anything still moves, so the viewer redraws only then.
+
+Alternatives:
+
+- Flat panels with instant value changes: numbers flicker at 30 Hz and panels are hard to read over a bright scene.
+- CSS-like transitions on every property: more than these panels need; springs on numbers and a fade cover the cases in the example documents.
+
+Consequences: effects cost GPU time per panel (the blur reads the existing mip chain; glow takes 24 taps). Screenshots tick the UI by 10 s first, so springs and fades are settled in shots.
+
+## D29. Liquid glass as a panel material
+
+Context: the owner asked for the liquid-glass look (github.com/bilalgursen/liquid-glass) on panels: frosted glass whose rim bends what is behind it, with a tint, a rim light and a shadow. Panels are textures over a 3D frame (D24), not DOM elements, so the reference's React components and page snapshot do not apply.
+
+Decision: `style.glass` in a document turns a panel's background into liquid glass. `kind: card` (default) pulls the scene towards the centre at the rim under a frost, a saturation boost and a dark tint, with a light line inside the rim and an outline on the edge; `kind: lens` bends the scene through a bevel, splits its colours and adds a rim light, inner shading and a caustic. Every optic is a field with the kind's default (`GlassSpec::resolved`). The renderer draws it in the overlay pass from the backdrop blur chain (D28): `dt_renderer::Glass` on `Backdrop`, with the overlay quad grown to fit the drop shadow. `dt-ui` skips the panel's own background and border when a panel has glass. `EVIDENCE.md` maps each part to the reference shader.
+
+Alternatives:
+
+- CSS `backdrop-filter` or an SVG displacement map (the reference's fallback): there is no DOM behind a panel, only the rendered frame.
+- A full port of the reference engine (32-tap frost, reflections of neighbouring glass, droplets, cohesion): costs too much per pixel at panel sizes, and panels have no presses or neighbours to react to.
+
+Consequences: glass costs one to three blurred reads of nine taps per panel pixel plus the shadow's SDF, inside the overlay pass. The frost reads half-resolution levels, so a sharp lens (`frost` 0) looks slightly soft. Text colours stay the theme's; a light tint needs dark text in the theme.
+
+## D30. Embed the viewer as a custom element over a page-driven wasm Viewer
+
+Context: the owner wants the twin inside their own web applications, including React apps. The app feeds signals and the document itself (no runtime needed), receives the twin's events, and can also point the twin at a runtime.
+
+Decision: `dt-viewer` becomes a library plus binary. `Stage` (`crates/dt-viewer/src/stage.rs`) holds the renderer, panels, twin, orbit camera and input state and renders into any texture view; the winit app and the browser both drive it. `dt-web` is a wasm-bindgen cdylib whose `Viewer` draws into a canvas the page owns and takes JSON over the boundary: `load` (document), `write` (values by path), `emit`, `select`, `focus`, `take_events`, `panels`, `part_id`, `parts`. `Twin` gained the matching app-fed calls; with `collect_events` it keeps every dispatched event in an outbox. `packages/web` wraps the module in `<digital-twin>`: it fetches the scene, sizes the canvas with a `ResizeObserver` in device pixels, forwards pointer, wheel and key input, calls `frame` from requestAnimationFrame (which renders only when `Stage::wants_frame`), drains the outbox into `twin-event` DOM events validated with effect Schema, and queues calls made before the viewer is ready. `packages/react` is a thin `<DigitalTwin>` component over the element.
+
+Alternatives:
+
+- Run the dt-viewer winit app in the page: winit appends its own canvas and owns the event loop, so the page cannot size the canvas, mount several twins or call into the twin.
+- A React-only component: Vue, Svelte and plain pages would need their own wrappers; a custom element works in all of them, and the React wrapper is 80 lines.
+- Typed bindings through serde-wasm-bindgen: JSON strings keep the Rust side free of JS types; the TypeScript side validates what comes back.
+
+Consequences: one wasm module (8.5 MB, 2.3 MB gzipped) serves every twin on a page; each element has its own device and scene. A twin with no runtime, no animation and no input renders no frames. Selection from the app can target a part out of view; `focus` turns the camera to it, since world pop-ups only draw where their anchor is on screen. Events and values cross as JSON each frame, which is negligible next to the frame itself.

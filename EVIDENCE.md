@@ -1,4 +1,4 @@
-# Evidence: reference frameworks for the event bus and UI panels
+# Evidence: reference codebases
 
 The owner named gpui (github.com/zed-industries/gpui, read at `fatal: not a git repository (or any of the parent directories): .git`) and rune (github.com/anomalyco/rune, read at `fatal: not a git repository (or any of the parent directories): .git`) as references for the UI library work. Neither is a dependency and no code was copied. This file maps what was read in each to where the idea lives here and how it was adapted. `docs/research/ui-layer.md` (section 8) has the same comparison for the docs.
 
@@ -18,3 +18,20 @@ The owner named gpui (github.com/zed-industries/gpui, read at `fatal: not a git 
 
 - gpui's entity, context and window model, and typed actions with key bindings.
 - rune's Taffy layout, springs and transitions, and accessibility tree. Panels here are a single column of rows; layout and animation come with more widget types.
+
+## liquid-glass: panel glass
+
+The owner named liquid-glass (github.com/bilalgursen/liquid-glass, MIT, read at commit 476bd84cf60d344ce76c76625bfde2ece43bfe4b) for a panel style. It draws glass for React components with a WebGL2 fragment shader over a picture of the page. Here the same optics run in the overlay shader over the blurred frame of the 3D scene (D29). No code was copied verbatim; the shader math was rewritten in WGSL with the reference's constants.
+
+| Reference (file read) | What it does there | Here | Adaptation |
+| --- | --- | --- | --- |
+| `src/components/liquid-glass/engine.ts`: `FRAGMENT`, `roundRect`, `radialRatio`, `radialBend` | Card bend: the backdrop is pulled towards the centre by `uRadial`, weighted by (1 - abs(d) / (half * depth))^curve and smoothstep(1.5, -0.5, d) | `overlay.wgsl` `liquid_glass` (card branch) | Same formula in target pixels; the push is `refraction` px instead of a share of the viewport, so it does not grow with the window. |
+| `engine.ts` `frostedRadial`, `frosted` | Frost: 32 taps on a golden-angle spiral, each bent and masked to the shape | `overlay.wgsl` `bent`, `blurred` | One bent point read through the existing 3x3 tent on the blur mip chain (D28): a panel covers far more pixels than a button, and 32 taps per pixel over a 400 x 300 panel cost more than the frame budget allows. Taps are not masked to the shape, so the frost reads a little of the scene just outside the rim. |
+| `engine.ts` `main`: `height`, `normal`, `edge`, `bend = -bendDir * refract * pow(bendEdge, bendCurve)`, `bent` with `split = uDisp * 0.35` | Lens bend from a bevel height field, colours read apart along the bend | `liquid_glass` (lens branch) | Same height function and 42x normal scale; the bend band is the whole bevel (the reference's `edgeBand` share is fixed at 1). |
+| `engine.ts` `main`: vibrancy, tint (`mix(glass, uColor, frostCover)`), top reflection, inner shading bands and ring, rim line with the studio light, fresnel pow 6, caustic, border line and outline | Lighting and colour on sRGB values; `dim(k) = k^(1/2.2)` | `liquid_glass` | Ported in sRGB space as there (the frame is converted to sRGB first and back after). The rim light uses the fixed studio light only: no cursor light, no reflection of neighbouring glass (`uAround`), no glow or pointer light, no cohesion between glasses and no droplets. Top reflection, inner shading and caustic strengths scale with `light` against the slider's 0.55. |
+| `engine.ts` `main`: drop shadow (`near`, `far`, `vFade`, `outside`, `1 - dim(1 - sh)`) | Shadow drawn by the glass canvas around the shape | `liquid_glass` shadow, `vs_overlay` padding | Same formula; the overlay quad grows by the shadow's reach (`Glass::reach`) so it is not cut at the texture. |
+| `glass-card.tsx` `CARD_OPTICS`, `DARK`, `TINT`, `BLUR` | Card defaults: radial bend, depth 0.7, curve 12, saturation 1.5, frost 3 px; dark glass 62% #282828 tint, white line 45% at 0.95 px, black outline 17% at 0.1 px; CSS shadow 0 16.5px 36px and 0 26.4px 55.9px at 8% | `GlassSpec::resolved` (card) in `crates/dt-data/src/ui.rs` | Dark glass is the default, since panels sit over a 3D scene. The two CSS shadow layers become the shader shadow at 0.16 opacity, 36 px soft, 16 px down. The rim push is 40 logical px (the card's 6.5% of a 600 px viewport). |
+| `controls/glass/physics.ts` `sliderOptics` | Lens defaults: refraction 37, bevel 62 on a 120-unit lens, dispersion 0.12, blur 0.35 to 2.2, rim 0.55, top reflection 0.3, inner 0.1, caustic 0.08, shadow 0.12 | `GlassSpec::resolved` (lens) | Lengths rescaled to panel pixels (refraction 18, bevel 20, frost 0.6); no tint by default. |
+| `controls/glass/physics.ts` `stepSpring` | Damped springs for press and hover swell | not taken | Panels are not pressed or hovered; value springs stay critically damped (D28). |
+
+Not taken from liquid-glass: the React components and their behaviour (press swell, droplets, merges, menus, toasts, date reels), the DOM snapshot that feeds the page picture, `refractionMap.ts` (an SVG displacement-map fallback for CSS), light and dark page themes (`tokens.ts`).

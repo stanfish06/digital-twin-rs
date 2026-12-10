@@ -6,6 +6,8 @@ pub struct InstanceState {
     pub color: u32,
     /// `HIDDEN` and `HIGHLIGHT` bits.
     pub flags: u32,
+    /// Outline color as sRGB RGBA8; alpha is the strength, 0 for none.
+    pub outline: u32,
 }
 
 impl InstanceState {

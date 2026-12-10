@@ -1,0 +1,11 @@
+# packages/react
+
+`<DigitalTwin>` (`@digital-twin-rs/react`): a React component over the `<digital-twin>` element from `packages/web`. Read record D30 in `docs/design.md` and `packages/web/AGENTS.md`.
+
+## Layout
+
+- `src/index.tsx`: the component. Props map to element attributes; `document` and `signals` are loaded and written when they change by reference; `onEvent`, `onReady` and `onError` subscribe to the element's DOM events; the ref is the element.
+
+## Rules
+
+- Keep behavior in the element; this package only maps props and events, so plain pages and React apps behave the same.

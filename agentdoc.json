@@ -35,6 +35,22 @@
     {
       "path": "crates/dt-ui",
       "stack": "Rust, vello, parley, wgpu, wasm32"
+    },
+    {
+      "path": "crates/dt-web",
+      "stack": "Rust, wasm-bindgen, wgpu, wasm32"
+    },
+    {
+      "path": "packages/web",
+      "stack": "TypeScript, Web Components, effect, wasm32"
+    },
+    {
+      "path": "packages/react",
+      "stack": "TypeScript, React"
+    },
+    {
+      "path": "examples/embed",
+      "stack": "TypeScript, Vite, React, Playwright"
     }
   ]
 }

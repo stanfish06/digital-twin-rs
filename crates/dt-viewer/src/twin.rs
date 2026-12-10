@@ -6,12 +6,14 @@
 //! hooks (built-in ones and the document's rules) and sends every event to the runtime, then
 //! `upload` restyles changed instances and `sync_panels` hands panel content to `dt_ui`.
 
+use crate::present::{self, Ctx, Parts};
 use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg};
 use dt_data::{
-    Action, Bindings, Bus, Catalog, Document, Event, InstanceState, InstanceStates, PartInfo, Place, Resolver, RowSpec,
-    SignalId, Store, Subject, SubjectFrom, action_sample,
+    Action, Bindings, Bus, Catalog, Document, Event, History, InstanceState, InstanceStates, Node, PanelSpec, PartInfo,
+    Place, Quality, Resolver, Sample, SignalId, Store, Subject, SubjectFrom, action_sample,
 };
 use dt_renderer::{Camera, InstanceStyle, Pick, RenderScene, Renderer, STATE_SELECTED};
+use glam::Vec3;
 
 /// A panel on screen: the document's panel `spec`, about part `subject`, at `anchor`.
 #[derive(Clone, Debug)]
@@ -27,8 +29,15 @@ pub struct World {
     families: Vec<String>,
     /// Position of each instance among the instances of its family (`{n}`).
     ordinals: Vec<usize>,
+    /// World center xyz and radius of each instance, for markers.
+    centers: Vec<[f32; 4]>,
     pub catalog: Catalog,
     pub store: Store,
+    /// Recent samples of the signals charts and trails read.
+    pub history: History,
+    /// Signal patterns (`*` for template placeholders) that charts and trails read, so their
+    /// history starts when the signal first appears rather than when a panel opens.
+    history_patterns: Vec<String>,
     bindings: Option<Bindings>,
     states: InstanceStates,
     pub document: Document,
@@ -94,6 +103,16 @@ impl World {
             document.panels.len(),
             document.rules.len()
         );
+        self.history_patterns = history_patterns(&document);
+        let known: Vec<SignalId> = self
+            .catalog
+            .entries_from(0)
+            .filter(|(_, p)| self.history_patterns.iter().any(|g| dt_data::glob(g, p)))
+            .map(|(id, _)| id)
+            .collect();
+        for id in known {
+            self.history.track(id, History::DEFAULT_CAPACITY);
+        }
         self.document = document;
     }
 
@@ -105,11 +124,12 @@ impl World {
                     log::warn!("no panel {id:?}");
                     return;
                 };
-                let world = self.document.panels[spec].place == Place::World;
-                // One world panel at a time; a HUD panel opens once.
+                // One pop-up (a world panel without `at`) at a time; other panels open once.
                 let panels = &self.document.panels;
+                let popup = |p: &PanelSpec| p.place == Place::World && p.at.is_none();
+                let replaces = popup(&panels[spec]);
                 self.open
-                    .retain(|o| o.spec != spec && !(world && panels[o.spec].place == Place::World));
+                    .retain(|o| o.spec != spec && !(replaces && popup(&panels[o.spec])));
                 self.open.push(Open {
                     spec,
                     subject,
@@ -121,7 +141,8 @@ impl World {
                 self.open.retain(|o| {
                     let p = &panels[o.spec];
                     if id == "*" {
-                        p.place != Place::World
+                        // Escape closes pop-ups; panels pinned with `at` stay.
+                        !(p.place == Place::World && p.at.is_none())
                     } else {
                         &p.id != id
                     }
@@ -134,6 +155,7 @@ impl World {
                 let s = subject.and_then(|i| subject_at(&self.part_ids, &self.families, &self.ordinals, i));
                 if let Some(sample) = action_sample(action, s.as_ref(), &mut self.catalog, &self.store, now) {
                     self.store.write(&[sample]);
+                    self.history.record(&[sample]);
                 }
             }
         }
@@ -168,16 +190,18 @@ impl World {
     }
 
     fn press_button(&mut self, e: &Event) {
-        let (Some(panel), Some(row)) = (
+        let (Some(panel), Some(path)) = (
             e.data.get("panel").and_then(|v| v.as_str()),
-            e.data.get("row").and_then(|v| v.as_u64()),
+            e.data
+                .get("node")
+                .and_then(|v| serde_json::from_value::<Vec<usize>>(v.clone()).ok()),
         ) else {
             return;
         };
         let Some(spec) = self.document.panels.iter().find(|p| p.id == panel) else {
             return;
         };
-        let Some(RowSpec::Button { actions, .. }) = spec.rows.get(row as usize) else {
+        let Some(Node::Button { actions, .. }) = spec.node_at(&path) else {
             return;
         };
         let actions = actions.clone();
@@ -207,6 +231,49 @@ pub struct Twin {
     pub got_document: bool,
     pub got_samples: bool,
     pub closed: Option<String>,
+    /// The last `sync_scene` drew something, so an empty document must clear it.
+    had_marks: bool,
+    /// What the last `sync_scene` drew, for headless checks: points, color, dash, closed.
+    pub marks: Vec<serde_json::Value>,
+    /// With `collect_events`, every dispatched event, until `take_events`.
+    outbox: Vec<Event>,
+    pub collect_events: bool,
+}
+
+/// Glob patterns of the signals the document's charts and trails read.
+fn history_patterns(doc: &Document) -> Vec<String> {
+    fn pattern(t: &str) -> String {
+        ["{n}", "{part}", "{family}"]
+            .iter()
+            .fold(t.to_owned(), |s, p| s.replace(p, "*"))
+    }
+    fn walk(n: &Node, out: &mut Vec<String>) {
+        if let Node::Chart { chart, x, .. } = n {
+            out.extend(chart.iter().map(|c| pattern(c.signal())));
+            out.extend(x.iter().map(|x| pattern(x)));
+        }
+        for c in n.children().unwrap_or(&[]) {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    for p in &doc.panels {
+        for n in p.nodes() {
+            walk(n, &mut out);
+        }
+    }
+    for s in &doc.scene {
+        if let dt_data::SceneSpec::Trail { trail, .. } = s {
+            out.extend(trail.iter().map(|t| pattern(t)));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn expand_title(t: &str, s: Option<&Subject>) -> String {
+    dt_data::expand(t, s).unwrap_or_else(|| dt_data::MISSING.to_owned())
 }
 
 impl Twin {
@@ -236,7 +303,25 @@ impl Twin {
                 *c - 1
             })
             .collect();
+        let centers = scene
+            .instances
+            .iter()
+            .map(|i| {
+                let s = scene.meshes[i.mesh as usize].sphere;
+                let r = i.rows;
+                let c = Vec3::new(
+                    r[0][0] * s[0] + r[0][1] * s[1] + r[0][2] * s[2] + r[0][3],
+                    r[1][0] * s[0] + r[1][1] * s[1] + r[1][2] * s[2] + r[1][3],
+                    r[2][0] * s[0] + r[2][1] * s[1] + r[2][2] * s[2] + r[2][3],
+                );
+                let k = Vec3::new(r[0][0], r[1][0], r[2][0]).length();
+                [c.x, c.y, c.z, s[3] * k]
+            })
+            .collect();
         let world = World {
+            centers,
+            history: History::default(),
+            history_patterns: Vec::new(),
             part_ids: scene
                 .instances
                 .iter()
@@ -278,7 +363,104 @@ impl Twin {
             got_document: false,
             got_samples: false,
             closed: None,
+            had_marks: false,
+            marks: Vec::new(),
+            outbox: Vec::new(),
+            collect_events: false,
         }
+    }
+
+    /// Replaces the document (bindings, panels, rules, scene, theme), as a runtime would.
+    pub fn load_document(&mut self, document: Document) {
+        self.world.load(document);
+        self.got_document = true;
+    }
+
+    /// Writes signal values by path at `time_ns` (Unix nanoseconds), as a runtime batch would:
+    /// bindings, panels, charts and rules see them on the next `update`.
+    pub fn write<'a>(&mut self, values: impl IntoIterator<Item = (&'a str, f64)>, time_ns: i64) {
+        let w = &mut self.world;
+        let samples: Vec<Sample> = values
+            .into_iter()
+            .map(|(path, value)| {
+                let id = w.catalog.intern(path);
+                if !w.history.is_tracked(id) && w.history_patterns.iter().any(|g| dt_data::glob(g, path)) {
+                    w.history.track(id, History::DEFAULT_CAPACITY);
+                }
+                Sample {
+                    id,
+                    time_ns,
+                    quality: Quality::Good,
+                    value,
+                }
+            })
+            .collect();
+        w.store.write(&samples);
+        w.history.record(&samples);
+        self.got_samples |= !samples.is_empty();
+    }
+
+    /// Queues an app event; hooks and rules see it on the next `update`.
+    pub fn emit(&mut self, kind: &str, data: serde_json::Value) {
+        self.bus.emit(kind, data);
+    }
+
+    /// Selects the instance with `part_id` (none: clears the selection) through a click event, so
+    /// rules run as for a click in the view. False when no instance has that id.
+    pub fn select_part(&mut self, part_id: Option<u64>) -> bool {
+        let instance = match part_id {
+            Some(id) => match self.world.part_ids.iter().position(|&p| p == id) {
+                Some(i) => Some(i),
+                None => return false,
+            },
+            None => None,
+        };
+        // Pop-ups anchor at the top of the part's bounding sphere, as a click would on its top.
+        let position = instance.map(|i| {
+            let c = self.world.centers[i];
+            [c[0], c[1], c[2] + c[3]]
+        });
+        let w = &self.world;
+        self.bus.emit(
+            "dt.part.click",
+            serde_json::json!({
+                "part_id": part_id,
+                "instance": instance,
+                "family": instance.map(|i| &w.families[i]),
+                "n": instance.map(|i| w.ordinals[i]),
+                "position": position,
+                "source": "app",
+            }),
+        );
+        true
+    }
+
+    /// The part id of the `n`th part of `family` (the `{n}` of signal paths).
+    pub fn part_id(&self, family: &str, n: usize) -> Option<u64> {
+        let w = &self.world;
+        (0..w.part_ids.len())
+            .find(|&i| w.ordinals[i] == n && w.families[i] == family)
+            .map(|i| w.part_ids[i])
+    }
+
+    /// Bounding sphere (center, radius) of the part with `part_id` in world space.
+    pub fn part_sphere(&self, part_id: u64) -> Option<[f32; 4]> {
+        let w = &self.world;
+        w.part_ids.iter().position(|&p| p == part_id).map(|i| w.centers[i])
+    }
+
+    /// Part count per mesh family; `{n}` in a signal path runs from 0 below it.
+    pub fn family_counts(&self) -> std::collections::BTreeMap<&str, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for f in &self.world.families {
+            *counts.entry(f.as_str()).or_default() += 1;
+        }
+        counts
+    }
+
+    /// Events dispatched since the last call (only with `collect_events`).
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.outbox)
     }
 
     pub fn connected(&self) -> bool {
@@ -297,12 +479,15 @@ impl Twin {
                         self.closed = Some(why);
                     }
                     Incoming::Control(ServerMsg::Document { document }) => {
-                        self.world.load(document);
+                        self.world.load(*document);
                         self.got_document = true;
                     }
                     Incoming::Control(ServerMsg::Catalog { signals }) => {
                         for (sid, path) in signals {
                             let local = self.world.catalog.intern(&path);
+                            if self.world.history_patterns.iter().any(|g| dt_data::glob(g, &path)) {
+                                self.world.history.track(local, History::DEFAULT_CAPACITY);
+                            }
                             if self.remap.len() <= sid as usize {
                                 self.remap.resize(sid as usize + 1, None);
                             }
@@ -318,6 +503,7 @@ impl Twin {
                             None => false,
                         });
                         self.world.store.write(&samples);
+                        self.world.history.record(&samples);
                         self.got_samples |= !samples.is_empty();
                     }
                     Incoming::Control(ServerMsg::Error { message }) => log::warn!("server: {message}"),
@@ -328,6 +514,9 @@ impl Twin {
         for event in self.bus.dispatch(&mut self.world) {
             if !event.conflates() {
                 log::info!("event {} {}", event.kind, event.data);
+            }
+            if self.collect_events {
+                self.outbox.push(event.clone());
             }
             if let Some(conn) = &self.conn {
                 conn.send(&ClientMsg::Event { event });
@@ -350,6 +539,8 @@ impl Twin {
         InstanceStyle {
             color: s.color,
             flags: s.flags | selected,
+            outline: s.outline,
+            ..Default::default()
         }
     }
 
@@ -370,41 +561,67 @@ impl Twin {
         let opens = w.open.clone();
         let mut keys = Vec::new();
         for o in &opens {
+            let subject = w.subject_of(o);
             let spec = &w.document.panels[o.spec];
-            let anchor = match (spec.place, o.anchor) {
-                (Place::Hud(c), _) => dt_ui::Anchor::Screen(match c {
-                    dt_data::Corner::TopLeft => dt_ui::Corner::TopLeft,
-                    dt_data::Corner::TopRight => dt_ui::Corner::TopRight,
-                    dt_data::Corner::BottomLeft => dt_ui::Corner::BottomLeft,
-                    dt_data::Corner::BottomRight => dt_ui::Corner::BottomRight,
-                }),
-                (Place::World, Some(a)) => dt_ui::Anchor::World(a),
-                // A world panel opened without a position has nowhere to go.
-                (Place::World, None) => continue,
+            let s = subject.and_then(|i| subject_at(&w.part_ids, &w.families, &w.ordinals, i));
+            let mut ctx = Ctx {
+                catalog: &mut w.catalog,
+                store: &w.store,
+                history: &mut w.history,
+                resolver: &mut w.resolver,
+                bindings: w.bindings.as_ref(),
             };
-            let s = w
-                .subject_of(o)
-                .and_then(|i| subject_at(&w.part_ids, &w.families, &w.ordinals, i));
-            let view = w
-                .resolver
-                .panel(spec, s.as_ref(), &mut w.catalog, &w.store, w.bindings.as_ref());
+            let anchor = match (spec.place, &spec.at, o.anchor) {
+                (Place::Hud(d), ..) => dt_ui::Anchor::Screen(present::dock(d)),
+                (Place::World, Some(at), _) => match ctx.point(at, s.as_ref()) {
+                    Some(p) => dt_ui::Anchor::World(p.to_array()),
+                    None => continue,
+                },
+                (Place::World, None, Some(a)) => dt_ui::Anchor::World(a),
+                // A world panel opened without a position has nowhere to go.
+                (Place::World, None, None) => continue,
+            };
+            let nodes: Vec<Node> = spec.nodes().cloned().collect();
+            let body = ctx.nodes(&nodes, &[], s.as_ref());
             let content = dt_ui::Content {
-                title: view.title,
-                rows: view
-                    .rows
-                    .into_iter()
-                    .map(|r| dt_ui::Row {
-                        label: r.label,
-                        value: r.value,
-                        color: r.color,
-                        button: r.button.is_some(),
-                    })
-                    .collect(),
+                look: present::look(&spec.style.over(&w.document.theme), spec.place == Place::World),
+                title: expand_title(&spec.title, s.as_ref()),
+                body,
             };
             ui.show(&spec.id, anchor, content);
             keys.push(spec.id.clone());
         }
         ui.retain(|k| keys.iter().any(|x| x == k));
+    }
+
+    /// Resolves the document's scene overlays and hands them to the renderer; `time` (seconds)
+    /// drives marker pulses.
+    pub fn sync_scene(&mut self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, time: f32) {
+        let w = &mut self.world;
+        if w.document.scene.is_empty() && !self.had_marks {
+            return;
+        }
+        let parts = Parts {
+            part_ids: &w.part_ids,
+            families: &w.families,
+            ordinals: &w.ordinals,
+            centers: &w.centers,
+        };
+        let mut ctx = Ctx {
+            catalog: &mut w.catalog,
+            store: &w.store,
+            history: &mut w.history,
+            resolver: &mut w.resolver,
+            bindings: w.bindings.as_ref(),
+        };
+        let marks = ctx.marks(&w.document.scene, &parts, time);
+        let paths: Vec<dt_renderer::Path> = marks.iter().map(|m| m.path()).collect();
+        renderer.set_paths(device, queue, &paths);
+        self.had_marks = !marks.is_empty();
+        self.marks = marks
+            .iter()
+            .map(|m| serde_json::json!({ "points": m.points.len(), "color": m.color, "dash": m.dash, "closed": m.closed }))
+            .collect();
     }
 
     /// Turns a pick into a click or a hover event (sent when the hovered part changes).
@@ -415,6 +632,8 @@ impl Twin {
                 Some(h) => serde_json::json!({
                     "part_id": h.part_id,
                     "instance": h.instance,
+                    "family": self.world.families.get(h.instance as usize),
+                    "n": self.world.ordinals.get(h.instance as usize),
                     "position": h.position.to_array(),
                     "pixel": [pick.pixel.0, pick.pixel.1],
                 }),
@@ -427,8 +646,8 @@ impl Twin {
         }
     }
 
-    /// A click on a panel button: row `row` of panel `key`.
-    pub fn press(&mut self, key: &str, row: usize) {
+    /// A click on a panel button at node `path` of panel `key`.
+    pub fn press(&mut self, key: &str, path: &[usize]) {
         let w = &self.world;
         let subject = w
             .open
@@ -440,15 +659,15 @@ impl Twin {
             .panels
             .iter()
             .find(|p| p.id == key)
-            .and_then(|p| match p.rows.get(row) {
-                Some(RowSpec::Button { button, .. }) => Some(button.clone()),
+            .and_then(|p| match p.node_at(path) {
+                Some(Node::Button { button, .. }) => Some(button.clone()),
                 _ => None,
             });
         self.bus.emit(
             "dt.ui.button",
             serde_json::json!({
                 "panel": key,
-                "row": row,
+                "node": path,
                 "label": label,
                 "instance": subject,
                 "part_id": subject.map(|i| w.part_ids[i]),

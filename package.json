@@ -1,0 +1,16 @@
+{
+  "name": "digital-twin-rs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r --filter ./packages/** build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "oxlint packages examples",
+    "fmt": "oxfmt packages examples",
+    "fmt:check": "oxfmt --check packages examples"
+  },
+  "devDependencies": {
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0"
+  }
+}

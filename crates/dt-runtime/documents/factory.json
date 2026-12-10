@@ -47,45 +47,124 @@
       },
       "target": "color",
       "opacity": 0.6
+    },
+    {
+      "id": "cabinet-alarm-outline",
+      "select": {
+        "family": "cabinet"
+      },
+      "source": "line/cabinet/{n}/alarm",
+      "map": {
+        "thresholds": [
+          [
+            0.5,
+            "#00000000"
+          ]
+        ],
+        "else": "#FF453A"
+      },
+      "target": "outline"
+    },
+    {
+      "id": "motor-hot-outline",
+      "select": {
+        "family": "motor"
+      },
+      "source": "line/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [
+            85,
+            "#00000000"
+          ]
+        ],
+        "else": "#EDB120"
+      },
+      "target": "outline"
     }
   ],
   "panels": [
     {
       "id": "motor-info",
       "title": "Motor {n}",
-      "rows": [
-        {
-          "label": "Temperature",
-          "signal": "line/motor/{n}/temp",
-          "unit": "°C",
-          "digits": 1,
-          "colors": {
-            "thresholds": [
-              [
-                60,
-                "#77AC30"
-              ],
-              [
-                80,
-                "#EDB120"
-              ]
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/{n}/temp",
+                "label": "Temperature",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [
+                      60,
+                      "#77AC30"
+                    ],
+                    [
+                      80,
+                      "#EDB120"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "width": 120
+              },
+              {
+                "chart": [
+                  {
+                    "signal": "line/motor/{n}/temp",
+                    "color": "#4DBEEE"
+                  }
+                ],
+                "label": "Last 60 s",
+                "unit": "°C",
+                "window": 60,
+                "min": 20,
+                "max": 100,
+                "fill": true,
+                "width": 220,
+                "grow": 1
+              }
             ],
-            "else": "#FF453A"
+            "gap": 12
+          },
+          {
+            "label": "Temperature",
+            "signal": "line/motor/{n}/temp",
+            "unit": "°C",
+            "digits": 1,
+            "colors": {
+              "thresholds": [
+                [
+                  60,
+                  "#77AC30"
+                ],
+                [
+                  80,
+                  "#EDB120"
+                ]
+              ],
+              "else": "#FF453A"
+            }
+          },
+          {
+            "label": "Part",
+            "text": "{part}"
           }
-        },
-        {
-          "label": "Part",
-          "text": "{part}"
-        }
-      ]
+        ]
+      }
     },
     {
       "id": "cabinet-info",
       "title": "Cabinet {n}",
       "rows": [
         {
+          "status": "line/cabinet/{n}/door",
           "label": "Door",
-          "signal": "line/cabinet/{n}/door",
           "states": [
             [
               0,
@@ -107,8 +186,8 @@
           }
         },
         {
+          "status": "line/cabinet/{n}/alarm",
           "label": "Alarm",
-          "signal": "line/cabinet/{n}/alarm",
           "states": [
             [
               0,
@@ -130,8 +209,8 @@
           }
         },
         {
+          "status": "local/cabinet/{n}/ack",
           "label": "Acknowledged",
-          "signal": "local/cabinet/{n}/ack",
           "states": [
             [
               0,
@@ -141,7 +220,16 @@
               1,
               "Yes"
             ]
-          ]
+          ],
+          "colors": {
+            "thresholds": [
+              [
+                0.5,
+                "#A0A6AF"
+              ]
+            ],
+            "else": "#4DBEEE"
+          }
         },
         {
           "button": "Acknowledge",
@@ -159,46 +247,75 @@
         "hud": "top-right"
       },
       "title": "Line 1",
-      "rows": [
-        {
-          "label": "Motors above 80 °C",
-          "count": "line/motor/*/temp",
-          "above": 80,
-          "colors": {
-            "thresholds": [
-              [
-                0.5,
-                "#77AC30"
-              ]
+      "body": {
+        "column": [
+          {
+            "label": "Motors above 80 °C",
+            "count": "line/motor/*/temp",
+            "above": 80,
+            "colors": {
+              "thresholds": [
+                [
+                  0.5,
+                  "#77AC30"
+                ]
+              ],
+              "else": "#FF453A"
+            }
+          },
+          {
+            "label": "Cabinets in alarm",
+            "count": "line/cabinet/*/alarm",
+            "above": 0.5,
+            "colors": {
+              "thresholds": [
+                [
+                  0.5,
+                  "#77AC30"
+                ]
+              ],
+              "else": "#FF453A"
+            }
+          },
+          {
+            "label": "Doors open",
+            "count": "line/cabinet/*/door",
+            "above": 0.5
+          },
+          {
+            "label": "Acknowledged",
+            "count": "local/cabinet/*/ack",
+            "above": 0.5
+          },
+          {
+            "divider": true
+          },
+          {
+            "bar": "line/belt/speed",
+            "label": "Belt speed",
+            "unit": "m/s",
+            "digits": 2,
+            "min": 0,
+            "max": 1.5
+          },
+          {
+            "chart": [
+              {
+                "signal": "line/belt/speed",
+                "color": "#77AC30"
+              }
             ],
-            "else": "#FF453A"
+            "label": "Belt",
+            "unit": "m/s",
+            "window": 60,
+            "min": 0,
+            "max": 1.5,
+            "fill": true,
+            "height": 80
           }
-        },
-        {
-          "label": "Cabinets in alarm",
-          "count": "line/cabinet/*/alarm",
-          "above": 0.5,
-          "colors": {
-            "thresholds": [
-              [
-                0.5,
-                "#77AC30"
-              ]
-            ],
-            "else": "#FF453A"
-          }
-        },
-        {
-          "label": "Doors open",
-          "count": "line/cabinet/*/door",
-          "above": 0.5
-        },
-        {
-          "label": "Acknowledged",
-          "count": "local/cabinet/*/ack",
-          "above": 0.5
-        }
-      ]
+        ],
+        "width": 240
+      }
     },
     {
       "id": "selection",
@@ -218,6 +335,152 @@
         },
         {
           "bound": true
+        }
+      ]
+    },
+    {
+      "id": "agv-0",
+      "at": [
+        "agv/0/x",
+        "agv/0/y",
+        1.4
+      ],
+      "title": "AGV 1",
+      "style": {
+        "padding": 8,
+        "glow": 3,
+        "background": [
+          "#0B0D10D0",
+          "#0B0D10A0"
+        ]
+      },
+      "rows": [
+        {
+          "status": "agv/0/state",
+          "label": "State",
+          "states": [
+            [
+              0,
+              "Idle"
+            ],
+            [
+              1,
+              "Moving"
+            ],
+            [
+              2,
+              "Blocked"
+            ]
+          ],
+          "colors": {
+            "thresholds": [
+              [
+                1.5,
+                "#77AC30"
+              ]
+            ],
+            "else": "#FF453A"
+          }
+        },
+        {
+          "label": "Speed",
+          "signal": "agv/0/speed",
+          "unit": "m/s",
+          "digits": 1
+        },
+        {
+          "bar": "agv/0/battery",
+          "label": "Battery",
+          "unit": "%",
+          "digits": 0,
+          "min": 0,
+          "max": 100,
+          "colors": {
+            "thresholds": [
+              [
+                25,
+                "#FF453A"
+              ],
+              [
+                50,
+                "#EDB120"
+              ]
+            ],
+            "else": "#77AC30"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agv-1",
+      "at": [
+        "agv/1/x",
+        "agv/1/y",
+        1.4
+      ],
+      "title": "AGV 2",
+      "style": {
+        "padding": 8,
+        "glow": 3,
+        "background": [
+          "#0B0D10D0",
+          "#0B0D10A0"
+        ]
+      },
+      "rows": [
+        {
+          "status": "agv/1/state",
+          "label": "State",
+          "states": [
+            [
+              0,
+              "Idle"
+            ],
+            [
+              1,
+              "Moving"
+            ],
+            [
+              2,
+              "Blocked"
+            ]
+          ],
+          "colors": {
+            "thresholds": [
+              [
+                1.5,
+                "#77AC30"
+              ]
+            ],
+            "else": "#FF453A"
+          }
+        },
+        {
+          "label": "Speed",
+          "signal": "agv/1/speed",
+          "unit": "m/s",
+          "digits": 1
+        },
+        {
+          "bar": "agv/1/battery",
+          "label": "Battery",
+          "unit": "%",
+          "digits": 0,
+          "min": 0,
+          "max": 100,
+          "colors": {
+            "thresholds": [
+              [
+                25,
+                "#FF453A"
+              ],
+              [
+                50,
+                "#EDB120"
+              ]
+            ],
+            "else": "#77AC30"
+          }
         }
       ]
     }
@@ -253,6 +516,235 @@
           "close": "*"
         }
       ]
+    }
+  ],
+  "theme": {
+    "background": [
+      "#14181EE6",
+      "#0B0D10CC"
+    ],
+    "border": "#FFFFFF1F",
+    "accent": "#4DBEEE",
+    "blur": 10,
+    "glow": 4,
+    "glow_strength": 0.35,
+    "spring": 0.3,
+    "fade": 0.25,
+    "mono": true,
+    "radius": 22,
+    "glass": {}
+  },
+  "scene": [
+    {
+      "path": [
+        [
+          77,
+          56,
+          0.97
+        ],
+        [
+          135,
+          56,
+          0.97
+        ]
+      ],
+      "color": "#4DBEEE",
+      "width": 0.07,
+      "glow": 0.6,
+      "dash": 0.6,
+      "speed": "line/belt/speed",
+      "intensity": 1.5
+    },
+    {
+      "path": [
+        [
+          "agv/0/x",
+          "agv/0/y",
+          0.03
+        ],
+        [
+          "agv/0/plan/0/x",
+          "agv/0/plan/0/y",
+          0.03
+        ],
+        [
+          "agv/0/plan/1/x",
+          "agv/0/plan/1/y",
+          0.03
+        ],
+        [
+          "agv/0/plan/2/x",
+          "agv/0/plan/2/y",
+          0.03
+        ],
+        [
+          "agv/0/plan/3/x",
+          "agv/0/plan/3/y",
+          0.03
+        ],
+        [
+          "agv/0/plan/4/x",
+          "agv/0/plan/4/y",
+          0.03
+        ],
+        [
+          "agv/0/plan/5/x",
+          "agv/0/plan/5/y",
+          0.03
+        ]
+      ],
+      "color": "#4DBEEE",
+      "width": 0.35,
+      "glow": 0.7,
+      "dash": 0.8,
+      "speed": 1.6,
+      "intensity": 1.6,
+      "value": "agv/0/state",
+      "colors": {
+        "thresholds": [
+          [
+            1.5,
+            "#4DBEEE"
+          ]
+        ],
+        "else": "#FF453A"
+      }
+    },
+    {
+      "trail": [
+        "agv/0/x",
+        "agv/0/y"
+      ],
+      "seconds": 12,
+      "color": "#A0A6AF",
+      "width": 0.12,
+      "glow": 0.2,
+      "intensity": 0.8
+    },
+    {
+      "marker": "ring",
+      "at": [
+        "agv/0/x",
+        "agv/0/y",
+        0.03
+      ],
+      "radius": 0.8,
+      "width": 0.08,
+      "glow": 0.8,
+      "pulse": 0.8,
+      "intensity": 2,
+      "value": "agv/0/state",
+      "colors": {
+        "thresholds": [
+          [
+            1.5,
+            "#4DBEEE"
+          ]
+        ],
+        "else": "#FF453A"
+      }
+    },
+    {
+      "path": [
+        [
+          "agv/1/x",
+          "agv/1/y",
+          0.03
+        ],
+        [
+          "agv/1/plan/0/x",
+          "agv/1/plan/0/y",
+          0.03
+        ],
+        [
+          "agv/1/plan/1/x",
+          "agv/1/plan/1/y",
+          0.03
+        ],
+        [
+          "agv/1/plan/2/x",
+          "agv/1/plan/2/y",
+          0.03
+        ],
+        [
+          "agv/1/plan/3/x",
+          "agv/1/plan/3/y",
+          0.03
+        ],
+        [
+          "agv/1/plan/4/x",
+          "agv/1/plan/4/y",
+          0.03
+        ],
+        [
+          "agv/1/plan/5/x",
+          "agv/1/plan/5/y",
+          0.03
+        ]
+      ],
+      "color": "#4DBEEE",
+      "width": 0.35,
+      "glow": 0.7,
+      "dash": 0.8,
+      "speed": 1.6,
+      "intensity": 1.6,
+      "value": "agv/1/state",
+      "colors": {
+        "thresholds": [
+          [
+            1.5,
+            "#4DBEEE"
+          ]
+        ],
+        "else": "#FF453A"
+      }
+    },
+    {
+      "trail": [
+        "agv/1/x",
+        "agv/1/y"
+      ],
+      "seconds": 12,
+      "color": "#A0A6AF",
+      "width": 0.12,
+      "glow": 0.2,
+      "intensity": 0.8
+    },
+    {
+      "marker": "ring",
+      "at": [
+        "agv/1/x",
+        "agv/1/y",
+        0.03
+      ],
+      "radius": 0.8,
+      "width": 0.08,
+      "glow": 0.8,
+      "pulse": 0.8,
+      "intensity": 2,
+      "value": "agv/1/state",
+      "colors": {
+        "thresholds": [
+          [
+            1.5,
+            "#4DBEEE"
+          ]
+        ],
+        "else": "#FF453A"
+      }
+    },
+    {
+      "marker": "ring",
+      "on": {
+        "family": "cabinet"
+      },
+      "when": "line/cabinet/{n}/alarm",
+      "radius": 1.3,
+      "color": "#FF453A",
+      "width": 0.06,
+      "glow": 0.9,
+      "pulse": 1.2,
+      "intensity": 2
     }
   ]
 }

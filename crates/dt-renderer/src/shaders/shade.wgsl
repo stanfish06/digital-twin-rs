@@ -20,8 +20,9 @@
 @group(1) @binding(7) var spec_cube: texture_cube<f32>;
 @group(1) @binding(8) var dfg_lut: texture_2d<f32>;
 @group(1) @binding(9) var lin: sampler;
-// Per instance: x color override (sRGB RGBA8, alpha = blend), y flags (STATE_*).
-@group(1) @binding(10) var<storage, read> states: array<vec2<u32>>;
+// Per instance: x color override (sRGB RGBA8, alpha = blend), y flags (STATE_*), z outline
+// color (read by the outline pass), w unused.
+@group(1) @binding(10) var<storage, read> states: array<vec4<u32>>;
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));

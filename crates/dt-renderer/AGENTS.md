@@ -8,9 +8,9 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - `src/material.rs`: the 64-byte `Material` record, `Pattern` and presets (paint, galvanized, stainless, aluminum, zinc plated, black oxide, cast iron, concrete, rubber, wood, plastic).
 - `src/env.rs`: `EnvImage` (procedural sky or Radiance `.hdr`), sun extraction, SH9 irradiance, and `EnvGpu::bake` (cube map, GGX prefilter, DFG table).
 - `src/shadow.rs`: cascade splits and fitting, frustum planes.
-- `src/renderer.rs`: `Renderer`, `Settings`, `Camera`, `Lighting`; pipelines, bind groups and the frame graph in `encode`.
+- `src/renderer.rs`: `Renderer`, `Settings`, `Camera`, `Lighting`; pipelines, bind groups and the frame graph in `encode`; `InstanceStyle` (color, flags, outline), `Path` ribbons (`set_paths`), `Overlay` panels with `Backdrop` blur, `Glass` and glow (`encode_overlays`).
 - `src/gpu.rs`: wgpu helpers and `wgsl_section`.
-- `src/shaders/`: `common` (shared structs), `select` and `cull` (instance and cluster culling), `raster` (visibility and shadow depth), `pattern` (procedural surfaces), `brdf`, `shade` (material and lighting pass), `ao`, `post`, `env` (bake passes).
+- `src/shaders/`: `common` (shared structs), `select` and `cull` (instance and cluster culling), `raster` (visibility and shadow depth), `pattern` (procedural surfaces), `brdf`, `shade` (material and lighting pass), `outline` (part outlines added to HDR), `path` (ribbons into HDR), `ao`, `post` (tone map, FXAA, backdrop downsample), `overlay` (UI panels, liquid glass ported from the reference in `EVIDENCE.md`), `pick`, `env` (bake passes).
 
 ## Rules
 

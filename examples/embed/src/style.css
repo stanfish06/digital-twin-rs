@@ -1,0 +1,61 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, sans-serif;
+  background: #0b0d10;
+  color: #e8eef5;
+}
+body {
+  margin: 0;
+  height: 100vh;
+  display: grid;
+  grid-template-columns: 1fr 300px;
+}
+#root {
+  display: contents;
+}
+digital-twin {
+  min-height: 0;
+}
+aside {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: auto;
+  font-size: 14px;
+}
+label.setting {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+input[type="number"] {
+  width: 80px;
+  background: transparent;
+  color: inherit;
+  border: 1px solid #ffffff33;
+  border-radius: 6px;
+  padding: 4px 6px;
+}
+button {
+  background: #ffffff14;
+  color: inherit;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+ol {
+  margin: 0;
+  padding-left: 18px;
+  font:
+    12px ui-monospace,
+    monospace;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+li {
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,350 @@
+{
+  "theme": {
+    "background": [
+      "#0A0C0FCC",
+      "#0A0C0F99"
+    ],
+    "border": "#FFFFFF24",
+    "accent": "#E8EEF5",
+    "text": "#F2F5F8",
+    "label": "#8D96A3",
+    "radius": 6,
+    "padding": 14,
+    "gap": 10,
+    "blur": 16,
+    "glow": 6,
+    "glow_strength": 0.45,
+    "spring": 0.35,
+    "fade": 0.4,
+    "mono": true
+  },
+  "bindings": [],
+  "panels": [
+    {
+      "id": "webcast",
+      "place": {
+        "hud": "bottom"
+      },
+      "body": {
+        "row": [
+          {
+            "column": [
+              {
+                "text": "STAGE 1",
+                "size": "small"
+              },
+              {
+                "row": [
+                  {
+                    "gauge": "launch/s1/speed",
+                    "label": "SPEED",
+                    "unit": "KM/H",
+                    "min": 0,
+                    "max": 12000,
+                    "digits": 0,
+                    "width": 132
+                  },
+                  {
+                    "gauge": "launch/s1/alt",
+                    "label": "ALTITUDE",
+                    "unit": "KM",
+                    "min": 0,
+                    "max": 150,
+                    "digits": 1,
+                    "width": 132
+                  }
+                ],
+                "gap": 8
+              }
+            ],
+            "gap": 4
+          },
+          {
+            "column": [
+              {
+                "readout": "launch/met",
+                "format": "clock",
+                "size": "huge",
+                "align": "center"
+              },
+              {
+                "timeline": "launch/met",
+                "events": [
+                  [
+                    -10,
+                    "Startup"
+                  ],
+                  [
+                    0,
+                    "Liftoff"
+                  ],
+                  [
+                    62,
+                    "Max-Q"
+                  ],
+                  [
+                    150,
+                    "MECO"
+                  ],
+                  [
+                    153,
+                    "Stage sep"
+                  ],
+                  [
+                    160,
+                    "SES-1"
+                  ],
+                  [
+                    215,
+                    "Fairing"
+                  ],
+                  [
+                    510,
+                    "SECO-1"
+                  ]
+                ],
+                "width": 560
+              }
+            ],
+            "gap": 6,
+            "align": "center",
+            "grow": 1
+          },
+          {
+            "column": [
+              {
+                "text": "STAGE 2",
+                "size": "small"
+              },
+              {
+                "row": [
+                  {
+                    "gauge": "launch/s2/speed",
+                    "label": "SPEED",
+                    "unit": "KM/H",
+                    "min": 0,
+                    "max": 30000,
+                    "digits": 0,
+                    "width": 132
+                  },
+                  {
+                    "gauge": "launch/s2/alt",
+                    "label": "ALTITUDE",
+                    "unit": "KM",
+                    "min": 0,
+                    "max": 250,
+                    "digits": 1,
+                    "width": 132
+                  }
+                ],
+                "gap": 8
+              }
+            ],
+            "gap": 4
+          }
+        ],
+        "gap": 28,
+        "align": "center"
+      }
+    },
+    {
+      "id": "trajectory",
+      "place": {
+        "hud": "top-left"
+      },
+      "title": "Trajectory",
+      "body": {
+        "column": [
+          {
+            "chart": [
+              {
+                "signal": "launch/s1/alt",
+                "color": "#4DBEEE",
+                "label": "S1"
+              },
+              {
+                "signal": "launch/s2/alt",
+                "color": "#E8EEF5",
+                "label": "S2"
+              }
+            ],
+            "label": "Altitude vs mission time",
+            "unit": "km",
+            "window": 600,
+            "min": 0,
+            "fill": true,
+            "width": 320,
+            "x": "launch/met"
+          },
+          {
+            "chart": [
+              {
+                "signal": "launch/s1/speed",
+                "color": "#4DBEEE"
+              },
+              {
+                "signal": "launch/s2/speed",
+                "color": "#E8EEF5"
+              }
+            ],
+            "label": "Speed",
+            "unit": "km/h",
+            "window": 600,
+            "min": 0,
+            "width": 320,
+            "x": "launch/met"
+          },
+          {
+            "chart": [
+              {
+                "signal": "launch/accel",
+                "color": "#EDB120"
+              }
+            ],
+            "label": "Acceleration",
+            "unit": "g",
+            "window": 600,
+            "min": 0,
+            "max": 4,
+            "height": 70,
+            "x": "launch/met"
+          }
+        ]
+      }
+    },
+    {
+      "id": "vehicle",
+      "place": {
+        "hud": "top-right"
+      },
+      "title": "Vehicle",
+      "body": {
+        "row": [
+          {
+            "column": [
+              {
+                "status": "launch/s1/engines",
+                "label": "Stage 1 engines",
+                "states": [
+                  [
+                    0,
+                    "Off"
+                  ],
+                  [
+                    9,
+                    "9 running"
+                  ]
+                ],
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#8D96A3"
+                    ]
+                  ],
+                  "else": "#77AC30"
+                }
+              },
+              {
+                "status": "launch/s2/engine",
+                "label": "Stage 2 engine",
+                "states": [
+                  [
+                    0,
+                    "Off"
+                  ],
+                  [
+                    1,
+                    "Running"
+                  ]
+                ],
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#8D96A3"
+                    ]
+                  ],
+                  "else": "#77AC30"
+                }
+              },
+              {
+                "divider": true
+              },
+              {
+                "bar": "launch/s1/lox",
+                "label": "S1 LOX",
+                "unit": "%",
+                "digits": 0,
+                "min": 0,
+                "max": 100
+              },
+              {
+                "bar": "launch/s1/rp1",
+                "label": "S1 RP-1",
+                "unit": "%",
+                "digits": 0,
+                "min": 0,
+                "max": 100
+              },
+              {
+                "bar": "launch/s2/lox",
+                "label": "S2 LOX",
+                "unit": "%",
+                "digits": 0,
+                "min": 0,
+                "max": 100
+              },
+              {
+                "bar": "launch/s2/rp1",
+                "label": "S2 RP-1",
+                "unit": "%",
+                "digits": 0,
+                "min": 0,
+                "max": 100
+              },
+              {
+                "divider": true
+              },
+              {
+                "readout": "launch/accel",
+                "label": "ACCELERATION",
+                "unit": "g",
+                "digits": 2,
+                "size": "medium"
+              },
+              {
+                "readout": "launch/qbar",
+                "label": "DYNAMIC PRESSURE",
+                "unit": "kPa",
+                "digits": 1,
+                "size": "medium",
+                "colors": {
+                  "thresholds": [
+                    [
+                      30,
+                      "#E8EEF5"
+                    ]
+                  ],
+                  "else": "#EDB120"
+                }
+              }
+            ],
+            "width": 220
+          },
+          {
+            "tape": "launch/s2/alt",
+            "label": "ALT",
+            "unit": "km",
+            "span": 40,
+            "step": 5,
+            "digits": 1
+          }
+        ],
+        "gap": 14
+      }
+    }
+  ],
+  "rules": [],
+  "scene": []
+}
