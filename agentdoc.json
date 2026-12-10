@@ -17,6 +17,10 @@
       "stack": "Rust, wgpu, WGSL, wasm32"
     },
     {
+      "path": "crates/dt-sim",
+      "stack": "Rust, wgpu, WGSL, wasm32"
+    },
+    {
       "path": "crates/dt-viewer",
       "stack": "Rust, wgpu, winit, wasm32"
     },

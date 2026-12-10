@@ -25,6 +25,7 @@ const PICK: &str = include_str!("shaders/pick.wgsl");
 const OVERLAY: &str = include_str!("shaders/overlay.wgsl");
 const OUTLINE: &str = include_str!("shaders/outline.wgsl");
 const PATH: &str = include_str!("shaders/path.wgsl");
+const PARTICLE: &str = include_str!("shaders/particle.wgsl");
 
 /// WGSL source of each renderer module, composed from the shared files.
 fn source(name: &str) -> String {
@@ -39,13 +40,14 @@ fn source(name: &str) -> String {
         "overlay" => vec![OVERLAY.into()],
         "outline" => vec![OUTLINE.into()],
         "path" => vec![COMMON.into(), PATH.into()],
+        "particle" => vec![COMMON.into(), PARTICLE.into()],
         _ => panic!("no shader module {name}"),
     };
     parts.join("\n")
 }
 
 #[cfg(test)]
-const MODULES: [&str; 12] = [
+const MODULES: [&str; 13] = [
     "cull",
     "raster",
     "shade",
@@ -57,6 +59,7 @@ const MODULES: [&str; 12] = [
     "overlay",
     "outline",
     "path",
+    "particle",
     "downsample",
 ];
 
@@ -245,6 +248,7 @@ struct Layouts {
     overlay: wgpu::BindGroupLayout,
     outline: wgpu::BindGroupLayout,
     path: wgpu::BindGroupLayout,
+    particle: wgpu::BindGroupLayout,
     downsample: wgpu::BindGroupLayout,
 }
 
@@ -341,6 +345,16 @@ pub struct Renderer {
     path_indices: Option<wgpu::Buffer>,
     path_index_count: u32,
     path_warned: bool,
+    particle_pipe: wgpu::RenderPipeline,
+    particle_slots: Vec<ParticleSlot>,
+    particle_draw_count: usize,
+}
+
+struct ParticleSlot {
+    params: wgpu::Buffer,
+    source: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+    count: u32,
 }
 
 const PICK_BYTES: u64 = 32;
@@ -516,6 +530,49 @@ pub struct Path<'a> {
     /// HDR multiplier of the color; 1 keeps it as is (before exposure).
     pub intensity: f32,
 }
+
+/// Which per-particle value drives the color ramp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParticleColorBy {
+    /// Particle speed `length(vel)` in m/s.
+    #[default]
+    Speed,
+    /// Per-particle scalar stored in `vel_scalar.w` (e.g. temperature in degC).
+    Scalar,
+}
+
+/// GPU-resident particle cloud drawn into HDR after paths, depth-tested against the scene.
+/// `buffer` holds `count` tightly packed 48-byte records `(pos_age, vel_scalar, info)`.
+#[derive(Clone, Copy, Debug)]
+pub struct ParticleCloud<'a> {
+    pub buffer: &'a wgpu::Buffer,
+    pub count: u32,
+    /// Base particle radius in world meters.
+    pub radius: f32,
+    /// Velocity streak multiplier in seconds (0 for circular sprites).
+    pub stretch: f32,
+    /// Maximum streak length in world meters.
+    pub max_streak: f32,
+    /// Opacity multiplier in [0, 1].
+    pub opacity: f32,
+    /// HDR luminance multiplier (before exposure).
+    pub intensity: f32,
+    pub color_by: ParticleColorBy,
+    pub value_min: f32,
+    pub value_max: f32,
+    /// Four sRGB color stops `(rgb, t)` with `t` ascending in `[0, 1]`.
+    pub stops: [([u8; 3], f32); 4],
+}
+
+/// Mirrors `ParticleParams` in `particle.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ParticleParamsUniform {
+    style: [f32; 4],
+    range: [f32; 4],
+    stops: [[f32; 4]; 4],
+}
+const PARTICLE_PARAMS_SIZE: u64 = size_of::<ParticleParamsUniform>() as u64;
 
 /// Mirrors `PathIn` in `path.wgsl`.
 #[repr(C)]
@@ -949,6 +1006,15 @@ impl Renderer {
                 "path",
                 &[uniform(0, vf, true, CAMERA_SIZE), uniform(1, vf, false, FX_SIZE)],
             ),
+            particle: layout(
+                device,
+                "particle",
+                &[
+                    uniform(0, vf, true, CAMERA_SIZE),
+                    uniform(1, vf, false, PARTICLE_PARAMS_SIZE),
+                    storage(2, true, wgpu::ShaderStages::VERTEX),
+                ],
+            ),
             downsample: layout(
                 device,
                 "downsample",
@@ -1189,6 +1255,38 @@ impl Renderer {
             &layouts.path,
             &[camera_binding(&cameras), fx.as_entire_binding()],
         );
+        let particle_module = m("particle");
+        let particle_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("particle"),
+            layout: Some(&pipeline_layout(device, "particle", &[Some(&layouts.particle)])),
+            vertex: wgpu::VertexState {
+                module: &particle_module,
+                entry_point: Some("vs_particle"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &particle_module,
+                entry_point: Some("fs_particle"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let tonemap = fullscreen_pipeline(
             device,
             &tonemap_module,
@@ -1367,6 +1465,9 @@ impl Renderer {
             path_indices: None,
             path_index_count: 0,
             path_warned: false,
+            particle_pipe,
+            particle_slots: Vec::new(),
+            particle_draw_count: 0,
             pick: compute_with_layout(
                 device,
                 &pick_module,
@@ -1871,7 +1972,7 @@ impl Renderer {
         if let (Some(vb), Some(ib), true) = (&self.path_vertices, &self.path_indices, self.path_index_count > 0) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("paths"),
-                color_attachments: &[Some(hdr_load)],
+                color_attachments: &[Some(hdr_load.clone())],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
                     depth_ops: Some(wgpu::Operations {
@@ -1889,6 +1990,30 @@ impl Renderer {
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.path_index_count, 0, 0..1);
+        }
+        if self.particle_draw_count > 0 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("particles"),
+                color_attachments: &[Some(hdr_load)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.particle_pipe);
+            for slot in &self.particle_slots[..self.particle_draw_count] {
+                if slot.count > 0 {
+                    pass.set_bind_group(0, &slot.bg, &[0]);
+                    pass.draw(0..6, 0..slot.count);
+                }
+            }
         }
         fullscreen(encoder, "tonemap", &t.ldr, &self.tonemap, &[(&t.tonemap_bg, &[])]);
         fullscreen(encoder, "fxaa", target_view, &self.fxaa, &[(&t.fxaa_bg, &[])]);
@@ -2202,6 +2327,83 @@ impl Renderer {
             "path indices",
             wgpu::BufferUsages::INDEX,
         );
+    }
+
+    /// Replaces the GPU-resident particle clouds drawn by `encode`; an empty slice clears them.
+    pub fn set_particle_clouds(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, clouds: &[ParticleCloud<'_>]) {
+        self.particle_draw_count = 0;
+        for (i, cloud) in clouds.iter().enumerate() {
+            if cloud.count == 0 {
+                continue;
+            }
+            let stops = cloud.stops.map(|(rgb, t)| {
+                [
+                    srgb_to_linear(rgb[0]),
+                    srgb_to_linear(rgb[1]),
+                    srgb_to_linear(rgb[2]),
+                    t,
+                ]
+            });
+            let uniform = ParticleParamsUniform {
+                style: [
+                    cloud.radius.max(0.002),
+                    cloud.stretch.max(0.0),
+                    cloud.opacity.clamp(0.0, 1.0),
+                    match cloud.color_by {
+                        ParticleColorBy::Speed => 0.0,
+                        ParticleColorBy::Scalar => 1.0,
+                    },
+                ],
+                range: [
+                    cloud.value_min,
+                    cloud.value_max.max(cloud.value_min + 1e-4),
+                    cloud.intensity.max(0.0),
+                    cloud.max_streak.max(0.0),
+                ],
+                stops,
+            };
+            let slot_idx = self.particle_draw_count;
+            if slot_idx < self.particle_slots.len() {
+                let slot = &mut self.particle_slots[slot_idx];
+                queue.write_buffer(&slot.params, 0, bytemuck::bytes_of(&uniform));
+                if &slot.source != cloud.buffer {
+                    slot.source = cloud.buffer.clone();
+                    slot.bg = bind_group_entries(
+                        device,
+                        &self.layouts.particle,
+                        &[
+                            camera_binding(&self.cameras),
+                            slot.params.as_entire_binding(),
+                            cloud.buffer.as_entire_binding(),
+                        ],
+                    );
+                }
+                slot.count = cloud.count;
+            } else {
+                let params = init_buffer(
+                    device,
+                    &format!("particle params {i}"),
+                    bytemuck::bytes_of(&uniform),
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                );
+                let bg = bind_group_entries(
+                    device,
+                    &self.layouts.particle,
+                    &[
+                        camera_binding(&self.cameras),
+                        params.as_entire_binding(),
+                        cloud.buffer.as_entire_binding(),
+                    ],
+                );
+                self.particle_slots.push(ParticleSlot {
+                    params,
+                    source: cloud.buffer.clone(),
+                    bg,
+                    count: cloud.count,
+                });
+            }
+            self.particle_draw_count += 1;
+        }
     }
 
     /// Asks for what is under pixel (x, y) in the next encoded frame. Returns false while an

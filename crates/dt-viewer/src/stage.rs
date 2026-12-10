@@ -2,6 +2,7 @@
 //! browser embedding (`dt-web`) drive the same `Stage` with pointer, wheel and key input and call
 //! `render` on the surface texture of each frame.
 
+use crate::sim::SimManager;
 use crate::twin::Twin;
 use anyhow::{Context, Result};
 use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings};
@@ -234,6 +235,7 @@ pub struct Stage {
     pub renderer: Renderer,
     pub ui: dt_ui::Ui,
     pub twin: Twin,
+    pub sims: SimManager,
     pub orbit: Orbit,
     pub lighting: Lighting,
     pub views: Vec<View>,
@@ -284,12 +286,14 @@ impl Stage {
             });
         let renderer = Renderer::new(&device, &queue, scene, env, format, size, Settings::default());
         let ui = dt_ui::Ui::new(&device).map_err(anyhow::Error::msg)?;
+        let sims = SimManager::new(scene);
         Ok(Self {
             device,
             queue,
             renderer,
             ui,
             twin,
+            sims,
             orbit,
             lighting,
             views,
@@ -455,6 +459,8 @@ impl Stage {
             || self.animating
             || !self.twin.world.document.scene.is_empty()
             || self.twin.animating()
+            || self.sims.has_active()
+            || !self.twin.world.document.sim.is_empty()
     }
 
     /// Updates the twin and panels and renders the frame into `target` (a view of the surface
@@ -493,15 +499,19 @@ impl Stage {
         }
         twin.sync_panels(&mut self.ui);
         let now = web_time::Instant::now();
-        self.animating = self.ui.tick((now - self.last_frame).as_secs_f32().min(0.1));
+        let frame_dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.animating = self.ui.tick(frame_dt);
         self.last_frame = now;
         self.ui.paint(&self.device, &self.queue);
         let time = self.clock.elapsed().as_secs_f32();
         self.renderer.settings.time = time;
         twin.sync_scene(&mut self.renderer, &self.device, &self.queue, time);
+        self.sims.sync(&self.device, twin);
         self.renderer.prepare(&self.queue, &cam, &self.lighting);
         self.ui.place(self.renderer.view_proj(), cam.eye, self.renderer.size());
         let mut enc = self.device.create_command_encoder(&Default::default());
+        self.sims
+            .step(&self.device, &self.queue, &mut enc, &mut self.renderer, twin, frame_dt);
         self.renderer.encode(&mut enc, target);
         self.renderer
             .encode_overlays(&self.device, &self.queue, &mut enc, target, &overlays(&self.ui));
@@ -511,6 +521,7 @@ impl Stage {
     /// After the frame is presented: starts the pick readback and hands a finished pick to the twin.
     pub fn finish(&mut self) {
         self.renderer.after_submit();
+        self.sims.after_submit(&self.device, &mut self.twin);
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.device.poll(wgpu::PollType::Poll);
         if let Some(p) = self.renderer.take_pick() {

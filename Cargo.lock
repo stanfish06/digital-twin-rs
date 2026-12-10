@@ -2924,6 +2924,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dt-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "log",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
 name = "dt-ui"
 version = "0.1.0"
 dependencies = [
@@ -2950,6 +2962,7 @@ dependencies = [
  "dt-data",
  "dt-renderer",
  "dt-scenegen",
+ "dt-sim",
  "dt-ui",
  "env_logger",
  "g1-common",

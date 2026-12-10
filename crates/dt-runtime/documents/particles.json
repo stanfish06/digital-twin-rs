@@ -1,0 +1,488 @@
+{
+  "bindings": [
+    {
+      "id": "motor-temp",
+      "select": {
+        "family": "motor"
+      },
+      "source": "line/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [60, "#4DBEEE"],
+          [80, "#EDB120"]
+        ],
+        "else": "#FF453A"
+      },
+      "target": "color",
+      "opacity": 0.72
+    },
+    {
+      "id": "motor-hot-outline",
+      "select": {
+        "family": "motor"
+      },
+      "source": "line/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [82, "#00000000"]
+        ],
+        "else": "#FF7A29"
+      },
+      "target": "outline"
+    }
+  ],
+  "sim": [
+    {
+      "id": "airflow",
+      "kind": "particle_advection",
+      "provenance": "solver",
+      "unit": "m/s · °C",
+      "count": 65536,
+      "dt": 0.0166667,
+      "max_substeps": 4,
+      "domain_min": [24.0, 16.0, 0.05],
+      "domain_max": [152.0, 96.0, 9.5],
+      "sdf_dims": [128, 80, 24],
+      "paused": {
+        "signal": "local/sim/paused",
+        "default": 0.0
+      },
+      "time_scale": {
+        "signal": "local/sim/time_scale",
+        "default": 1.0
+      },
+      "params": {
+        "wind_x": {
+          "signal": "hvac/supply/wind",
+          "default": 3.4
+        },
+        "wind_y": {
+          "signal": "hvac/supply/cross",
+          "default": 0.25
+        },
+        "turbulence": {
+          "signal": "hvac/supply/turb",
+          "default": 1.15
+        },
+        "gravity": 0.0,
+        "drag": 2.3,
+        "buoyancy": 0.055,
+        "ambient_temp": {
+          "signal": "hvac/ambient/temp",
+          "default": 21.0
+        },
+        "curl_freq": 0.22,
+        "deflect_radius": 0.9,
+        "noise_speed": 0.32,
+        "cooling": 0.24
+      },
+      "emitters": [
+        {
+          "origin": [28.0, 56.0, 2.6],
+          "extent": [2.5, 34.0, 2.2],
+          "direction": [1.0, 0.0, 0.0],
+          "speed": {
+            "signal": "hvac/supply/wind",
+            "default": 3.4
+          },
+          "spread": 0.35,
+          "temperature": {
+            "signal": "hvac/supply/temp",
+            "default": 19.0
+          },
+          "lifetime": 28.0,
+          "buoyancy_scale": 0.35,
+          "size_scale": 0.95,
+          "weight": 3.6
+        },
+        {
+          "origin": [58.0, 53.5, 2.1],
+          "extent": [2.0, 12.0, 1.6],
+          "direction": [1.0, 0.04, 0.0],
+          "speed": {
+            "signal": "hvac/supply/wind",
+            "default": 3.4
+          },
+          "spread": 0.3,
+          "temperature": {
+            "signal": "hvac/supply/temp",
+            "default": 19.0
+          },
+          "lifetime": 22.0,
+          "buoyancy_scale": 0.35,
+          "size_scale": 0.9,
+          "weight": 2.4
+        },
+        {
+          "origin": [100.0, 58.8, 2.05],
+          "extent": [0.95, 0.75, 0.18],
+          "direction": [0.12, 0.0, 1.0],
+          "speed": 1.65,
+          "spread": 0.65,
+          "temperature": {
+            "signal": "hvac/exhaust/temp",
+            "default": 88.0
+          },
+          "lifetime": 7.5,
+          "buoyancy_scale": 1.4,
+          "size_scale": 1.15,
+          "weight": 1.4
+        },
+        {
+          "origin": [90.5, 58.8, 2.05],
+          "extent": [0.85, 0.7, 0.18],
+          "direction": [0.12, 0.0, 1.0],
+          "speed": 1.45,
+          "spread": 0.4,
+          "temperature": {
+            "signal": "hvac/exhaust/temp",
+            "default": 78.0,
+            "scale": 0.92
+          },
+          "lifetime": 7.0,
+          "buoyancy_scale": 1.25,
+          "size_scale": 1.1,
+          "weight": 1.1
+        },
+        {
+          "origin": [109.5, 58.8, 2.05],
+          "extent": [0.85, 0.7, 0.18],
+          "direction": [0.12, 0.0, 1.0],
+          "speed": 1.45,
+          "spread": 0.4,
+          "temperature": {
+            "signal": "hvac/exhaust/temp",
+            "default": 80.0,
+            "scale": 0.95
+          },
+          "lifetime": 7.0,
+          "buoyancy_scale": 1.25,
+          "size_scale": 1.1,
+          "weight": 1.1
+        },
+        {
+          "origin": [64.0, 42.0, 2.05],
+          "extent": [0.9, 0.75, 0.18],
+          "direction": [0.15, 0.0, 1.0],
+          "speed": 1.5,
+          "spread": 0.45,
+          "temperature": {
+            "signal": "hvac/exhaust/temp",
+            "default": 80.0,
+            "scale": 0.92
+          },
+          "lifetime": 7.5,
+          "buoyancy_scale": 1.3,
+          "size_scale": 1.15,
+          "weight": 0.9
+        },
+        {
+          "origin": [84.0, 42.0, 2.05],
+          "extent": [0.9, 0.75, 0.18],
+          "direction": [0.15, 0.0, 1.0],
+          "speed": 1.5,
+          "spread": 0.45,
+          "temperature": {
+            "signal": "hvac/exhaust/temp",
+            "default": 82.0,
+            "scale": 0.95
+          },
+          "lifetime": 7.5,
+          "buoyancy_scale": 1.3,
+          "size_scale": 1.15,
+          "weight": 0.9
+        },
+        {
+          "origin": [76.0, 72.0, 2.05],
+          "extent": [0.9, 0.75, 0.18],
+          "direction": [0.15, 0.0, 1.0],
+          "speed": 1.5,
+          "spread": 0.45,
+          "temperature": {
+            "signal": "hvac/exhaust/temp",
+            "default": 80.0,
+            "scale": 0.92
+          },
+          "lifetime": 7.5,
+          "buoyancy_scale": 1.3,
+          "size_scale": 1.15,
+          "weight": 0.9
+        },
+        {
+          "origin": [114.0, 72.0, 2.05],
+          "extent": [0.9, 0.75, 0.18],
+          "direction": [0.15, 0.0, 1.0],
+          "speed": 1.5,
+          "spread": 0.45,
+          "temperature": {
+            "signal": "hvac/exhaust/temp",
+            "default": 82.0,
+            "scale": 0.95
+          },
+          "lifetime": 7.5,
+          "buoyancy_scale": 1.3,
+          "size_scale": 1.15,
+          "weight": 0.9
+        }
+      ],
+      "probes": [
+        {
+          "name": "aisle",
+          "at": [88.0, 52.7, 2.2]
+        },
+        {
+          "name": "exhaust",
+          "at": [100.4, 58.8, 3.0]
+        },
+        {
+          "name": "downwind",
+          "at": [116.0, 56.0, 2.8]
+        }
+      ],
+      "style": {
+        "radius": 0.020,
+        "stretch": 0.22,
+        "max_streak": 1.05,
+        "opacity": 0.38,
+        "intensity": 1.75,
+        "color_by": "scalar",
+        "value_min": 18.0,
+        "value_max": 86.0,
+        "stops": [
+          ["#18BCE8", 0.0],
+          ["#3AE0C0", 0.25],
+          ["#F5B030", 0.62],
+          ["#FF4424", 1.0]
+        ]
+      }
+    }
+  ],
+  "scene": [
+    {
+      "marker": "ring",
+      "at": [88.0, 52.7, 0.04],
+      "radius": 0.65,
+      "color": "#18BCE8",
+      "width": 0.06,
+      "glow": 1.2,
+      "intensity": 1.8
+    },
+    {
+      "marker": "ring",
+      "at": [100.4, 58.8, 0.04],
+      "radius": 0.75,
+      "color": "#FF6A2B",
+      "width": 0.06,
+      "glow": 1.3,
+      "intensity": 2.0
+    },
+    {
+      "marker": "ring",
+      "at": [116.0, 56.0, 0.04],
+      "radius": 0.65,
+      "color": "#3AE0C0",
+      "width": 0.06,
+      "glow": 1.2,
+      "intensity": 1.8
+    }
+  ],
+  "panels": [
+    {
+      "id": "sim-status",
+      "place": {
+        "hud": "top-left"
+      },
+      "title": "Airflow & Thermal Plume",
+      "body": {
+        "column": [
+          {
+            "label": "Provenance",
+            "text": "Solver (WebGPU SDF)"
+          },
+          {
+            "label": "Units",
+            "text": "m/s · °C"
+          },
+          {
+            "label": "Particles",
+            "signal": "sim/airflow/particles",
+            "digits": 0
+          },
+          {
+            "label": "Sim Time",
+            "signal": "sim/airflow/time",
+            "unit": "s",
+            "digits": 1
+          },
+          {
+            "label": "HVAC Supply",
+            "signal": "hvac/supply/wind",
+            "unit": "m/s",
+            "digits": 1,
+            "colors": {
+              "thresholds": [
+                [4.5, "#18BCE8"],
+                [6.0, "#F5B030"]
+              ],
+              "else": "#FF4424"
+            }
+          },
+          {
+            "status": "sim/airflow/paused",
+            "label": "State",
+            "states": [
+              [0, "Running"],
+              [1, "Paused"]
+            ],
+            "colors": {
+              "thresholds": [
+                [0.5, "#3AE0C0"]
+              ],
+              "else": "#F5B030"
+            }
+          },
+          {
+            "row": [
+              {
+                "button": "0.5x",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/sim/time_scale",
+                      "value": 0.5
+                    }
+                  }
+                ]
+              },
+              {
+                "button": "1x",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/sim/time_scale",
+                      "value": 1.0
+                    }
+                  }
+                ]
+              },
+              {
+                "button": "2x",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/sim/time_scale",
+                      "value": 2.0
+                    }
+                  }
+                ]
+              },
+              {
+                "button": "Pause",
+                "do": [
+                  {
+                    "toggle": "local/sim/paused"
+                  }
+                ]
+              }
+            ],
+            "gap": 6
+          }
+        ],
+        "gap": 6
+      }
+    },
+    {
+      "id": "sim-probes",
+      "place": {
+        "hud": "top-right"
+      },
+      "title": "Field Probes",
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "sim/airflow/probe/aisle/speed",
+                "label": "Aisle Flow",
+                "unit": "m/s",
+                "min": 0,
+                "max": 8,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [4.5, "#18BCE8"],
+                    [6.0, "#F5B030"]
+                  ],
+                  "else": "#FF4424"
+                },
+                "width": 118
+              },
+              {
+                "gauge": "sim/airflow/probe/exhaust/temp",
+                "label": "Exhaust Plume",
+                "unit": "°C",
+                "min": 18,
+                "max": 95,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [40, "#3AE0C0"],
+                    [65, "#F5B030"]
+                  ],
+                  "else": "#FF4424"
+                },
+                "width": 118
+              }
+            ],
+            "gap": 10
+          },
+          {
+            "chart": [
+              {
+                "signal": "sim/airflow/probe/aisle/speed",
+                "color": "#18BCE8"
+              }
+            ],
+            "label": "Aisle Speed (m/s)",
+            "unit": "m/s",
+            "window": 30,
+            "min": 0,
+            "max": 8,
+            "fill": true,
+            "width": 246
+          },
+          {
+            "chart": [
+              {
+                "signal": "sim/airflow/probe/exhaust/temp",
+                "color": "#FF6A2B"
+              }
+            ],
+            "label": "Exhaust Plume (°C)",
+            "unit": "°C",
+            "window": 30,
+            "min": 18,
+            "max": 95,
+            "fill": true,
+            "width": 246
+          },
+          {
+            "label": "Downwind Flow",
+            "signal": "sim/airflow/probe/downwind/speed",
+            "unit": "m/s",
+            "digits": 2
+          }
+        ],
+        "gap": 8
+      }
+    }
+  ],
+  "theme": {
+    "background": "#0B111ACC",
+    "border": "#2A4158AA",
+    "text": "#E6EEF8",
+    "muted": "#8FA6BF",
+    "radius": 8,
+    "blur": 10
+  }
+}

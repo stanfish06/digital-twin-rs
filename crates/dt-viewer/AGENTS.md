@@ -9,6 +9,7 @@ Development viewer for `dt-renderer` on the generated factory scene: an interact
 - `src/main.rs`: arguments, scene preparation, the winit app over `Stage`, `render_shots`, and the wasm32 entry point.
 - `src/twin.rs`: `Twin`: the signal store, document (bindings, panels, rules), open panels, the event bus with the built-in hooks, and the optional runtime connection. `update` runs once a frame before rendering, then `animate` moves the parts of the document's motions (D31).
 - `src/present.rs`: document nodes to `dt_ui::Node`s with values and history (`Ctx`), panel styles to `dt_ui::Look`, scene entries to `dt_renderer::Path` ribbons (`marks`).
+- `src/sim.rs`: `SimManager` bridging `Document.sim` to `dt_sim::ParticleSolver`, baking obstacle SDFs from `RenderScene`, stepping GPU solvers before `Renderer::encode`, and writing probe readbacks back into `Twin`.
 - `src/materials.rs`: maps `dt_scenegen::Surface` and the palette color to a `dt_renderer::Material`.
 
 ## Rules

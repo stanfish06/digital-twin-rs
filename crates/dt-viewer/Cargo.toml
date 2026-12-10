@@ -15,6 +15,7 @@ dt-data.workspace = true
 dt-ui.workspace = true
 dt-renderer.workspace = true
 dt-scenegen.workspace = true
+dt-sim.workspace = true
 glam.workspace = true
 log.workspace = true
 png.workspace = true
