@@ -27,6 +27,9 @@ pub struct Document {
     /// Part motions (record D31).
     #[serde(default)]
     pub motions: Vec<crate::MotionSpec>,
+    /// Simulation entries (record D17).
+    #[serde(default)]
+    pub sim: Vec<crate::SimSpec>,
     /// Style every panel starts from; a panel's `style` overrides it field by field.
     #[serde(default)]
     pub theme: PanelStyle,
