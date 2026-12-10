@@ -61,6 +61,9 @@ pub struct PanelSpec {
     pub body: Option<Node>,
     #[serde(default)]
     pub style: PanelStyle,
+    /// Optional 3D curved or perspective surface projection for the panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SurfaceSpec>,
 }
 
 impl PanelSpec {
@@ -182,6 +185,112 @@ pub struct PanelStyle {
     /// replaces the theme's whole; `{}` is the dark card.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glass: Option<GlassSpec>,
+    /// Outer panel silhouette; absent uses a rounded rectangle with `radius`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ShapeSpec>,
+}
+
+/// Which edge(s) of a panel an `Arch` bows along.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchEdge {
+    #[default]
+    Top,
+    Bottom,
+    Both,
+    Left,
+    Right,
+}
+
+fn default_chamfer() -> f32 {
+    14.0
+}
+
+/// Outer silhouette of a panel. Coordinates of `Polygon` and `Path` map from `view_box`
+/// (default `[0, 0, 1, 1]`) onto the laid-out panel box `(w, h)`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeSpec {
+    #[default]
+    Rect,
+    /// Capsule / stadium (`radius = min(w, h) / 2`).
+    Pill,
+    /// 45-degree beveled corners: uniform `cut` or per-corner `[tl, tr, br, bl]` in logical px.
+    Chamfer {
+        #[serde(default = "default_chamfer")]
+        cut: f32,
+        #[serde(default)]
+        corners: Option<[f32; 4]>,
+    },
+    /// Parabolic / arched silhouette. Positive `rise` bows outward; negative cuts inward.
+    /// `shoulder` in `[0, 0.45]` keeps flat outer wings before the central dome rises.
+    Arch {
+        rise: f32,
+        #[serde(default)]
+        edge: ArchEdge,
+        #[serde(default)]
+        shoulder: f32,
+    },
+    /// Closed polygon in normalized `[0..1, 0..1]` panel coordinates with optional vertex fillet.
+    Polygon {
+        points: Vec<[f32; 2]>,
+        #[serde(default)]
+        radius: Option<f32>,
+    },
+    /// Arbitrary SVG path (`M/L/Q/C/A/Z`) mapped from `view_box` (default `[0, 0, 1, 1]`).
+    Path {
+        d: String,
+        #[serde(default)]
+        view_box: Option<[f32; 4]>,
+    },
+}
+
+fn default_surface_fov() -> f32 {
+    45.0
+}
+
+/// 3D curved or perspective projection of a panel.
+///
+/// On a `Hud` panel, the panel bends and tilts in perspective around its docked position. On a
+/// `World` panel with `world_size`, it becomes a true 3D curved/planar surface in world space
+/// (meters), depth-tested per pixel against scene geometry and ray-hit-tested.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SurfaceSpec {
+    /// Horizontal cylindrical wrap angle in degrees (positive curves concave around viewer).
+    pub bend: f32,
+    /// Vertical parabolic/cylindrical bend angle in degrees.
+    pub curve_y: f32,
+    /// Tilt about horizontal X axis in degrees (negative leans the top away from viewer).
+    pub pitch: f32,
+    /// Turn about vertical Y axis in degrees (positive turns right edge away).
+    pub yaw: f32,
+    /// Perspective vertical FOV in degrees for screen-docked 3D surfaces.
+    pub fov: f32,
+    /// Tessellation `[cols, rows]`; `None` picks `[32, 8]` when curved and `[1, 1]` when planar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments: Option<[u32; 2]>,
+    /// World-space `[width, height]` in meters for true 3D world surfaces (`Place::World`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub world_size: Option<[f32; 2]>,
+    /// World-space orientation `[yaw, pitch, roll]` in degrees (Z-up); `None` faces the camera.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 3]>,
+}
+
+impl Default for SurfaceSpec {
+    fn default() -> Self {
+        Self {
+            bend: 0.0,
+            curve_y: 0.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            fov: default_surface_fov(),
+            segments: None,
+            world_size: None,
+            rotation: None,
+        }
+    }
 }
 
 /// How liquid glass bends what is behind it.
@@ -321,7 +430,8 @@ impl PanelStyle {
             spring,
             fade,
             mono,
-            glass
+            glass,
+            shape
         )
     }
 }
@@ -347,6 +457,9 @@ pub struct BoxSpec {
     /// Distribution of children along the main axis.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub justify: Option<Justify>,
+    /// Post-layout translation `[dx, dy]` in logical px (useful inside `stack` or curved layouts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +521,26 @@ impl SeriesSpec {
     }
 }
 
+/// One vector path layer inside `Node::Vector`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorLayer {
+    pub d: String,
+    #[serde(default)]
+    pub fill: Option<String>,
+    #[serde(default)]
+    pub stroke: Option<String>,
+    #[serde(default)]
+    pub stroke_width: Option<f32>,
+}
+
+/// Single SVG path string or multiple styled vector layers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VectorSpec {
+    Single(String),
+    Layers(Vec<VectorLayer>),
+}
+
 /// A node of a panel: a container or a widget. Each variant is told apart by its one required
 /// key (`row`, `gauge`, `signal`, ...); the shared `BoxSpec` keys sit next to it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -429,6 +562,20 @@ pub enum Node {
     Grid {
         grid: Vec<Node>,
         columns: u16,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// Children layered on top of each other (aligned inside the container, shifted by `offset`).
+    Stack {
+        stack: Vec<Node>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// Children arranged horizontally along a parabolic arc (`curve` logical px rise at centre).
+    Arc {
+        arc: Vec<Node>,
+        #[serde(default)]
+        curve: f32,
         #[serde(flatten)]
         boxed: BoxSpec,
     },
@@ -522,12 +669,28 @@ pub enum Node {
         boxed: BoxSpec,
     },
     /// Events on a time axis; signal `timeline` is the current time in seconds. `window` is the
-    /// visible (before, after) seconds around it.
+    /// visible (before, after) seconds around it. Non-zero `curve` arches the axis parabolically.
     Timeline {
         timeline: String,
         events: Vec<(f64, String)>,
         #[serde(default)]
         window: Option<(f64, f64)>,
+        #[serde(default)]
+        curve: f32,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// Custom 2D SVG vector graphic drawn via vello, mapped from `view_box` (default `[0, 0, 1, 1]`).
+    Vector {
+        vector: VectorSpec,
+        #[serde(default)]
+        view_box: Option<[f32; 4]>,
+        #[serde(default)]
+        fill: Option<String>,
+        #[serde(default)]
+        stroke: Option<String>,
+        #[serde(default)]
+        stroke_width: Option<f32>,
         #[serde(flatten)]
         boxed: BoxSpec,
     },
@@ -607,7 +770,11 @@ fn default_window() -> f64 {
 impl Node {
     pub fn children(&self) -> Option<&[Node]> {
         match self {
-            Node::Row { row: c, .. } | Node::Column { column: c, .. } | Node::Grid { grid: c, .. } => Some(c),
+            Node::Row { row: c, .. }
+            | Node::Column { column: c, .. }
+            | Node::Grid { grid: c, .. }
+            | Node::Stack { stack: c, .. }
+            | Node::Arc { arc: c, .. } => Some(c),
             _ => None,
         }
     }
@@ -1140,5 +1307,70 @@ mod tests {
         let lens = panel.over(&theme).glass.unwrap().resolved();
         assert_eq!((lens.kind, lens.cover, lens.light), (GlassKind::Lens, 0.3, 0.55));
         assert_eq!(PanelStyle::default().over(&theme).glass, theme.glass);
+    }
+
+    #[test]
+    fn complex_hud_shapes_surfaces_and_curved_nodes_parse() {
+        let json = r##"{
+          "panels": [
+            {
+              "id": "webcast",
+              "place": {"hud": "bottom"},
+              "style": {
+                "shape": {"arch": {"rise": 48, "edge": "top", "shoulder": 0.14}}
+              },
+              "surface": {"bend": 18, "pitch": -8, "segments": [24, 6]},
+              "body": {
+                "stack": [
+                  {"vector": "M 0,1 Q 0.5,0 1,1", "stroke": "#FFFFFF40", "width": 560, "height": 40},
+                  {"arc": [
+                    {"text": "LEFT", "offset": [0, 4]},
+                    {"timeline": "met", "events": [[0, "Liftoff"]], "curve": 36, "width": 500},
+                    {"text": "RIGHT"}
+                  ], "curve": 28}
+                ]
+              }
+            },
+            {
+              "id": "custom",
+              "place": "world",
+              "at": [1, 2, 3],
+              "style": {"shape": {"path": {"d": "M 0,0 L 1,0 L 0.9,1 L 0.1,1 Z"}}},
+              "surface": {"world_size": [3.0, 1.5], "bend": 30, "rotation": [90, 0, 0]},
+              "body": {"vector": [{"d": "M 0,0 L 1,1", "stroke": "#4DBEEE", "stroke_width": 2}], "width": 100, "height": 50}
+            }
+          ]
+        }"##;
+        let doc: Document = serde_json::from_str(json).unwrap();
+        assert_eq!(doc.panels.len(), 2);
+        assert_eq!(
+            doc.panels[0].style.shape,
+            Some(ShapeSpec::Arch {
+                rise: 48.0,
+                edge: ArchEdge::Top,
+                shoulder: 0.14,
+            })
+        );
+        let surf = doc.panels[0].surface.as_ref().unwrap();
+        assert_eq!((surf.bend, surf.pitch, surf.segments), (18.0, -8.0, Some([24, 6])));
+        assert!(matches!(doc.panels[0].node_at(&[0, 1, 1]), Some(Node::Timeline { curve, .. }) if *curve == 36.0));
+        assert!(matches!(
+            doc.panels[1].style.shape,
+            Some(ShapeSpec::Path { ref d, view_box: None }) if d.starts_with("M 0,0")
+        ));
+        assert_eq!(doc.panels[1].surface.as_ref().unwrap().world_size, Some([3.0, 1.5]));
+        // Chamfer, pill and polygon presets also parse.
+        let s1: ShapeSpec = serde_json::from_str(r#""pill""#).unwrap();
+        assert_eq!(s1, ShapeSpec::Pill);
+        let s2: ShapeSpec = serde_json::from_str(r#"{"chamfer":{"corners":[16,16,0,0]}}"#).unwrap();
+        assert!(matches!(
+            s2,
+            ShapeSpec::Chamfer {
+                corners: Some([16.0, 16.0, 0.0, 0.0]),
+                ..
+            }
+        ));
+        let s3: ShapeSpec = serde_json::from_str(r#"{"polygon":{"points":[[0,0],[1,0],[1,1]],"radius":4}}"#).unwrap();
+        assert!(matches!(s3, ShapeSpec::Polygon { radius: Some(4.0), .. }));
     }
 }

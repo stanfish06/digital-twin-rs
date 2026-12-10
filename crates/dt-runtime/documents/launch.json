@@ -1,17 +1,17 @@
 {
   "theme": {
     "background": [
-      "#0A0C0FCC",
-      "#0A0C0F99"
+      "#0A0D12D8",
+      "#07090CB8"
     ],
-    "border": "#FFFFFF24",
+    "border": "#FFFFFF30",
     "accent": "#E8EEF5",
     "text": "#F2F5F8",
     "label": "#8D96A3",
-    "radius": 6,
+    "radius": 8,
     "padding": 14,
     "gap": 10,
-    "blur": 16,
+    "blur": 18,
     "glow": 6,
     "glow_strength": 0.45,
     "spring": 0.35,
@@ -24,6 +24,21 @@
       "id": "webcast",
       "place": {
         "hud": "bottom"
+      },
+      "style": {
+        "shape": {
+          "arch": {
+            "rise": 52,
+            "edge": "top",
+            "shoulder": 0.23
+          }
+        },
+        "border": "#FFFFFF38",
+        "radius": 10
+      },
+      "surface": {
+        "bend": 14,
+        "pitch": -6
       },
       "body": {
         "row": [
@@ -42,7 +57,7 @@
                     "min": 0,
                     "max": 12000,
                     "digits": 0,
-                    "width": 132
+                    "width": 124
                   },
                   {
                     "gauge": "launch/s1/alt",
@@ -51,16 +66,21 @@
                     "min": 0,
                     "max": 150,
                     "digits": 1,
-                    "width": 132
+                    "width": 124
                   }
                 ],
                 "gap": 8
               }
             ],
-            "gap": 4
+            "gap": 4,
+            "align": "center"
           },
           {
             "column": [
+              {
+                "text": "ASCENT TELEMETRY",
+                "size": "small"
+              },
               {
                 "readout": "launch/met",
                 "format": "clock",
@@ -69,6 +89,7 @@
               },
               {
                 "timeline": "launch/met",
+                "curve": 40,
                 "events": [
                   [
                     -10,
@@ -106,7 +127,7 @@
                 "width": 560
               }
             ],
-            "gap": 6,
+            "gap": 4,
             "align": "center",
             "grow": 1
           },
@@ -125,7 +146,7 @@
                     "min": 0,
                     "max": 30000,
                     "digits": 0,
-                    "width": 132
+                    "width": 124
                   },
                   {
                     "gauge": "launch/s2/alt",
@@ -134,17 +155,18 @@
                     "min": 0,
                     "max": 250,
                     "digits": 1,
-                    "width": 132
+                    "width": 124
                   }
                 ],
                 "gap": 8
               }
             ],
-            "gap": 4
+            "gap": 4,
+            "align": "center"
           }
         ],
-        "gap": 28,
-        "align": "center"
+        "gap": 24,
+        "align": "end"
       }
     },
     {
@@ -153,6 +175,22 @@
         "hud": "top-left"
       },
       "title": "Trajectory",
+      "style": {
+        "shape": {
+          "chamfer": {
+            "corners": [
+              6,
+              6,
+              24,
+              6
+            ]
+          }
+        }
+      },
+      "surface": {
+        "yaw": 10,
+        "bend": 5
+      },
       "body": {
         "column": [
           {
@@ -218,6 +256,22 @@
         "hud": "top-right"
       },
       "title": "Vehicle",
+      "style": {
+        "shape": {
+          "chamfer": {
+            "corners": [
+              6,
+              6,
+              6,
+              24
+            ]
+          }
+        }
+      },
+      "surface": {
+        "yaw": -10,
+        "bend": 5
+      },
       "body": {
         "row": [
           {

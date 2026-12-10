@@ -9,7 +9,12 @@
 //! docked to the screen. The app draws the textures with `dt_renderer::Renderer::encode_overlays`.
 //! This crate does not depend on the renderer or the data layer.
 
+pub mod shape;
+pub mod surface;
 mod widgets;
+
+pub use shape::{ArchEdge, Shape};
+pub use surface::{Surface, SurfaceMode, SurfacePlacement};
 
 use glam::{Mat4, Vec3, Vec4};
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
@@ -71,6 +76,8 @@ pub struct Look {
     pub mono: bool,
     /// Liquid glass under the content instead of `background`, `border` and `blur`.
     pub glass: Option<Glass>,
+    /// Outer panel silhouette; `Shape::Rect` draws a rounded rectangle with `radius`.
+    pub shape: Shape,
 }
 
 /// Liquid glass of a panel (the renderer draws it). Lengths are logical pixels; colours sRGB.
@@ -131,6 +138,7 @@ impl Default for Look {
             fade: 0.0,
             mono: false,
             glass: None,
+            shape: Shape::Rect,
         }
     }
 }
@@ -170,6 +178,8 @@ pub struct Boxed {
     pub align: Option<Align>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub justify: Option<Justify>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -239,6 +249,15 @@ impl Node {
     }
 }
 
+/// One styled SVG path layer inside `Kind::Vector`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct VectorLayer {
+    pub d: String,
+    pub fill: Option<[u8; 4]>,
+    pub stroke: Option<[u8; 4]>,
+    pub stroke_width: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kind {
@@ -251,6 +270,13 @@ pub enum Kind {
     Grid {
         columns: u16,
         children: Vec<Node>,
+    },
+    Stack {
+        children: Vec<Node>,
+    },
+    Arc {
+        children: Vec<Node>,
+        curve: f32,
     },
     Text {
         text: String,
@@ -309,6 +335,12 @@ pub enum Kind {
         events: Vec<(f64, String)>,
         /// Visible (before, after) seconds around `now`; `None` shows every event.
         window: Option<(f64, f64)>,
+        /// Parabolic arch height in logical px; 0 for a flat line.
+        curve: f32,
+    },
+    Vector {
+        layers: Vec<VectorLayer>,
+        view_box: [f32; 4],
     },
     Status {
         label: String,
@@ -329,6 +361,9 @@ pub struct Content {
     pub title: String,
     /// Stacked under the title.
     pub body: Vec<Node>,
+    /// Optional 3D curved or perspective surface projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<Surface>,
 }
 
 /// Where a HUD panel sits.
@@ -363,6 +398,9 @@ pub struct Placed {
     pub texture: [f32; 4],
     /// Reverse-Z clip depth for world panels.
     pub depth: Option<f32>,
+    /// Optional 3D curved or perspective surface projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SurfacePlacement>,
 }
 
 /// Frosted-glass backdrop: the panel's background shape in texture pixels and the blur radius
@@ -382,6 +420,9 @@ pub struct Drawn<'a> {
     pub placed: Placed,
     pub opacity: f32,
     pub backdrop: Option<Backdrop>,
+    /// Optional custom silhouette SDF texture (`R16Float`, distance in texture pixels) and its
+    /// domain `[x0, y0, x1, y1]` in texture pixels.
+    pub sdf: Option<(&'a wgpu::TextureView, [f32; 4])>,
     /// Halo radius in target pixels and strength.
     pub glow: f32,
     pub glow_strength: f32,
@@ -398,6 +439,22 @@ pub struct Hit {
 struct Texture {
     view: wgpu::TextureView,
     size: (u32, u32),
+}
+
+struct SdfTexture {
+    view: wgpu::TextureView,
+    bounds: [f32; 4],
+    key: SdfKey,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SdfKey {
+    shape: Shape,
+    radius: f32,
+    size: (f32, f32),
+    margin: f32,
+    scale: f32,
+    pad: f32,
 }
 
 /// A critically damped spring towards `target`.
@@ -438,9 +495,12 @@ struct Panel {
     size: (f32, f32),
     /// Logical margin around the box in the texture.
     margin: f32,
+    /// Flattened closed silhouette loops in logical box coordinates, for hit testing.
+    shape_loops: Vec<Vec<[f32; 2]>>,
     /// Button rects in logical box coordinates.
     buttons: Vec<(Vec<usize>, [f32; 4])>,
     texture: Option<Texture>,
+    sdf: Option<SdfTexture>,
     dirty: bool,
     placed: Option<Placed>,
     /// Camera distance, for drawing far world panels first.
@@ -500,6 +560,7 @@ pub struct Ui {
     vello: vello::Renderer,
     panels: Vec<Panel>,
     scale: f32,
+    viewport: (f32, f32),
 }
 
 pub(crate) fn color(c: [u8; 4]) -> Color {
@@ -512,9 +573,11 @@ fn numbers(nodes: &[Node], prefix: &mut Vec<usize>, f: &mut impl FnMut(String, f
         prefix.push(i);
         let key = || prefix.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(".");
         match &n.kind {
-            Kind::Row { children } | Kind::Column { children } | Kind::Grid { children, .. } => {
-                numbers(children, prefix, f)
-            }
+            Kind::Row { children }
+            | Kind::Column { children }
+            | Kind::Grid { children, .. }
+            | Kind::Stack { children }
+            | Kind::Arc { children, .. } => numbers(children, prefix, f),
             Kind::Field {
                 value: Value::Number { value: Some(v), .. },
                 ..
@@ -557,6 +620,7 @@ impl Ui {
             vello,
             panels: Vec::new(),
             scale: 1.0,
+            viewport: (1.0, 1.0),
         })
     }
 
@@ -588,8 +652,10 @@ impl Ui {
                     content,
                     size: (0.0, 0.0),
                     margin: 0.0,
+                    shape_loops: Vec::new(),
                     buttons: Vec::new(),
                     texture: None,
+                    sdf: None,
                     dirty: true,
                     placed: None,
                     distance: 0.0,
@@ -725,7 +791,75 @@ impl Ui {
         }
         p.size = (width, height);
         p.margin = margin;
+        p.shape_loops = shape::flatten_closed(&out.path, 0.5);
         p.buttons = out.buttons;
+
+        // Bake a cached per-panel R16Float SDF when backdrop blur or liquid glass uses a custom
+        // non-rectangular silhouette; 30 Hz value updates reuse it while size and shape stay fixed.
+        let needs_sdf =
+            !look.shape.is_rect() && (look.glass.is_some() || (look.blur > 0.0 && look.background != Background::None));
+        if needs_sdf {
+            let shadow_pad = look.glass.map_or(0.0, |g| {
+                if g.shadow > 0.0 {
+                    (1.5 * g.shadow_blur + 1.6 * g.shadow_offset + 4.0) * self.scale
+                } else {
+                    0.0
+                }
+            });
+            let pad = shadow_pad.max(8.0 * self.scale);
+            let sdf_key = SdfKey {
+                shape: look.shape.clone(),
+                radius: look.radius,
+                size: (width, height),
+                margin,
+                scale: self.scale,
+                pad,
+            };
+            if p.sdf.as_ref().is_none_or(|s| s.key != sdf_key) {
+                let grid = shape::compute_sdf(&out.path, margin, self.scale, size, pad);
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ui panel sdf"),
+                    size: wgpu::Extent3d {
+                        width: grid.width,
+                        height: grid.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice(&grid.data),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(grid.width * 2),
+                        rows_per_image: Some(grid.height),
+                    },
+                    wgpu::Extent3d {
+                        width: grid.width,
+                        height: grid.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                p.sdf = Some(SdfTexture {
+                    view: tex.create_view(&Default::default()),
+                    bounds: grid.bounds,
+                    key: sdf_key,
+                });
+            }
+        } else {
+            p.sdf = None;
+        }
+
         let view = &p.texture.as_ref().expect("texture created above").view;
         self.vello
             .render_to_texture(
@@ -747,9 +881,11 @@ impl Ui {
     /// on a target of `viewport` pixels. World panels behind the camera are not placed.
     pub fn place(&mut self, view_proj: Mat4, eye: Vec3, viewport: (u32, u32)) {
         let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
+        self.viewport = (vw.max(1.0), vh.max(1.0));
         let off = OFFSET * self.scale;
         for p in &mut self.panels {
             let (w, h) = (p.size.0 * self.scale, p.size.1 * self.scale);
+            let surf = p.content.surface.as_ref().filter(|s| s.is_active());
             let placed = match p.anchor {
                 Anchor::Screen(d) => {
                     use Dock::*;
@@ -767,21 +903,41 @@ impl Ui {
                         rect: [x, y, w, h],
                         texture: [x, y, w, h],
                         depth: None,
+                        surface: surf.map(|s| surface::screen_placement(s, (vw, vh))),
                     })
                 }
                 Anchor::World(a) => {
-                    p.distance = (Vec3::from(a) - eye).length();
-                    place_world(view_proj, eye, Vec3::from(a), (vw, vh), (w, h), off)
+                    let anchor = Vec3::from(a);
+                    p.distance = (anchor - eye).length();
+                    if let Some(s) = surf
+                        && s.world_size.is_some()
+                    {
+                        surface::world_placement(s, view_proj, eye, anchor, (vw, vh), p.size, p.margin).map(
+                            |(bounds, sp)| Placed {
+                                rect: bounds,
+                                texture: bounds,
+                                depth: Some(1.0),
+                                surface: Some(sp),
+                            },
+                        )
+                    } else {
+                        place_world(view_proj, eye, anchor, (vw, vh), (w, h), off).map(|mut pl| {
+                            pl.surface = surf.map(|s| surface::screen_placement(s, (vw, vh)));
+                            pl
+                        })
+                    }
                 }
             };
             p.placed = placed.map(|mut pl| {
-                let m = p.margin * self.scale * pl.rect[2] / w.max(1e-3);
-                pl.texture = [
-                    pl.rect[0] - m,
-                    pl.rect[1] - m,
-                    pl.rect[2] + 2.0 * m,
-                    pl.rect[3] + 2.0 * m,
-                ];
+                if !matches!(pl.surface.map(|s| s.mode), Some(SurfaceMode::World3d)) {
+                    let m = p.margin * self.scale * pl.rect[2] / w.max(1e-3);
+                    pl.texture = [
+                        pl.rect[0] - m,
+                        pl.rect[1] - m,
+                        pl.rect[2] + 2.0 * m,
+                        pl.rect[3] + 2.0 * m,
+                    ];
+                }
                 pl
             });
         }
@@ -811,6 +967,7 @@ impl Ui {
                 // Device pixels per logical pixel on screen, including the distance scale.
                 let k = placed.rect[2] / p.size.0.max(1e-3);
                 let px = self.scale * p.margin;
+                let radius = look.shape.effective_radius(p.size.0, p.size.1, look.radius) * self.scale;
                 let opacity = if look.fade > 0.0 {
                     let t = (p.age / look.fade).clamp(0.0, 1.0);
                     t * t * (3.0 - 2.0 * t)
@@ -824,17 +981,18 @@ impl Ui {
                     backdrop: match look.glass {
                         Some(g) => Some(Backdrop {
                             shape: [px, px, px + p.size.0 * self.scale, px + p.size.1 * self.scale],
-                            radius: look.radius * self.scale,
+                            radius,
                             blur: g.frost * k,
                             glass: Some(g.scaled(k)),
                         }),
                         None => (look.blur > 0.0 && look.background != Background::None).then_some(Backdrop {
                             shape: [px, px, px + p.size.0 * self.scale, px + p.size.1 * self.scale],
-                            radius: look.radius * self.scale,
+                            radius,
                             blur: look.blur * k,
                             glass: None,
                         }),
                     },
+                    sdf: p.sdf.as_ref().map(|s| (&s.view, s.bounds)),
                     glow: look.glow * k,
                     glow_strength: look.glow_strength,
                 }
@@ -846,13 +1004,29 @@ impl Ui {
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.order().into_iter().rev().find_map(|i| {
             let p = &self.panels[i];
-            let r = p.placed?.rect;
-            if x < r[0] || y < r[1] || x > r[0] + r[2] || y > r[1] + r[3] {
+            let pl = p.placed?;
+            let (lx, ly) = match pl.surface {
+                Some(sp) => {
+                    let (u, v) = surface::unproject_uv(&sp, pl.texture, self.viewport, x, y)?;
+                    let tw = p.size.0 + 2.0 * p.margin;
+                    let th = p.size.1 + 2.0 * p.margin;
+                    (u * tw - p.margin, v * th - p.margin)
+                }
+                None => {
+                    let r = pl.rect;
+                    if x < r[0] || y < r[1] || x > r[0] + r[2] || y > r[1] + r[3] {
+                        return None;
+                    }
+                    let k = p.size.0 / r[2];
+                    ((x - r[0]) * k, (y - r[1]) * k)
+                }
+            };
+            if lx < 0.0 || ly < 0.0 || lx > p.size.0 || ly > p.size.1 {
                 return None;
             }
-            // Logical panel coordinates.
-            let k = p.size.0 / r[2];
-            let (lx, ly) = ((x - r[0]) * k, (y - r[1]) * k);
+            if !p.shape_loops.is_empty() && !shape::contains(&p.shape_loops, lx, ly) {
+                return None;
+            }
             let button = p
                 .buttons
                 .iter()
@@ -877,6 +1051,8 @@ impl Ui {
                         "anchor": p.anchor,
                         "rect": p.placed.map(|pl| pl.rect),
                         "occlusion_tested": p.placed.is_some_and(|pl| pl.depth.is_some()),
+                        "shape": p.content.look.shape,
+                        "surface": p.content.surface,
                         "title": p.content.title,
                         "body": p.content.body,
                         "buttons": p.buttons.iter().map(|(path, _)| path).collect::<Vec<_>>(),
@@ -923,6 +1099,7 @@ pub fn place_world(
         rect: [x, y, w, h],
         texture: [x, y, w, h],
         depth: Some(if fc.w > 1e-3 { fc.z / fc.w } else { 1.0 }),
+        surface: None,
     })
 }
 
@@ -1100,5 +1277,81 @@ mod tests {
         assert_eq!(widgets::format_number(1.0, 1.0, &f("g", Some(2), false)), "1.00 g");
         assert_eq!(widgets::format_number(-12.7, 0.0, &f("", None, true)), "T-00:00:12");
         assert_eq!(widgets::format_number(3725.0, 0.0, &f("", None, true)), "T+01:02:05");
+    }
+
+    #[test]
+    fn curved_timeline_arc_stack_and_vector_layout_cleanly() {
+        let mut fonts = Fonts::new();
+        let look = Look {
+            shape: Shape::Arch {
+                rise: 40.0,
+                edge: ArchEdge::Top,
+                shoulder: 0.12,
+            },
+            ..Look::default()
+        };
+        let values = HashMap::new();
+        let mut paint = |body: &[Node]| {
+            let mut scene = vello::Scene::new();
+            widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, body, 0, &values)
+        };
+        let flat = paint(&[Node::new(Kind::Timeline {
+            now: Some(60.0),
+            events: vec![(0.0, "Liftoff".into()), (150.0, "MECO".into())],
+            window: None,
+            curve: 0.0,
+        })]);
+        let curved = paint(&[Node::new(Kind::Timeline {
+            now: Some(60.0),
+            events: vec![(0.0, "Liftoff".into()), (150.0, "MECO".into())],
+            window: None,
+            curve: 36.0,
+        })]);
+        assert!((curved.size.1 - flat.size.1 - 36.0).abs() < 1.0);
+
+        // Arc lifts the centre button higher than the outer buttons.
+        let btn = |label: &str, path: Vec<usize>| {
+            Node::new(Kind::Button {
+                label: label.into(),
+                path,
+            })
+        };
+        let arc_out = paint(&[Node::new(Kind::Arc {
+            curve: 30.0,
+            children: vec![btn("L", vec![0]), btn("C", vec![1]), btn("R", vec![2])],
+        })]);
+        assert_eq!(arc_out.buttons.len(), 3);
+        let y_left = arc_out.buttons[0].1[1];
+        let y_mid = arc_out.buttons[1].1[1];
+        let y_right = arc_out.buttons[2].1[1];
+        assert!(y_mid < y_left - 10.0 && (y_left - y_right).abs() < 1.0);
+
+        // Stack overlays vector and text inside one shared footprint.
+        let stacked = paint(&[Node::new(Kind::Stack {
+            children: vec![
+                Node {
+                    kind: Kind::Vector {
+                        layers: vec![VectorLayer {
+                            d: "M 0,1 Q 0.5,0 1,1".into(),
+                            fill: None,
+                            stroke: Some([255, 255, 255, 200]),
+                            stroke_width: 1.5,
+                        }],
+                        view_box: [0.0, 0.0, 1.0, 1.0],
+                    },
+                    boxed: Boxed {
+                        width: Some(200.0),
+                        height: Some(50.0),
+                        ..Default::default()
+                    },
+                },
+                Node::new(Kind::Text {
+                    text: "T+00:01:00".into(),
+                    size: Size::Large,
+                    color: None,
+                }),
+            ],
+        })]);
+        assert!(stacked.size.0 >= 200.0 && stacked.size.1 < 90.0);
     }
 }

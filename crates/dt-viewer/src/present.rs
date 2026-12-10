@@ -2,11 +2,11 @@
 //! reading the signal store, the history and the bindings.
 
 use dt_data::{
-    Align, Bindings, BoxSpec, Catalog, Coord, Dock, GlassKind, History, Justify, LineSpec, Node, NumberFormat, Paint,
-    PanelStyle, Resolver, SceneSpec, Selector, SeriesSpec, Store, Subject, TextSize, expand, format_value, map_color,
-    parse_color,
+    Align, ArchEdge, Bindings, BoxSpec, Catalog, Coord, Dock, GlassKind, History, Justify, LineSpec, Node,
+    NumberFormat, Paint, PanelStyle, Resolver, SceneSpec, Selector, SeriesSpec, ShapeSpec, Store, Subject, SurfaceSpec,
+    TextSize, VectorSpec, expand, format_value, map_color, parse_color,
 };
-use dt_ui::{Background, Boxed, Format, Kind, Look, Value};
+use dt_ui::{Background, Boxed, Format, Kind, Look, Shape, Surface, Value, VectorLayer};
 use glam::Vec3;
 
 /// What resolution reads, borrowed from the twin's world.
@@ -67,6 +67,50 @@ pub fn look(st: &PanelStyle, world: bool) -> Look {
                 shadow_offset: g.shadow_offset,
             }
         }),
+        shape: st.shape.as_ref().map_or(Shape::Rect, shape),
+    }
+}
+
+pub fn shape(s: &ShapeSpec) -> Shape {
+    match s {
+        ShapeSpec::Rect => Shape::Rect,
+        ShapeSpec::Pill => Shape::Pill,
+        ShapeSpec::Chamfer { cut, corners } => Shape::Chamfer {
+            cut: *cut,
+            corners: *corners,
+        },
+        ShapeSpec::Arch { rise, edge, shoulder } => Shape::Arch {
+            rise: *rise,
+            edge: match edge {
+                ArchEdge::Top => dt_ui::ArchEdge::Top,
+                ArchEdge::Bottom => dt_ui::ArchEdge::Bottom,
+                ArchEdge::Both => dt_ui::ArchEdge::Both,
+                ArchEdge::Left => dt_ui::ArchEdge::Left,
+                ArchEdge::Right => dt_ui::ArchEdge::Right,
+            },
+            shoulder: *shoulder,
+        },
+        ShapeSpec::Polygon { points, radius } => Shape::Polygon {
+            points: points.clone(),
+            radius: *radius,
+        },
+        ShapeSpec::Path { d, view_box } => Shape::Path {
+            d: d.clone(),
+            view_box: *view_box,
+        },
+    }
+}
+
+pub fn surface(s: &SurfaceSpec) -> Surface {
+    Surface {
+        bend: s.bend,
+        curve_y: s.curve_y,
+        pitch: s.pitch,
+        yaw: s.yaw,
+        fov: s.fov,
+        segments: s.segments,
+        world_size: s.world_size,
+        rotation: s.rotation,
     }
 }
 
@@ -108,6 +152,7 @@ fn boxed(b: &BoxSpec) -> Boxed {
             Justify::End => dt_ui::Justify::End,
             Justify::Between => dt_ui::Justify::Between,
         }),
+        offset: b.offset,
     }
 }
 
@@ -191,6 +236,20 @@ impl Ctx<'_> {
                     Kind::Grid {
                         columns: *columns,
                         children,
+                    },
+                    b,
+                )
+            }
+            Node::Stack { stack, boxed: b } => {
+                let children = self.nodes(stack, path, s);
+                push(Kind::Stack { children }, b)
+            }
+            Node::Arc { arc, curve, boxed: b } => {
+                let children = self.nodes(arc, path, s);
+                push(
+                    Kind::Arc {
+                        children,
+                        curve: *curve,
                     },
                     b,
                 )
@@ -338,6 +397,7 @@ impl Ctx<'_> {
                 timeline,
                 events,
                 window,
+                curve,
                 boxed: b,
             } => {
                 let now = self.value(timeline, s);
@@ -346,6 +406,40 @@ impl Ctx<'_> {
                         now,
                         events: events.iter().map(|(t, e)| (*t, self.text(e, s))).collect(),
                         window: *window,
+                        curve: *curve,
+                    },
+                    b,
+                )
+            }
+            Node::Vector {
+                vector,
+                view_box,
+                fill,
+                stroke,
+                stroke_width,
+                boxed: b,
+            } => {
+                let layers = match vector {
+                    VectorSpec::Single(d) => vec![VectorLayer {
+                        d: d.clone(),
+                        fill: rgba(fill),
+                        stroke: rgba(stroke),
+                        stroke_width: stroke_width.unwrap_or(1.5),
+                    }],
+                    VectorSpec::Layers(ls) => ls
+                        .iter()
+                        .map(|l| VectorLayer {
+                            d: l.d.clone(),
+                            fill: rgba(&l.fill).or_else(|| rgba(fill)),
+                            stroke: rgba(&l.stroke).or_else(|| rgba(stroke)),
+                            stroke_width: l.stroke_width.or(*stroke_width).unwrap_or(1.5),
+                        })
+                        .collect(),
+                };
+                push(
+                    Kind::Vector {
+                        layers,
+                        view_box: view_box.unwrap_or([0.0, 0.0, 1.0, 1.0]),
                     },
                     b,
                 )

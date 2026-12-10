@@ -324,6 +324,8 @@ pub struct Renderer {
     overlay: wgpu::RenderPipeline,
     /// One `OverlayQuad` per overlay at `OVERLAY_STRIDE`.
     overlay_quads: wgpu::Buffer,
+    /// 1x1 fallback R16Float texture bound when an overlay has no custom silhouette SDF.
+    dummy_sdf: wgpu::TextureView,
     downsample: wgpu::RenderPipeline,
     /// (outline width, outline glow, time, 1 / exposure) for the outline and path passes.
     fx: wgpu::Buffer,
@@ -348,11 +350,30 @@ const FX_SIZE: u64 = 16;
 /// Path vertices per frame; points beyond it are dropped.
 const MAX_PATH_VERTICES: usize = 65536;
 /// Uniform offsets must be multiples of 256 bytes.
-const OVERLAY_STRIDE: u64 = 256;
+const OVERLAY_STRIDE: u64 = 512;
 /// Overlays drawn per frame; more are dropped.
 pub const MAX_OVERLAYS: usize = 64;
 
-/// A textured rectangle drawn over the finished frame, such as a UI panel.
+/// 3D curved or perspective surface projection of an overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlaySurface {
+    /// True: world-space 3D mesh (`world_mvp`, meters); false: screen-space 3D HUD around `rect`.
+    pub world: bool,
+    pub bend_rad: f32,
+    pub curve_y_rad: f32,
+    pub pitch_rad: f32,
+    pub yaw_rad: f32,
+    /// Screen3d: focal distance in target pixels. World3d: texture width in meters.
+    pub metric_x: f32,
+    /// World3d: texture height in meters (0 for Screen3d).
+    pub metric_y: f32,
+    pub cols: u32,
+    pub rows: u32,
+    /// Column-major `view_proj * panel_model` for World3d; identity for Screen3d.
+    pub world_mvp: [[f32; 4]; 4],
+}
+
+/// A textured panel drawn over the finished frame (flat, curved screen HUD or 3D world surface).
 pub struct Overlay<'a> {
     /// Straight-alpha, sRGB-encoded texture, sampled with linear filtering.
     pub view: &'a wgpu::TextureView,
@@ -366,6 +387,11 @@ pub struct Overlay<'a> {
     pub opacity: f32,
     /// Frosted-glass blur of the frame behind the panel's background shape.
     pub backdrop: Option<Backdrop>,
+    /// Custom silhouette SDF texture (`R16Float`, distance in texture pixels) and its domain
+    /// `[x0, y0, x1, y1]` in texture pixels; `None` uses the analytic rounded-rect SDF.
+    pub sdf: Option<(&'a wgpu::TextureView, [f32; 4])>,
+    /// Optional 3D curved or perspective surface projection.
+    pub surface: Option<OverlaySurface>,
     /// Halo radius around bright panel content, in target pixels; 0 for none. The texture needs
     /// a transparent margin this wide for the halo to show.
     pub glow: f32,
@@ -455,6 +481,11 @@ struct OverlayQuad {
     line: [f32; 4],
     outline: [f32; 4],
     shadow: [f32; 4],
+    sdf_bounds: [f32; 4],
+    surface: [f32; 4],
+    surface2: [f32; 4],
+    surface3: [f32; 4],
+    world_mvp: [[f32; 4]; 4],
 }
 
 fn unit_rgba(c: [u8; 4]) -> [f32; 4] {
@@ -898,6 +929,7 @@ impl Renderer {
                     sampler(2, fs, wgpu::SamplerBindingType::Filtering),
                     texture(3, fs, T::Depth, D::D2),
                     texture(4, fs, T::Float { filterable: true }, D::D2),
+                    texture(5, fs, T::Float { filterable: true }, D::D2),
                 ],
             ),
             outline: layout(
@@ -1268,7 +1300,7 @@ impl Renderer {
                 })],
             }),
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                topology: wgpu::PrimitiveTopology::TriangleList,
                 ..Default::default()
             },
             depth_stencil: None,
@@ -1282,9 +1314,44 @@ impl Renderer {
             OVERLAY_STRIDE * MAX_OVERLAYS as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
+        let dummy_sdf_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dummy sdf"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dummy_sdf_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 2],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(2),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_sdf = dummy_sdf_tex.create_view(&Default::default());
         Self {
             overlay,
             overlay_quads,
+            dummy_sdf,
             downsample,
             fx,
             outline,
@@ -1851,6 +1918,7 @@ impl Renderer {
         let t = &self.targets;
         let max_level = (t.blur_levels.len() as f32 - 1.0).max(0.0);
         let mut data = vec![0u8; overlays.len() * OVERLAY_STRIDE as usize];
+        let mut verts = Vec::with_capacity(overlays.len());
         for (i, o) in overlays.iter().enumerate() {
             let b = o.backdrop.unwrap_or(Backdrop {
                 shape: [0.0; 4],
@@ -1881,6 +1949,41 @@ impl Renderer {
                 shadow_blur: 0.0,
                 shadow_offset: 0.0,
             });
+            let reach = g0.reach();
+            let (surf_mode, bend_rad, curve_y_rad, pitch_rad, yaw_rad, metric_x, metric_y, cols, rows, world_mvp) =
+                match o.surface {
+                    Some(s) => (
+                        if s.world { 2.0 } else { 1.0 },
+                        s.bend_rad,
+                        s.curve_y_rad,
+                        s.pitch_rad,
+                        s.yaw_rad,
+                        s.metric_x,
+                        s.metric_y,
+                        s.cols.clamp(1, 64),
+                        s.rows.clamp(1, 32),
+                        s.world_mvp,
+                    ),
+                    None => (
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1,
+                        1,
+                        glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    ),
+                };
+            verts.push(cols * rows * 6);
+            let (use_sdf, sdf_bounds) = match o.sdf {
+                Some((_, bounds)) => (1.0, bounds),
+                None => (0.0, [0.0; 4]),
+            };
+            let pad_u = if reach > 0.0 { reach / o.rect[2].max(1.0) } else { 0.0 };
+            let pad_v = if reach > 0.0 { reach / o.rect[3].max(1.0) } else { 0.0 };
             let q = OverlayQuad {
                 rect: o.rect,
                 viewport: [self.size.0 as f32, self.size.1 as f32],
@@ -1895,11 +1998,16 @@ impl Renderer {
                     g0.shadow_offset,
                 ],
                 glass: [mode, g0.refraction, g0.depth.max(1e-3), g0.curve.max(1e-3)],
-                glass2: [g0.dispersion, g0.saturation, g0.light, g0.reach()],
+                glass2: [g0.dispersion, g0.saturation, g0.light, reach],
                 tint: unit_rgba(g0.tint),
                 line: unit_rgba(g0.line),
                 outline: unit_rgba(g0.outline),
                 shadow: [g0.line_width, g0.outline_width, g0.shadow, g0.shadow_blur.max(1.0)],
+                sdf_bounds,
+                surface: [surf_mode, bend_rad, curve_y_rad, metric_x],
+                surface2: [pitch_rad, yaw_rad, cols as f32, rows as f32],
+                surface3: [metric_y, use_sdf, pad_u, pad_v],
+                world_mvp,
             };
             let at = i * OVERLAY_STRIDE as usize;
             data[at..at + OVERLAY_QUAD_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&q));
@@ -1936,6 +2044,10 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 4,
                             resource: wgpu::BindingResource::TextureView(&t.blur_chain),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(o.sdf.map_or(&self.dummy_sdf, |(v, _)| v)),
                         },
                     ],
                 })
@@ -1982,9 +2094,9 @@ impl Renderer {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.overlay);
-        for g in &groups {
+        for (g, &n) in groups.iter().zip(&verts) {
             pass.set_bind_group(0, g, &[]);
-            pass.draw(0..4, 0..1);
+            pass.draw(0..n, 0..1);
         }
     }
 
@@ -2174,7 +2286,7 @@ mod tests {
     #[test]
     fn mirrored_layouts() {
         assert_eq!(size_of::<InstanceStyle>(), 16);
-        assert_eq!(size_of::<OverlayQuad>(), 176);
+        assert_eq!(size_of::<OverlayQuad>(), 304);
         assert_eq!(size_of::<PathVertex>(), 68);
     }
 

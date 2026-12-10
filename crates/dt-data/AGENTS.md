@@ -1,6 +1,6 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Data) and records D14 to D16, D23, D25 to D27 and D31 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Data) and records D14 to D16, D23, D25 to D27, D31 and D32 in `docs/design.md`.
 
 ## Layout
 
@@ -9,7 +9,7 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/state.rs`: `InstanceState` and `InstanceStates` with the written range for upload.
 - `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `Bus` (event queue with hooks, D23), `rfc3339`.
 - `src/motion.rs`: `MotionSpec` (the document's `motions` entries: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31.
-- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, theme), `PanelSpec` with a `Node` tree (D26), `PanelStyle`, `SceneSpec` and `LineSpec` (D27), `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
+- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, theme), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26, D32), `PanelStyle` with `shape: Option<ShapeSpec>`, `SceneSpec` and `LineSpec` (D27), `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
 
 ## Rules
 

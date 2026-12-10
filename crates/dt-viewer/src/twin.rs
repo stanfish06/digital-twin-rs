@@ -760,6 +760,7 @@ impl Twin {
                 look: present::look(&spec.style.over(&w.document.theme), spec.place == Place::World),
                 title: expand_title(&spec.title, s.as_ref()),
                 body,
+                surface: spec.surface.as_ref().map(present::surface),
             };
             ui.show(&spec.id, anchor, content);
             keys.push(spec.id.clone());

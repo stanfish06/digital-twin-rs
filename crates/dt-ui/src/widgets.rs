@@ -1,6 +1,10 @@
 //! Layout (taffy) and painting (vello) of a panel's node tree.
 
-use crate::{Align, Background, Boxed, Fonts, Format, Justify, Kind, Look, Node, Size, Text, Value, color, draw_text};
+use crate::shape::{self, Shape};
+use crate::{
+    Align, Background, Boxed, Fonts, Format, Justify, Kind, Look, Node, Size, Text, Value, VectorLayer, color,
+    draw_text,
+};
 use std::collections::HashMap;
 use taffy::prelude::*;
 use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Line, Point, Rect, RoundedRect, Stroke};
@@ -14,6 +18,8 @@ pub(crate) struct Out {
     pub size: (f32, f32),
     /// Button paths and rects as x0, y0, x1, y1.
     pub buttons: Vec<(Vec<usize>, [f32; 4])>,
+    /// Closed panel silhouette in logical box coordinates `[0..w, 0..h]`.
+    pub path: BezPath,
 }
 
 fn text_px(s: Size) -> f32 {
@@ -38,7 +44,7 @@ fn alpha(c: [u8; 4], a: f32) -> [u8; 4] {
     [c[0], c[1], c[2], (c[3] as f32 * a).round() as u8]
 }
 
-/// \`v\` written with \`f\`; \`target\` picks the default digits so an animated value keeps them.
+/// `v` written with `f`; `target` picks the default digits so an animated value keeps them.
 pub(crate) fn format_number(v: f64, target: f64, f: &Format) -> String {
     if f.clock {
         let s = v.abs().floor() as u64;
@@ -55,7 +61,7 @@ pub(crate) fn format_number(v: f64, target: f64, f: &Format) -> String {
 
 const MISSING: &str = "\u{2013}";
 
-/// A node's displayed number: the spring's value at \`key\`, else the target.
+/// A node's displayed number: the spring's value at `key`, else the target.
 fn shown(values: &HashMap<String, f64>, key: &str, v: Option<f64>) -> Option<f64> {
     v.filter(|v| v.is_finite())
         .map(|t| values.get(key).copied().unwrap_or(t))
@@ -84,6 +90,28 @@ struct Builder<'a, 'f> {
     values: &'a HashMap<String, f64>,
     tree: TaffyTree<()>,
     leaves: Vec<Leaf<'a>>,
+    /// Per-node post-layout translation `[dx, dy]`.
+    offsets: HashMap<NodeId, [f32; 2]>,
+    /// Parabolic `curve` (logical px) for `Kind::Arc` containers.
+    arcs: HashMap<NodeId, f32>,
+}
+
+fn align_items(a: Option<Align>) -> AlignItems {
+    match a.unwrap_or(Align::Stretch) {
+        Align::Start => AlignItems::START,
+        Align::Center => AlignItems::CENTER,
+        Align::End => AlignItems::END,
+        Align::Stretch => AlignItems::STRETCH,
+    }
+}
+
+fn justify_content(j: Option<Justify>) -> JustifyContent {
+    match j.unwrap_or(Justify::Start) {
+        Justify::Start => JustifyContent::START,
+        Justify::Center => JustifyContent::CENTER,
+        Justify::End => JustifyContent::END,
+        Justify::Between => JustifyContent::SPACE_BETWEEN,
+    }
 }
 
 fn container_style(b: &Boxed, dir: Option<FlexDirection>, columns: u16, look: &Look) -> Style {
@@ -109,17 +137,39 @@ fn container_style(b: &Boxed, dir: Option<FlexDirection>, columns: u16, look: &L
     if dir.is_none() {
         s.grid_template_columns = evenly_sized_tracks(columns.max(1));
     }
-    s.align_items = match b.align.unwrap_or(Align::Stretch) {
-        Align::Start => AlignItems::START,
-        Align::Center => AlignItems::CENTER,
-        Align::End => AlignItems::END,
-        Align::Stretch => AlignItems::STRETCH,
-    };
-    s.justify_content = match b.justify.unwrap_or(Justify::Start) {
-        Justify::Start => JustifyContent::START,
-        Justify::Center => JustifyContent::CENTER,
-        Justify::End => JustifyContent::END,
-        Justify::Between => JustifyContent::SPACE_BETWEEN,
+    s.align_items = align_items(b.align);
+    s.justify_content = justify_content(b.justify);
+    if let Some(w) = b.width {
+        s.size.width = length(w);
+    }
+    if let Some(h) = b.height {
+        s.size.height = length(h);
+    }
+    s
+}
+
+fn stack_style(b: &Boxed) -> Style {
+    let pad = b.padding.unwrap_or(0.0);
+    let mut s = Style {
+        display: Display::Grid,
+        grid_template_columns: vec![auto()],
+        grid_template_rows: vec![auto()],
+        padding: taffy::Rect {
+            left: length(pad),
+            right: length(pad),
+            top: length(pad),
+            bottom: length(pad),
+        },
+        flex_grow: b.grow.unwrap_or(0.0),
+        flex_shrink: 0.0,
+        align_items: align_items(b.align),
+        justify_items: match b.justify.unwrap_or(Justify::Center) {
+            Justify::Start => JustifyItems::START,
+            Justify::Center => JustifyItems::CENTER,
+            Justify::End => JustifyItems::END,
+            Justify::Between => JustifyItems::STRETCH,
+        },
+        ..Default::default()
     };
     if let Some(w) = b.width {
         s.size.width = length(w);
@@ -174,7 +224,8 @@ impl<'a> Builder<'a, '_> {
             Kind::Tape { .. } => (72.0, 184.0, false),
             Kind::Bar { .. } => (150.0, 26.0, true),
             Kind::Chart { .. } => (160.0, 112.0, true),
-            Kind::Timeline { .. } => (240.0, 48.0, true),
+            Kind::Timeline { curve, .. } => (240.0, 48.0 + curve.abs(), true),
+            Kind::Vector { .. } => (n.boxed.width.unwrap_or(120.0), n.boxed.height.unwrap_or(40.0), false),
             Kind::Status { label, state, .. } => {
                 let l = self.text(label, 13.0, false, false).width();
                 let s = self.text(state, 13.0, true, false).width();
@@ -182,11 +233,13 @@ impl<'a> Builder<'a, '_> {
             }
             Kind::Button { label, .. } => (self.text(label, 13.0, true, false).width() + 24.0, 28.0, true),
             Kind::Divider => (0.0, 1.0, true),
-            Kind::Row { .. } | Kind::Column { .. } | Kind::Grid { .. } => unreachable!("containers are not measured"),
+            Kind::Row { .. } | Kind::Column { .. } | Kind::Grid { .. } | Kind::Stack { .. } | Kind::Arc { .. } => {
+                unreachable!("containers are not measured")
+            }
         }
     }
 
-    fn build(&mut self, n: &'a Node, key: String, title: bool) -> NodeId {
+    fn build(&mut self, n: &'a Node, key: String, title: bool, in_stack: bool) -> NodeId {
         let child_key = |i: usize| {
             if key.is_empty() {
                 i.to_string()
@@ -194,10 +247,75 @@ impl<'a> Builder<'a, '_> {
                 format!("{key}.{i}")
             }
         };
-        let (children, dir, columns) = match &n.kind {
-            Kind::Row { children } => (children, Some(FlexDirection::Row), 0),
-            Kind::Column { children } => (children, Some(FlexDirection::Column), 0),
-            Kind::Grid { columns, children } => (children, None, *columns),
+        let id = match &n.kind {
+            Kind::Row { children } => {
+                let ids: Vec<NodeId> = children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| self.build(c, child_key(i), false, false))
+                    .collect();
+                let mut s = container_style(&n.boxed, Some(FlexDirection::Row), 0, self.look);
+                if in_stack {
+                    pin_stack_cell(&mut s);
+                }
+                self.tree.new_with_children(s, &ids).expect("taffy node")
+            }
+            Kind::Column { children } => {
+                let ids: Vec<NodeId> = children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| self.build(c, child_key(i), false, false))
+                    .collect();
+                let mut s = container_style(&n.boxed, Some(FlexDirection::Column), 0, self.look);
+                if in_stack {
+                    pin_stack_cell(&mut s);
+                }
+                self.tree.new_with_children(s, &ids).expect("taffy node")
+            }
+            Kind::Grid { columns, children } => {
+                let ids: Vec<NodeId> = children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| self.build(c, child_key(i), false, false))
+                    .collect();
+                let mut s = container_style(&n.boxed, None, *columns, self.look);
+                if in_stack {
+                    pin_stack_cell(&mut s);
+                }
+                self.tree.new_with_children(s, &ids).expect("taffy node")
+            }
+            Kind::Stack { children } => {
+                let ids: Vec<NodeId> = children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| self.build(c, child_key(i), false, true))
+                    .collect();
+                let mut s = stack_style(&n.boxed);
+                if in_stack {
+                    pin_stack_cell(&mut s);
+                }
+                self.tree.new_with_children(s, &ids).expect("taffy node")
+            }
+            Kind::Arc { children, curve } => {
+                let ids: Vec<NodeId> = children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| self.build(c, child_key(i), false, false))
+                    .collect();
+                let mut s = container_style(&n.boxed, Some(FlexDirection::Row), 0, self.look);
+                let pad = n.boxed.padding.unwrap_or(0.0);
+                // Reserve vertical headroom for the parabolic arc lift.
+                s.padding.top = length(pad + curve.max(0.0));
+                s.padding.bottom = length(pad + (-curve).max(0.0));
+                if in_stack {
+                    pin_stack_cell(&mut s);
+                }
+                let id = self.tree.new_with_children(s, &ids).expect("taffy node");
+                if curve.abs() > 1e-3 {
+                    self.arcs.insert(id, *curve);
+                }
+                id
+            }
             _ => {
                 let (w, h, stretch) = self.measure(n, &key, title);
                 let b = &n.boxed;
@@ -214,6 +332,9 @@ impl<'a> Builder<'a, '_> {
                 };
                 s.size.width = if stretch || grow > 0.0 { auto() } else { length(w) };
                 s.size.height = if grow > 0.0 { auto() } else { length(h) };
+                if in_stack {
+                    pin_stack_cell(&mut s);
+                }
                 let id = self.tree.new_leaf(s).expect("taffy leaf");
                 self.leaves.push(Leaf {
                     node: n,
@@ -221,17 +342,25 @@ impl<'a> Builder<'a, '_> {
                     id,
                     title,
                 });
-                return id;
+                id
             }
         };
-        let ids: Vec<NodeId> = children
-            .iter()
-            .enumerate()
-            .map(|(i, c)| self.build(c, child_key(i), false))
-            .collect();
-        let s = container_style(&n.boxed, dir, columns, self.look);
-        self.tree.new_with_children(s, &ids).expect("taffy node")
+        if let Some(off) = n.boxed.offset {
+            self.offsets.insert(id, off);
+        }
+        id
     }
+}
+
+fn pin_stack_cell(s: &mut Style) {
+    s.grid_row = taffy::Line {
+        start: line(1),
+        end: auto(),
+    };
+    s.grid_column = taffy::Line {
+        start: line(1),
+        end: auto(),
+    };
 }
 
 /// A readout's number and unit apart, so the unit can be drawn smaller.
@@ -251,8 +380,8 @@ fn split_unit(v: &Value, values: &HashMap<String, f64>, key: &str) -> (String, S
     }
 }
 
-/// Lays out \`body\` (the first \`titles\` nodes are the title) as a padded column and paints it
-/// into \`scene\` under \`base\`.
+/// Lays out `body` (the first `titles` nodes are the title) as a padded column and paints it
+/// into `scene` under `base`.
 pub(crate) fn paint(
     fonts: &mut Fonts,
     scene: &mut vello::Scene,
@@ -268,6 +397,8 @@ pub(crate) fn paint(
         values,
         tree: TaffyTree::new(),
         leaves: Vec::new(),
+        offsets: HashMap::new(),
+        arcs: HashMap::new(),
     };
     let ids: Vec<NodeId> = body
         .iter()
@@ -278,7 +409,7 @@ pub(crate) fn paint(
             } else {
                 (i - titles).to_string()
             };
-            b.build(n, key, i < titles)
+            b.build(n, key, i < titles, false)
         })
         .collect();
     let mut root = container_style(
@@ -302,12 +433,12 @@ pub(crate) fn paint(
         )
         .expect("taffy layout");
     let mut at = HashMap::new();
-    absolute(&b.tree, root, (0.0, 0.0), &mut at);
+    absolute(&b.tree, root, (0.0, 0.0), &b.offsets, &b.arcs, &mut at);
     let size = b.tree.layout(root).expect("root layout").size;
     let (w, h) = (size.width, size.height);
 
-    // Background and border; glass draws both in the renderer.
-    let shape = RoundedRect::new(0.0, 0.0, w as f64, h as f64, look.radius as f64);
+    // Outer silhouette path for background, clip, border, hit-testing and SDF.
+    let path = shape::build_path(&look.shape, w, h, look.radius);
     let background = if look.glass.is_some() {
         &Background::None
     } else {
@@ -315,7 +446,7 @@ pub(crate) fn paint(
     };
     match background {
         Background::None => {}
-        Background::Solid(c) => scene.fill(Fill::NonZero, base, color(*c), None, &shape),
+        Background::Solid(c) => scene.fill(Fill::NonZero, base, color(*c), None, &path),
         Background::Gradient(cs) if !cs.is_empty() => {
             let stops: Vec<(f32, vello::peniko::Color)> = cs
                 .iter()
@@ -323,13 +454,15 @@ pub(crate) fn paint(
                 .map(|(i, c)| (i as f32 / (cs.len() - 1).max(1) as f32, color(*c)))
                 .collect();
             let g = Gradient::new_linear((0.0, 0.0), (0.0, h as f64)).with_stops(stops.as_slice());
-            scene.fill(Fill::NonZero, base, &g, None, &shape);
+            scene.fill(Fill::NonZero, base, &g, None, &path);
         }
         Background::Gradient(_) => {}
     }
-    if let Some(c) = look.border.filter(|_| look.glass.is_none()) {
-        let inset = RoundedRect::new(0.5, 0.5, w as f64 - 0.5, h as f64 - 0.5, look.radius as f64);
-        scene.stroke(&Stroke::new(1.0), base, color(c), None, &inset);
+
+    // Clip content to non-rectangular silhouettes so widgets never spill past angled/arched edges.
+    let clipped = !matches!(look.shape, Shape::Rect);
+    if clipped {
+        scene.push_clip_layer(Fill::NonZero, base, &path);
     }
 
     let mut p = Painter {
@@ -345,18 +478,71 @@ pub(crate) fn paint(
         let s = b.tree.layout(leaf.id).expect("leaf layout").size;
         p.leaf(leaf, [x, y, s.width, s.height]);
     }
+    let buttons = p.buttons;
+
+    if clipped {
+        scene.pop_layer();
+    }
+
+    // Crisp border drawn on top of clipped content; inset for plain rects, along silhouette otherwise.
+    if let Some(c) = look.border.filter(|_| look.glass.is_none()) {
+        if matches!(look.shape, Shape::Rect) {
+            let inset = RoundedRect::new(0.5, 0.5, w as f64 - 0.5, h as f64 - 0.5, look.radius as f64);
+            scene.stroke(&Stroke::new(1.0), base, color(c), None, &inset);
+        } else {
+            scene.stroke(&Stroke::new(1.2), base, color(c), None, &path);
+        }
+    }
+
     Out {
         size: (w, h),
-        buttons: p.buttons,
+        buttons,
+        path,
     }
 }
 
-fn absolute(tree: &TaffyTree<()>, id: NodeId, origin: (f32, f32), out: &mut HashMap<NodeId, (f32, f32)>) {
+fn absolute(
+    tree: &TaffyTree<()>,
+    id: NodeId,
+    origin: (f32, f32),
+    offsets: &HashMap<NodeId, [f32; 2]>,
+    arcs: &HashMap<NodeId, f32>,
+    out: &mut HashMap<NodeId, (f32, f32)>,
+) {
     let l = tree.layout(id).expect("layout");
-    let pos = (origin.0 + l.location.x, origin.1 + l.location.y);
+    let off = offsets.get(&id).copied().unwrap_or([0.0, 0.0]);
+    let pos = (origin.0 + l.location.x + off[0], origin.1 + l.location.y + off[1]);
     out.insert(id, pos);
-    for c in tree.children(id).expect("children") {
-        absolute(tree, c, pos, out);
+    let curve = arcs.get(&id).copied().unwrap_or(0.0);
+    let children = tree.children(id).expect("children");
+    let (arc_min, arc_span) = if curve.abs() > 1e-3 && children.len() >= 2 {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &c in &children {
+            let cl = tree.layout(c).expect("child layout");
+            let cx = cl.location.x + cl.size.width * 0.5;
+            lo = lo.min(cx);
+            hi = hi.max(cx);
+        }
+        (lo, (hi - lo).max(1.0))
+    } else {
+        (0.0, 1.0)
+    };
+    for c in children {
+        let child_origin = if curve.abs() > 1e-3 {
+            let u = if tree.child_count(id) < 2 {
+                0.5
+            } else {
+                let cl = tree.layout(c).expect("child layout");
+                let cx = cl.location.x + cl.size.width * 0.5;
+                ((cx - arc_min) / arc_span).clamp(0.0, 1.0)
+            };
+            let lift = curve * 4.0 * u * (1.0 - u);
+            (pos.0, pos.1 - lift)
+        } else {
+            pos
+        };
+        absolute(tree, c, child_origin, offsets, arcs, out);
     }
 }
 
@@ -498,7 +684,13 @@ impl Painter<'_, '_> {
                 max,
                 fill,
             } => self.chart(r, label, unit, series, *window, *min, *max, *fill),
-            Kind::Timeline { now, events, window } => self.timeline(r, *now, events, *window),
+            Kind::Timeline {
+                now,
+                events,
+                window,
+                curve,
+            } => self.timeline(r, *now, events, *window, *curve),
+            Kind::Vector { layers, view_box } => self.vector(r, layers, *view_box),
             Kind::Status { label, state, color: c } => {
                 let c = c.unwrap_or(look.label);
                 self.fill(&Circle::new(((x + 4.0) as f64, (y + h / 2.0) as f64), 3.5), c);
@@ -524,7 +716,37 @@ impl Painter<'_, '_> {
                 self.scene
                     .stroke(&Stroke::new(1.0), self.base, color(alpha(look.label, 0.3)), None, &line);
             }
-            Kind::Row { .. } | Kind::Column { .. } | Kind::Grid { .. } => {}
+            Kind::Row { .. } | Kind::Column { .. } | Kind::Grid { .. } | Kind::Stack { .. } | Kind::Arc { .. } => {}
+        }
+    }
+
+    fn vector(&mut self, r: [f32; 4], layers: &[VectorLayer], view_box: [f32; 4]) {
+        let [x, y, w, h] = r;
+        let [vx, vy, vw, vh] = view_box;
+        let sx = w as f64 / vw.abs().max(1e-4) as f64;
+        let sy = h as f64 / vh.abs().max(1e-4) as f64;
+        let geom_xf = Affine::translate((x as f64, y as f64))
+            * Affine::scale_non_uniform(sx, sy)
+            * Affine::translate((-vx as f64, -vy as f64));
+        for layer in layers {
+            let Ok(mut path) = BezPath::from_svg(&layer.d) else {
+                continue;
+            };
+            // Apply coordinate transform to geometry so stroke_width stays in logical pixels.
+            path.apply_affine(geom_xf);
+            if let Some(fill) = layer.fill {
+                self.scene.fill(Fill::NonZero, self.base, color(fill), None, &path);
+            }
+            if let Some(stroke) = layer.stroke {
+                let sw = layer.stroke_width.max(0.5) as f64;
+                self.scene.stroke(
+                    &Stroke::new(sw).with_caps(Cap::Round),
+                    self.base,
+                    color(stroke),
+                    None,
+                    &path,
+                );
+            }
         }
     }
 
@@ -791,7 +1013,14 @@ impl Painter<'_, '_> {
         self.scene.pop_layer();
     }
 
-    fn timeline(&mut self, r: [f32; 4], now: Option<f64>, events: &[(f64, String)], window: Option<(f64, f64)>) {
+    fn timeline(
+        &mut self,
+        r: [f32; 4],
+        now: Option<f64>,
+        events: &[(f64, String)],
+        window: Option<(f64, f64)>,
+        curve: f32,
+    ) {
         let [x, y, w, h] = r;
         let look = self.look;
         let (t0, t1) = match (window, now) {
@@ -807,46 +1036,128 @@ impl Painter<'_, '_> {
                 }
             }
         };
-        let ly = y + 14.0;
-        let to_x = |t: f64| x + w * ((t - t0) / (t1 - t0).max(1e-9)) as f32;
-        let nx = now.map(|n| to_x(n).clamp(x, x + w));
-        self.clip(r);
-        let base = Line::new((x as f64, ly as f64), ((x + w) as f64, ly as f64));
-        self.stroke(&base, 1.0, alpha(look.label, 0.4));
-        if let Some(nx) = nx {
-            let past = Line::new((x as f64, ly as f64), (nx as f64, ly as f64));
-            self.stroke(&past, 2.0, look.accent);
+        let to_u = |t: f64| ((t - t0) / (t1 - t0).max(1e-9)) as f32;
+        if curve.abs() <= 1e-3 {
+            let ly = y + 14.0;
+            let to_x = |t: f64| x + w * to_u(t);
+            let nx = now.map(|n| to_x(n).clamp(x, x + w));
+            self.clip(r);
+            let base = Line::new((x as f64, ly as f64), ((x + w) as f64, ly as f64));
+            self.stroke(&base, 1.0, alpha(look.label, 0.4));
+            if let Some(nx) = nx {
+                let past = Line::new((x as f64, ly as f64), (nx as f64, ly as f64));
+                self.stroke(&past, 2.0, look.accent);
+            }
+            let mut right_edge = f32::NEG_INFINITY;
+            for (t, name) in events {
+                let ex = to_x(*t);
+                if ex < x - 40.0 || ex > x + w + 40.0 {
+                    continue;
+                }
+                let passed = now.is_some_and(|n| n >= *t);
+                let dot = Circle::new((ex as f64, ly as f64), 4.0);
+                if passed {
+                    self.fill(&dot, look.accent);
+                } else {
+                    self.fill(&dot, [10, 12, 15, 255]);
+                    self.stroke(&dot, 1.5, alpha(look.text, 0.8));
+                }
+                let lbl = self.text(name, LABEL_PX, passed, false);
+                let lx = (ex - lbl.width() / 2.0).clamp(x, x + w - lbl.width());
+                if lx > right_edge + 6.0 {
+                    self.draw(&lbl, lx, ly + 9.0, if passed { look.text } else { look.label });
+                    right_edge = lx + lbl.width();
+                }
+            }
+            if let Some(nx) = nx {
+                let mut tri = BezPath::new();
+                tri.move_to(((nx - 5.0) as f64, (ly - 11.0) as f64));
+                tri.line_to(((nx + 5.0) as f64, (ly - 11.0) as f64));
+                tri.line_to((nx as f64, (ly - 4.0) as f64));
+                tri.close_path();
+                self.fill(&tri, look.text);
+            }
+            self.scene.pop_layer();
+            let _ = h;
+            return;
         }
+
+        // Parabolic trajectory timeline: quadratic Bezier P0=(x, yb), P1=(x+w/2, yb-2*curve), P2=(x+w, yb).
+        let yb = y + 16.0 + curve.max(0.0);
+        let p0 = Point::new(x as f64, yb as f64);
+        let p1 = Point::new((x + w * 0.5) as f64, (yb - 2.0 * curve) as f64);
+        let p2 = Point::new((x + w) as f64, yb as f64);
+        let eval = |u: f32| -> (f32, f32) {
+            let ex = x + w * u;
+            let ey = yb - curve * 4.0 * u * (1.0 - u);
+            (ex, ey)
+        };
+        let nu = now.map(|n| to_u(n).clamp(0.0, 1.0));
+        self.clip([x - 4.0, y, w + 8.0, h]);
+
+        let mut track = BezPath::new();
+        track.move_to(p0);
+        track.quad_to(p1, p2);
+        self.stroke(&track, 1.25, alpha(look.label, 0.42));
+
+        if let Some(u) = nu
+            && u > 1e-4
+        {
+            // De Casteljau split of the quadratic parabola at `u`.
+            let u64 = u as f64;
+            let q1 = p0.lerp(p1, u64);
+            let (nx, ny) = eval(u);
+            let mut past = BezPath::new();
+            past.move_to(p0);
+            past.quad_to(q1, Point::new(nx as f64, ny as f64));
+            self.stroke(&past, 5.0, alpha(look.accent, 0.22));
+            self.stroke(&past, 2.2, look.accent);
+        }
+
         let mut right_edge = f32::NEG_INFINITY;
         for (t, name) in events {
-            let ex = to_x(*t);
-            if ex < x - 40.0 || ex > x + w + 40.0 {
+            let u = to_u(*t);
+            if !(-0.08..=1.08).contains(&u) {
                 continue;
             }
+            let (ex, ey) = eval(u);
             let passed = now.is_some_and(|n| n >= *t);
-            let dot = Circle::new((ex as f64, ly as f64), 4.0);
+            let dot = Circle::new((ex as f64, ey as f64), 4.0);
             if passed {
+                self.fill(&Circle::new((ex as f64, ey as f64), 6.0), alpha(look.accent, 0.24));
                 self.fill(&dot, look.accent);
             } else {
                 self.fill(&dot, [10, 12, 15, 255]);
-                self.stroke(&dot, 1.5, alpha(look.text, 0.8));
+                self.stroke(&dot, 1.5, alpha(look.text, 0.85));
             }
             let lbl = self.text(name, LABEL_PX, passed, false);
             let lx = (ex - lbl.width() / 2.0).clamp(x, x + w - lbl.width());
             if lx > right_edge + 6.0 {
-                self.draw(&lbl, lx, ly + 9.0, if passed { look.text } else { look.label });
+                let ly = (ey + 9.0).min(y + h - lbl.height());
+                self.draw(&lbl, lx, ly, if passed { look.text } else { look.label });
                 right_edge = lx + lbl.width();
             }
         }
-        if let Some(nx) = nx {
-            let mut tri = BezPath::new();
-            tri.move_to(((nx - 5.0) as f64, (ly - 11.0) as f64));
-            tri.line_to(((nx + 5.0) as f64, (ly - 11.0) as f64));
-            tri.line_to((nx as f64, (ly - 4.0) as f64));
-            tri.close_path();
-            self.fill(&tri, look.text);
+
+        if let Some(u) = nu {
+            let (nx, ny) = eval(u);
+            // Tangent vector along the parabola at `u`: (w, -4*curve*(1 - 2u)).
+            let tx = w;
+            let ty = -4.0 * curve * (1.0 - 2.0 * u);
+            let tlen = tx.hypot(ty).max(1e-4);
+            let (ux, uy) = (tx / tlen, ty / tlen);
+            // Upward normal in screen space (y down): (uy, -ux).
+            let (ox, oy) = (uy, -ux);
+            let tip = (nx + ox * 4.5 + ux * 4.5, ny + oy * 4.5 + uy * 4.5);
+            let back1 = (nx + ox * 10.5 - ux * 4.5, ny + oy * 10.5 - uy * 4.5);
+            let back2 = (nx + ox * 1.5 - ux * 4.5, ny + oy * 1.5 - uy * 4.5);
+            let mut chevron = BezPath::new();
+            chevron.move_to((tip.0 as f64, tip.1 as f64));
+            chevron.line_to((back1.0 as f64, back1.1 as f64));
+            chevron.line_to((back2.0 as f64, back2.1 as f64));
+            chevron.close_path();
+            self.fill(&chevron, look.text);
         }
         self.scene.pop_layer();
-        let _ = h;
     }
 }

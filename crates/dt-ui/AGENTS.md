@@ -1,11 +1,13 @@
 # crates/dt-ui
 
-Panels drawn over the 3D view: a tree of rows, columns, grids and widgets laid out with taffy and parley, painted with vello into one texture per panel, placed next to a world point or at one of nine screen docks, animated and hit-tested. Read `docs/architecture.md` (UI) and records D10, D24, D26, D28 and D29 in `docs/design.md`.
+Panels drawn over the 3D view: a tree of rows, columns, grids, stacks, arcs and widgets laid out with taffy and parley, painted with vello into one texture per panel, clipped to custom 2D silhouettes (with cached SDFs), placed next to a world point, on a 3D curved surface or at one of nine screen docks, animated and hit-tested. Read `docs/architecture.md` (UI) and records D10, D24, D26, D28, D29 and D32 in `docs/design.md`.
 
 ## Layout
 
 - `src/lib.rs`: `Ui` (`show`, `hide`, `retain`, `tick`, `paint`, `place`, `drawn`, `hit`, `tree`), `Content`, `Node` and `Kind`, `Look`, `Background` and `Glass`, `Anchor` and `Dock`, `Placed`, `Drawn`, `Spring`, `Fonts`, `place_world`.
-- `src/widgets.rs`: the taffy tree built from `Node`s (intrinsic leaf sizes in `measure`), `paint` (background, border, every leaf), the gauge, tape, chart and timeline painters, `format_number`.
+- `src/shape.rs`: `Shape` (`Rect`, `Pill`, `Chamfer`, `Arch`, `Polygon`, `Path`), `ArchEdge`, `build_path`, `flatten_closed`, winding-number `contains`, and `R16Float` Euclidean `compute_sdf`.
+- `src/surface.rs`: `Surface`, `SurfaceMode`, `SurfacePlacement`, shared curved/perspective projection (`screen_placement`, `world_placement`, `project_uv`) and triangle-grid inverse `unproject_uv` for hit testing.
+- `src/widgets.rs`: the taffy tree built from `Node`s (intrinsic leaf sizes in `measure`), `paint` (silhouette background, clip, border, every leaf), the gauge, tape, chart, flat/parabolic timeline and SVG vector painters, `format_number`.
 - `fonts/`: Geist Regular and SemiBold and Geist Mono Medium (OFL, `fonts/OFL.txt`), compiled in so the browser build needs no font files.
 
 ## Rules

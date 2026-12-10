@@ -37,6 +37,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D29 | Liquid glass as a panel material | CSS backdrop-filter or an SVG displacement map |
 | D30 | Embed the viewer as a custom element over a page-driven wasm Viewer | Run the dt-viewer winit app in the page |
 | D31 | Declarative part motion over the instance buffer | A scene graph with per-frame transforms from the app |
+| D32 | Complex panel geometry via silhouette SDFs, curved widgets and procedural 3D surface grids | Rounded rectangles with hardcoded shader shapes |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -544,3 +545,20 @@ Alternatives:
 - A GPU motion pass that evaluates steps in a compute shader: scales to millions of moving parts, but signals, smoothing and integration live on the CPU, and the owner deferred scale.
 
 Consequences: the twin keeps rest and current transforms for every instance (96 bytes each) and re-evaluates every moving part and its descendants each frame on the CPU; the factory document moves about 7,000 of 20,000 parts at a web frame p50 of 15 ms. A document with motions renders every frame. Mesh-specific geometry still matters: a door turns about its hinge because its mesh origin is on the hinge edge, and a robot joint because each link's origin is on its joint axis. Scene bounds are not updated, so a part that moves far outside the scene's bounds may lose shadows.
+
+## D32. Complex panel geometry via silhouette SDFs, curved widgets and procedural 3D surface grids
+
+Context: panels were limited to rounded rectangles (`RoundedRect` in `dt-ui` and `round_rect` in `overlay.wgsl`), flat flexbox/grid containers, straight timelines, and flat screen quads. A SpaceX-style launch HUD needs a parabolic bottom dome, a curved ascent trajectory timeline, angled/chamfered side panels, and curved cockpit or world-space 3D surfaces without hardcoding one shape per effect.
+
+Decision: extend panel geometry along three orthogonal axes that compose with existing backdrop blur, liquid glass (D29), glow and hit testing:
+
+- **2D silhouettes (`PanelStyle.shape` / `dt_ui::Shape`).** Presets (`rect`, `pill`, `chamfer`, `arch` with `rise`, `edge` and `shoulder`, `polygon`) and arbitrary SVG `path` (`d` + `view_box`) compile to a `kurbo::BezPath` for background fills, silhouette clipping, border strokes and winding-number hit tests (`crates/dt-ui/src/shape.rs`). When backdrop blur or liquid glass uses a non-rect shape, `dt-ui` bakes a compact `R16Float` Euclidean SDF texture (capped at 128 px on the long side, cached by shape, size, margin and scale so 30 Hz value updates skip SDF work) and binds it at binding 5 of `overlay.wgsl`. `round_rect` stays the fast path for `rect` and `pill`.
+- **Curved widgets and internal layout (`Node`).** `Timeline` takes `curve` for a parabolic trajectory arc with de Casteljau elapsed fill and a tangent vehicle marker; `Stack` overlays children in a 1x1 taffy grid cell; `Arc` lifts row children along a parabola across their horizontal span; `Vector` draws styled SVG path layers; `BoxSpec.offset` shifts any child post-layout.
+- **3D curved and perspective surfaces (`PanelSpec.surface` / `dt_ui::Surface`).** `overlay.wgsl` draws each panel as a procedural `TriangleList` grid (`cols * rows * 6` vertices, no vertex buffer). `Screen3d` bends (`bend`, `curve_y`) and tilts (`pitch`, `yaw`) screen-docked HUDs in perspective; `World3d` (`world_size`, optional `rotation`) projects curved 3D meshes through `view_proj * panel_model` with per-pixel reverse-Z scene depth occlusion. `dt_ui::surface::unproject_uv` inverts the projected grid for pointer hit testing.
+
+Alternatives:
+
+- Rounded rectangles with hardcoded shader shapes: every new silhouette (parabola, chamfer, notched polygon, SVG path) would need a separate WGSL SDF function and could not accept arbitrary vector paths from documents.
+- Tessellating custom 3D panel vertex buffers on the CPU: adds per-panel GPU buffer management when a procedural grid in `vs_overlay` handles flat (`1x1`, 6 vertices) and curved (`32x4`, 768 vertices) panels uniformly.
+
+Consequences: backdrop blur, liquid glass refraction/bevels/shadows and hit tests conform to any 2D silhouette, and `launch.json` runs at 13.1 ms frame p50 / 2.0 ms UI paint p50 natively (14.5 ms / 2.0 ms in Chromium). Very sharp concave corners on wide panels are slightly smoothed by the 128 px SDF cap. World-space 3D surfaces fade to `OCCLUDED_ALPHA` per pixel behind scene geometry rather than writing depth.

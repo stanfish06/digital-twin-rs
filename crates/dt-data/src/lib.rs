@@ -24,7 +24,8 @@ pub use motion::{Axis, Drive, DriveSpec, MotionPart, MotionSelect, MotionSpec, M
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use state::{InstanceState, InstanceStates};
 pub use ui::{
-    Action, Align, BoxSpec, Coord, Dock, Document, GlassKind, GlassLook, GlassSpec, Justify, LineSpec, MISSING,
-    MarkerShape, Node, NumberFormat, Paint, PanelSpec, PanelStyle, Place, Resolver, Rule, SceneSpec, SeriesSpec,
-    Subject, SubjectFrom, TextSize, action_sample, expand, format_value, glob,
+    Action, Align, ArchEdge, BoxSpec, Coord, Dock, Document, GlassKind, GlassLook, GlassSpec, Justify, LineSpec,
+    MISSING, MarkerShape, Node, NumberFormat, Paint, PanelSpec, PanelStyle, Place, Resolver, Rule, SceneSpec,
+    SeriesSpec, ShapeSpec, Subject, SubjectFrom, SurfaceSpec, TextSize, VectorLayer, VectorSpec, action_sample, expand,
+    format_value, glob,
 };

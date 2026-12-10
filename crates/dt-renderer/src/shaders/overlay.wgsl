@@ -1,18 +1,18 @@
-// Overlay: textured screen rectangles (UI panels) blended over the final image. A quad with a
-// depth fades where scene geometry is in front of it (reverse-Z: a larger depth is closer).
-// Optional effects: a glow halo around bright panel content, a frosted-glass backdrop (the
-// blurred frame behind a rounded rect of the panel), and liquid glass in that rect: the frame bent
-// at the rim, colours split and saturated, tinted, lit, lined and casting a drop shadow. The glass
-// follows the WebGL2 lens of github.com/bilalgursen/liquid-glass (MIT).
+// Overlay: textured UI panels blended over the final image. Panels can be flat screen quads,
+// 3D curved/tilted screen-space HUDs, or true 3D curved surfaces in world space with per-pixel
+// reverse-Z scene occlusion. Backdrop blur, liquid glass, rim lighting and drop shadows evaluate
+// either the analytic rounded-rect SDF or a per-panel R16Float silhouette SDF texture so arbitrary
+// 2D shapes (parabolic arches, chamfers, polygons, SVG paths) work uniformly. The glass optics
+// follow the WebGL2 lens of github.com/bilalgursen/liquid-glass (MIT).
 
 struct Quad {
     // x, y, width, height in target pixels.
     rect: vec4<f32>,
     viewport: vec2<f32>,
-    // Reverse-Z clip depth of the quad, or 0 for no depth test.
+    // Reverse-Z clip depth of the quad (flat/screen3d), or 0 for no depth test.
     depth: f32,
     occluded_alpha: f32,
-    // Backdrop rounded rect x0, y0, x1, y1 in panel texture pixels.
+    // Backdrop shape bounds x0, y0, x1, y1 in panel texture pixels.
     shape: vec4<f32>,
     // x: corner radius (texture px). y: blur radius (target px). z: glow radius (target px).
     // w: glow strength.
@@ -30,6 +30,18 @@ struct Quad {
     outline: vec4<f32>,
     // x: line width, y: outline width (px). z: shadow opacity. w: shadow softness (px).
     shadow: vec4<f32>,
+    // Custom silhouette SDF domain [x0, y0, x1, y1] in panel texture pixels.
+    sdf_bounds: vec4<f32>,
+    // x: surface mode (0 flat, 1 screen3d, 2 world3d). y: bend_rad. z: curve_y_rad.
+    // w: metric_x (Screen3d focal distance in px, or World3d texture width in m).
+    surface: vec4<f32>,
+    // x: pitch_rad. y: yaw_rad. z: tessellation cols. w: tessellation rows.
+    surface2: vec4<f32>,
+    // x: metric_y (World3d texture height in m). y: 1 when using shape_sdf texture.
+    // z, w: UV padding for World3d shadow reach.
+    surface3: vec4<f32>,
+    // Column-major view_proj * panel_model for World3d surfaces.
+    world_mvp: mat4x4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> quad: Quad;
@@ -38,23 +50,102 @@ struct Quad {
 @group(0) @binding(3) var scene_depth: texture_depth_2d;
 // Half-resolution blurred frame with a mip chain; level L has texels of 2^(L + 1) target pixels.
 @group(0) @binding(4) var backdrop: texture_2d<f32>;
+// Per-panel R16Float signed distance field (in texture pixels) for custom silhouettes.
+@group(0) @binding(5) var shape_sdf: texture_2d<f32>;
 
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) depth_z: f32,
 }
 
-// Four vertices as a triangle strip, grown by the shadow padding; uv stays the texture's.
+// Local curved surface point for texture UV on a surface of size `size` (px or meters).
+fn curved_local(uv: vec2<f32>, size: vec2<f32>, bend_rad: f32, curve_y_rad: f32) -> vec3<f32> {
+    let lx = (uv.x - 0.5) * size.x;
+    let ly = (uv.y - 0.5) * size.y;
+    var x1 = lx;
+    var z1 = 0.0;
+    if (abs(bend_rad) > 1e-4) {
+        let rx = size.x / bend_rad;
+        let ax = (uv.x - 0.5) * bend_rad;
+        x1 = rx * sin(ax);
+        z1 = -rx * (1.0 - cos(ax));
+    }
+    var y1 = ly;
+    var z2 = z1;
+    if (abs(curve_y_rad) > 1e-4) {
+        let ry = size.y / curve_y_rad;
+        let ay = (uv.y - 0.5) * curve_y_rad;
+        y1 = ry * sin(ay);
+        z2 = z1 - ry * (1.0 - cos(ay));
+    }
+    return vec3<f32>(x1, y1, z2);
+}
+
+// Triangle-list grid of `cols * rows` quads (6 vertices per cell), grown by shadow padding.
 @vertex
 fn vs_overlay(@builtin(vertex_index) vi: u32) -> VsOut {
-    let corner = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
-    let pad = quad.glass2.w;
-    let px = quad.rect.xy - vec2<f32>(pad) + corner * (quad.rect.zw + vec2<f32>(2.0 * pad));
+    let cols = max(u32(quad.surface2.z), 1u);
+    let rows = max(u32(quad.surface2.w), 1u);
+    let cell = vi / 6u;
+    let tri = vi % 6u;
+    let cx = cell % cols;
+    let cy = cell / cols;
+    var ox = 0u;
+    var oy = 0u;
+    if (tri == 1u || tri == 3u || tri == 4u) {
+        ox = 1u;
+    }
+    if (tri == 2u || tri == 4u || tri == 5u) {
+        oy = 1u;
+    }
+    let frac = vec2<f32>(f32(cx + ox) / f32(cols), f32(cy + oy) / f32(rows));
+
     var out: VsOut;
-    out.pos = vec4<f32>(px.x / quad.viewport.x * 2.0 - 1.0, 1.0 - px.y / quad.viewport.y * 2.0, 0.0, 1.0);
-    out.uv = (px - quad.rect.xy) / quad.rect.zw;
+    let mode = quad.surface.x;
+    if (mode > 1.5) {
+        // World3d: true 3D curved surface projected by view_proj * panel_model.
+        let pad_uv = vec2<f32>(quad.surface3.z, quad.surface3.w);
+        let uv = mix(-pad_uv, vec2<f32>(1.0) + pad_uv, frac);
+        let p3 = curved_local(uv, vec2<f32>(quad.surface.w, quad.surface3.x), quad.surface.y, quad.surface.z);
+        let clip = quad.world_mvp * vec4<f32>(p3, 1.0);
+        let cw = max(clip.w, 1e-4);
+        out.pos = vec4<f32>(clip.x, clip.y, 0.0, cw);
+        out.uv = uv;
+        out.depth_z = clip.z / cw;
+    } else if (mode > 0.5) {
+        // Screen3d: perspective-projected curved/tilted HUD around quad.rect.
+        let pad = quad.glass2.w;
+        let pad_uv = vec2<f32>(pad) / max(quad.rect.zw, vec2<f32>(1.0));
+        let uv = mix(-pad_uv, vec2<f32>(1.0) + pad_uv, frac);
+        let p3 = curved_local(uv, quad.rect.zw, quad.surface.y, quad.surface.z);
+        let sp = sin(quad.surface2.x);
+        let cp = cos(quad.surface2.x);
+        let yr = p3.y * cp - p3.z * sp;
+        let zr = p3.y * sp + p3.z * cp;
+        let sy = sin(quad.surface2.y);
+        let cy_a = cos(quad.surface2.y);
+        let xf = p3.x * cy_a - zr * sy;
+        let zf = p3.x * sy + zr * cy_a;
+        let d = max(quad.surface.w, 1.0);
+        let w_clip = max((d + zf) / d, 0.05);
+        let center = quad.rect.xy + quad.rect.zw * 0.5;
+        let sx = center.x + xf / w_clip;
+        let sy_px = center.y + yr / w_clip;
+        let ndc = vec2<f32>(sx / quad.viewport.x * 2.0 - 1.0, 1.0 - sy_px / quad.viewport.y * 2.0);
+        out.pos = vec4<f32>(ndc * w_clip, 0.0, w_clip);
+        out.uv = uv;
+        out.depth_z = quad.depth;
+    } else {
+        // Flat 2D quad.
+        let pad = quad.glass2.w;
+        let px = quad.rect.xy - vec2<f32>(pad) + frac * (quad.rect.zw + vec2<f32>(2.0 * pad));
+        out.pos = vec4<f32>(px.x / quad.viewport.x * 2.0 - 1.0, 1.0 - px.y / quad.viewport.y * 2.0, 0.0, 1.0);
+        out.uv = (px - quad.rect.xy) / quad.rect.zw;
+        out.depth_z = quad.depth;
+    }
     return out;
 }
 
@@ -80,8 +171,7 @@ fn panel_texel(uv: vec2<f32>) -> vec4<f32> {
 // Luminance-weighted panel content on three rings of 8 taps (a third, two thirds and the full
 // radius, each ring turned 15 degrees from the last). Fewer rings leave ghost copies of thin lines.
 // rgb: color weighted by luminance and alpha; a: the weights' sum.
-fn glow_taps(uv: vec2<f32>, radius: f32) -> vec4<f32> {
-    let px = 1.0 / quad.rect.zw;
+fn glow_taps(uv: vec2<f32>, radius: f32, uv_per_px: vec2<f32>) -> vec4<f32> {
     var sum = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var k = 0; k < 24; k = k + 1) {
@@ -89,7 +179,7 @@ fn glow_taps(uv: vec2<f32>, radius: f32) -> vec4<f32> {
         let ang = f32(k % 8) * 0.7853982 + ring * 0.2617994;
         let r = (ring + 1.0) / 3.0 * radius;
         let w = 1.0 - 0.3 * ring;
-        let t = panel_texel(uv + vec2<f32>(cos(ang), sin(ang)) * r * px);
+        let t = panel_texel(uv + vec2<f32>(cos(ang), sin(ang)) * r * uv_per_px);
         let l = clamp(dot(t.rgb, LUMA), 0.0, 1.0) * t.a;
         sum += vec4<f32>(t.rgb * l, l) * w;
         wsum += w;
@@ -114,6 +204,16 @@ fn blurred(screen_uv: vec2<f32>, radius: f32) -> vec3<f32> {
 fn round_rect(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     let q = abs(p) - half + vec2<f32>(r);
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Signed distance in panel texture pixels: custom SDF texture when enabled, else analytic round_rect.
+fn shape_dist_tex(tp: vec2<f32>, center: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
+    if (quad.surface3.y > 0.5) {
+        let b = quad.sdf_bounds;
+        let suv = clamp((tp - b.xy) / max(b.zw - b.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        return textureSampleLevel(shape_sdf, lin, suv, 0.0).r;
+    }
+    return round_rect(tp - center, half, r);
 }
 
 // The reference darkens linear colour; on sRGB values the same factor is k^(1/2.2).
@@ -145,13 +245,15 @@ struct GlassOut {
     shadow: f32,
 }
 
-// Liquid glass at target pixel `at`; p is that point from the shape's centre and `half` its half
-// size, both in target pixels.
-fn liquid_glass(at: vec2<f32>, p: vec2<f32>, half: vec2<f32>, r: f32) -> GlassOut {
+// Liquid glass at target pixel `at`; `tp` is the point in panel texture pixels, `center` and `half`
+// are the shape's centre and half size in texture pixels, and `scale` is texture px per target px.
+fn liquid_glass(at: vec2<f32>, tp: vec2<f32>, center: vec2<f32>, half: vec2<f32>, r: f32, scale: f32) -> GlassOut {
     var out: GlassOut;
-    let d = round_rect(p, half, r);
-    let ny = p.y / half.y;
-    let nx = p.x / half.x;
+    let d = shape_dist_tex(tp, center, half, r) / scale;
+    let p = (tp - center) / scale;
+    let half_px = max(half / scale, vec2<f32>(1.0));
+    let ny = p.y / half_px.y;
+    let nx = p.x / half_px.x;
 
     // Drop shadow: tight + ambient, below the glass, stronger towards the bottom.
     if (quad.shadow.z > 0.0) {
@@ -159,8 +261,10 @@ fn liquid_glass(at: vec2<f32>, p: vec2<f32>, half: vec2<f32>, r: f32) -> GlassOu
         let off = quad.extra.w;
         let v_fade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
         let outside = smoothstep(-4.0, 14.0, d);
-        let near = 1.0 - smoothstep(-6.0, soft, round_rect(p - vec2<f32>(0.0, off), half, r));
-        let far = 1.0 - smoothstep(-10.0, soft * 1.5, round_rect(p - vec2<f32>(0.0, off * 1.6), half, r));
+        let d_near = shape_dist_tex(tp - vec2<f32>(0.0, off * scale), center, half, r) / scale;
+        let d_far = shape_dist_tex(tp - vec2<f32>(0.0, off * 1.6 * scale), center, half, r) / scale;
+        let near = 1.0 - smoothstep(-6.0, soft, d_near);
+        let far = 1.0 - smoothstep(-10.0, soft * 1.5, d_far);
         let sh = clamp((near + far) * quad.shadow.z * v_fade * outside, 0.0, 0.85);
         out.shadow = 1.0 - dim(1.0 - sh);
     }
@@ -170,7 +274,9 @@ fn liquid_glass(at: vec2<f32>, p: vec2<f32>, half: vec2<f32>, r: f32) -> GlassOu
     }
 
     let e = 1.0;
-    let dir = normalize(vec2<f32>(round_rect(p + vec2<f32>(e, 0.0), half, r) - d, round_rect(p + vec2<f32>(0.0, e), half, r) - d) + 1e-6);
+    let dx_d = shape_dist_tex(tp + vec2<f32>(e * scale, 0.0), center, half, r) / scale - d;
+    let dy_d = shape_dist_tex(tp + vec2<f32>(0.0, e * scale), center, half, r) / scale - d;
+    let dir = normalize(vec2<f32>(dx_d, dy_d) + 1e-6);
     let lens = quad.glass.x > 1.5;
     let bevel = quad.glass.z;
     var bend: vec2<f32>;
@@ -179,15 +285,15 @@ fn liquid_glass(at: vec2<f32>, p: vec2<f32>, half: vec2<f32>, r: f32) -> GlassOu
     if (lens) {
         // Bevel bend: inwards, strongest on the rim.
         let h = lens_height(d, bevel);
-        let gx = lens_height(round_rect(p + vec2<f32>(e, 0.0), half, r), bevel) - h;
-        let gy = lens_height(round_rect(p + vec2<f32>(0.0, e), half, r), bevel) - h;
+        let gx = lens_height(d + dx_d, bevel) - h;
+        let gy = lens_height(d + dy_d, bevel) - h;
         normal = normalize(vec3<f32>(-vec2<f32>(gx, gy) / e * 42.0, 1.0));
         depth = clamp(1.0 - h, 0.0, 1.0);
         let edge = 1.0 - smoothstep(0.0, bevel, -d);
         bend = -dir * quad.glass.y * pow(edge, quad.glass.w);
     } else {
         // Card bend: towards the centre, strongest at the rim, fading over `depth` of the half size.
-        let ratio = clamp(1.0 - abs(d) / (min(half.x, half.y) * bevel), 0.0, 1.0);
+        let ratio = clamp(1.0 - abs(d) / (min(half_px.x, half_px.y) * bevel), 0.0, 1.0);
         let k = pow(ratio, quad.glass.w) * smoothstep(1.5, -0.5, d);
         bend = -p / max(length(p), 1e-4) * k * quad.glass.y;
     }
@@ -245,12 +351,21 @@ fn liquid_glass(at: vec2<f32>, p: vec2<f32>, half: vec2<f32>, r: f32) -> GlassOu
 // Output is linear, straight alpha; the target is an sRGB view.
 @fragment
 fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> {
+    let tex = vec2<f32>(textureDimensions(panel, 0));
+    let tp = in.uv * tex;
+    // Derivatives in uniform control flow for perspective-correct anti-aliasing and glow taps.
+    let fw_uv = fwidth(in.uv);
+    let fw_tp = max(fwidth(tp.x), fwidth(tp.y));
+    let flat_scale = max(tex.x / max(quad.rect.z, 1.0), 1e-4);
+    let scale = select(flat_scale, max(fw_tp, 1e-4), quad.surface.x > 0.5);
+    let uv_per_px = select(1.0 / max(quad.rect.zw, vec2<f32>(1.0)), max(fw_uv, vec2<f32>(1e-5)), quad.surface.x > 1.5);
+
     let c = panel_texel(in.uv);
     var rgb = c.rgb;
     var a = c.a;
     if (quad.style.z > 0.0 && quad.style.w > 0.0) {
         // Halo under the content: panel over halo.
-        let g = glow_taps(in.uv, quad.style.z);
+        let g = glow_taps(in.uv, quad.style.z, uv_per_px);
         let h = clamp(g.a * quad.style.w * 3.0, 0.0, 1.0);
         let hc = g.rgb / max(g.a, 1e-4);
         let ha = a + h * (1.0 - a);
@@ -261,13 +376,11 @@ fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> {
     }
     if (quad.extra.y > 0.5 && quad.glass.x > 0.5) {
         // Liquid glass under the panel content, and its shadow under both.
-        let tex = vec2<f32>(textureDimensions(panel, 0));
-        let scale = max(tex.x / quad.rect.z, 1e-4);
         let s = quad.shape;
-        let center = 0.5 * (s.xy + s.zw) / scale;
-        let half = 0.5 * abs(s.zw - s.xy) / scale;
-        let r = clamp(quad.style.x / scale, 0.0, min(half.x, half.y));
-        let g = liquid_glass(in.pos.xy, in.uv * quad.rect.zw - center, half, r);
+        let center = 0.5 * (s.xy + s.zw);
+        let half = 0.5 * abs(s.zw - s.xy);
+        let r = clamp(quad.style.x, 0.0, min(half.x, half.y));
+        let g = liquid_glass(in.pos.xy, tp, center, half, r, scale);
         let full = a + g.cover * (1.0 - a);
         if (full > 0.0) {
             rgb = (rgb * a + g.rgb * g.cover * (1.0 - a)) / full;
@@ -279,16 +392,12 @@ fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> {
         }
         a = total;
     } else if (quad.extra.y > 0.5) {
-        let tex = vec2<f32>(textureDimensions(panel, 0));
-        let tp = in.uv * tex;
         let s = quad.shape;
         let center = 0.5 * (s.xy + s.zw);
         let hs = 0.5 * abs(s.zw - s.xy);
         let r = clamp(quad.style.x, 0.0, min(hs.x, hs.y));
-        let q = abs(tp - center) - hs + vec2<f32>(r);
-        let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        let d = shape_dist_tex(tp, center, hs, r);
         // Anti-alias over one target pixel, measured in texture pixels.
-        let scale = max(tex.x / quad.rect.z, 1e-4);
         let cov = clamp(0.5 - d / scale, 0.0, 1.0);
         if (cov > 0.0) {
             let b = blurred(in.pos.xy / quad.viewport, quad.style.y);
@@ -297,10 +406,10 @@ fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> {
             a = full;
         }
     }
-    if (quad.depth > 0.0) {
+    if (in.depth_z > 0.0) {
         let size = vec2<i32>(textureDimensions(scene_depth));
         let p = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), size - 1);
-        if (textureLoad(scene_depth, p, 0) > quad.depth) {
+        if (textureLoad(scene_depth, p, 0) > in.depth_z) {
             a *= quad.occluded_alpha;
         }
     }
