@@ -3,7 +3,7 @@
 //! fence and storage racks. Fasteners make up most of the part count, as in real CAD assemblies.
 
 use crate::geom::{MeshData, bend, block, cuboid, prism, tube};
-use crate::{Instance, Scene, View, color};
+use crate::{Instance, Scene, Surface, View, color};
 use glam::{Affine3A, Quat, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -82,10 +82,12 @@ impl Builder {
 
     fn put(&mut self, mesh: u32, transform: Affine3A, color: u8) {
         let part_id = self.instances.len() as u64;
+        let surface = Surface::of(&self.meshes[mesh as usize].name, color);
         self.instances.push(Instance {
             transform,
             mesh,
             color,
+            surface,
             part_id,
         });
     }

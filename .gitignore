@@ -4,3 +4,5 @@
 !/bench/results/.gitkeep
 /web/pkg
 .direnv
+/shots
+/assets

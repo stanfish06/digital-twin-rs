@@ -78,6 +78,87 @@ web-bevy: ## Build bench-bevy for the browser into target/web/bevy
 g1-web-bevy: web-bevy ## G1 Bevy baseline in Chromium (PARTS=..., ARGS=..., e.g. ARGS=--occlusion)
 	$(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "bevy/?args=--parts $(PARTS) --screenshots $(ARGS)"
 
+# Live data: dt-runtime serves the API; scripts write signals and print UI events.
+API := 127.0.0.1:8320
+STREAM := ws://$(API)/v1/stream
+BINDINGS ?= crates/dt-runtime/bindings/factory.json
+DENO := $(RUN) deno run --allow-net
+# Pixel on a motor in the closeup view at 1600x900, for the scripted click.
+PICK ?= 770,335
+
+.PHONY: runtime
+runtime: ## API server with the example bindings (BINDINGS=...); viewers join with ARGS="--connect ws://127.0.0.1:8320/v1/stream"
+	$(CARGO) run --release -p dt-runtime -- --listen $(API) --bindings $(BINDINGS)
+
+.PHONY: signal-gen
+signal-gen: ## Stream synthetic motor temperatures and cabinet alarms to the runtime (ARGS=..., e.g. ARGS="--hz 30")
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(ARGS)
+
+.PHONY: events
+events: ## Print UI events from the runtime (ARGS=..., e.g. ARGS="--types dt.part.click")
+	$(DENO) scripts/events.ts --url $(STREAM) $(ARGS)
+
+.PHONY: live-check
+live-check: ## Scripted run: runtime, signals, a native viewer shot with a click; passes when the click event arrives
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/live-native
+	@set -e; \
+	$(RUN) ./target/release/dt-runtime --listen $(API) --bindings $(BINDINGS) & rt=$$!; \
+	trap 'kill $$rt $$gen $$ev 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --seconds 30 > /dev/null & gen=$$!; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.part.click --count 1 --seconds 25 > shots/live-native/events.jsonl & ev=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --connect $(STREAM) --pick $(PICK) --shots shots/live-native $(ARGS); \
+	wait $$ev; echo "click event:"; cat shots/live-native/events.jsonl
+
+.PHONY: live-check-web
+live-check-web: web-viewer ## live-check with the viewer in Chromium; shots and events in shots/live-web
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/live-web
+	@set -e; \
+	$(RUN) ./target/release/dt-runtime --listen $(API) --bindings $(BINDINGS) & rt=$$!; \
+	trap 'kill $$rt $$gen $$ev 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --seconds 40 > /dev/null & gen=$$!; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.part.click --count 1 --seconds 35 > shots/live-web/events.jsonl & ev=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --connect $(STREAM) --pick $(PICK) --shots live-web $(ARGS)"; \
+	wait $$ev; echo "click event:"; cat shots/live-web/events.jsonl
+
+# Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
+VIEW_PARTS ?= 20000
+HDRI_URL := https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k
+HDRIS := brick_factory_01 empty_warehouse_01
+
+.PHONY: env-assets
+env-assets: ## Download CC0 test HDRIs from Poly Haven into assets/env
+	@mkdir -p assets/env
+	@for h in $(HDRIS); do test -f assets/env/$$h.hdr || curl -fsSL -o assets/env/$$h.hdr $(HDRI_URL)/$${h}_2k.hdr; done
+	@ls assets/env
+
+.PHONY: viewer
+viewer: ## Interactive viewer window (VIEW_PARTS=..., ARGS=..., e.g. ARGS="--hdr assets/env/brick_factory_01.hdr")
+	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) $(ARGS)
+
+.PHONY: viewer-shots
+viewer-shots: ## Render every named view to shots/native (VIEW_PARTS=..., ARGS=...)
+	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) --shots shots/native $(ARGS)
+
+.PHONY: web-viewer
+web-viewer: ## Build dt-viewer for the browser into target/web/viewer, with its scene and HDRIs
+	$(CARGO) build --release --target wasm32-unknown-unknown -p dt-viewer
+	$(RUN) wasm-bindgen --target web --no-typescript --out-name bench --out-dir $(WEB)/viewer $(WASM_OUT)/dt-viewer.wasm
+	cp bench/web/index.html $(WEB)/viewer/
+	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) --export-scene $(WEB)/scenes
+	@mkdir -p $(WEB)/env && if [ -d assets/env ]; then cp assets/env/*.hdr $(WEB)/env/; fi
+
+.PHONY: viewer-web
+viewer-web: web-viewer ## Interactive viewer in Chromium (VIEW_PARTS=..., ARGS=..., e.g. ARGS="--hdr brick_factory_01.hdr")
+	$(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) $(ARGS)"
+
+.PHONY: viewer-web-shots
+viewer-web-shots: web-viewer ## Render every named view in Chromium to shots/web (VIEW_PARTS=..., ARGS=...)
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --shots web $(ARGS)"
+
 .PHONY: g1-summary
 g1-summary: ## Print a Markdown table of all G1 reports in bench/results
 	$(CARGO) run -q --release -p g1-common --bin g1-summary

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dt-scenegen", "bench/g1-common", "bench/bench-cluster", "bench/bench-bevy"]
+members = ["crates/dt-api", "crates/dt-data", "crates/dt-runtime", "crates/dt-renderer", "crates/dt-scenegen", "crates/dt-viewer", "bench/g1-common", "bench/bench-cluster", "bench/bench-bevy"]
 
 [workspace.package]
 edition = "2024"
@@ -8,9 +8,19 @@ rust-version = "1.97"
 publish = false
 
 [workspace.dependencies]
+dt-api = { path = "crates/dt-api" }
+dt-data = { path = "crates/dt-data" }
+dt-runtime = { path = "crates/dt-runtime" }
+dt-renderer = { path = "crates/dt-renderer" }
 dt-scenegen = { path = "crates/dt-scenegen" }
 g1-common = { path = "bench/g1-common" }
 anyhow = "1.0.105"
+arrow-array = { version = "60.2", default-features = false }
+arrow-ipc = { version = "60.2", default-features = false }
+arrow-schema = { version = "60.2", default-features = false }
+axum = { version = "0.8.9", features = ["ws"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tungstenite = "0.30"
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
 env_logger = "0.11"

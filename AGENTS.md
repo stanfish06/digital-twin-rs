@@ -8,6 +8,11 @@ Read a module's `AGENTS.md` before editing in it.
 
 - `bench/`: G1 gate benchmarks (Rust, wgpu, Bevy, wasm32).
 - `crates/dt-scenegen/`: deterministic factory scene generator for tests and benchmarks (Rust).
+- `crates/dt-renderer/`: GPU-driven renderer library: cluster culling, visibility buffer, PBR materials, shadows (Rust, wgpu, WGSL, wasm32).
+- `crates/dt-viewer/`: development viewer and screenshot tool for `dt-renderer`, native and browser (Rust, wgpu, winit, wasm32).
+- `crates/dt-data/`: signal catalog and store, bindings to instance state, UI events (Rust, wasm32).
+- `crates/dt-api/`: wire protocol, WebSocket client for native and browser, REST and WebSocket server (Rust, axum, tokio, Arrow IPC, wasm32).
+- `crates/dt-runtime/`: headless runtime that serves the API with a binding document (Rust, tokio).
 
 ## Tasks
 

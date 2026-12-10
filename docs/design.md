@@ -24,6 +24,10 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D16 | Event bus, write-back off by default | Trusting the device write status |
 | D17 | Simulation as fields and fixed-step solvers | Liquid solvers, Avian |
 | D18 | One wasm32 thread plus workers | wasm threads |
+| D19 | Procedural PBR materials without UVs | UV texture sets per material |
+| D20 | Cascaded shadow maps from the cluster cull path | No shadows in the first version |
+| D21 | Image-based lighting with the sun extracted from the environment | A fixed analytic sky and ambient term |
+| D22 | Khronos PBR Neutral tone mapping | ACES filmic |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -339,3 +343,76 @@ Alternatives:
 Consequences: host pages need no isolation headers, and GPU and CPU pools stay below the 4 GiB wasm32 limit.
 
 Sources: [research/renderer-core.md](research/renderer-core.md).
+
+## D19. Procedural PBR materials without UVs
+
+Context:
+
+- Tessellated CAD parts carry positions and normals but rarely UVs, and the converter cannot invent useful ones for 1M parts.
+- Industrial surfaces read as real through microstructure: orange peel on paint, spangle on galvanized steel, brush grain on stainless, aggregate in concrete. A flat color with one roughness value reads as plastic.
+- Texture sets per material cost memory and bindings; WebGPU core gives 16 sampled textures per stage.
+
+Decision: a material is a 64-byte record (base color, metallic, roughness, pattern, pattern scale and strength, color and roughness variation, anisotropy, clear coat, grain axis). The shading pass evaluates the pattern in object space from the reconstructed position: gradient noise with analytic derivatives for bump, Voronoi for spangle, stretched noise for brushed grain and wood. Detail fades as the pixel footprint grows, and the slope variance it loses moves into roughness, so distant parts do not shimmer. The BRDF is GGX with height-correlated Smith visibility, Burley anisotropy, a Kelemen clear coat and multiple-scattering energy compensation. Presets cover paint, cast paint, galvanized, stainless, aluminum, zinc plated, black oxide, cast iron, concrete, rubber, wood and plastic.
+
+Alternatives:
+
+- UV texture sets per material: need UVs the source data lacks, plus texture memory and bindings per material.
+- Triplanar image textures: three samples per layer, visible blending seams on curved parts, and still texture memory per material.
+
+Consequences: materials cost no texture memory and render the same at any distance. Printed content (logos, labels, signs) has no path yet; a UV texture path will be added when packs carry UVs. Pattern cost is per shaded pixel and has not been measured at 4K.
+
+Sources: [research/renderer-shading.md](research/renderer-shading.md).
+
+## D20. Cascaded shadow maps from the cluster cull path
+
+Context:
+
+- Without sun shadows parts float above the floor and depth is hard to read. Shadows were listed as out of the first version; the product owner made them required.
+- WebGPU core has `depth32float` 2D-array textures and comparison samplers, but no ray tracing and no sparse textures.
+- The cluster cull path (D3) already culls and selects LODs for any view-projection.
+
+Decision: four cascades of 2048x2048 in one `depth32float` array. The cascades span only the view depths that hold scene geometry, capped at `Settings::shadow_distance` (150 m), with a 0.75 log-linear split. Each cascade is fitted with a bounding sphere, its radius quantized and its origin snapped to whole texels, so shadows do not swim as the camera moves. Each cascade runs the same cull path in orthographic mode with LOD and minimum size measured in shadow texels, using its own list set at half the main capacity, then draws depth only with both faces and a slope bias. The shading pass samples a 12-tap Poisson disc rotated per pixel, offsets along the normal and blends between cascades.
+
+Alternatives:
+
+- No shadows in the first version: rejected by the product owner.
+- Virtual shadow maps: need sparse residency or atomics-based page tables beyond what the core path does cheaply.
+- Ray-traced shadows: not available in WebGPU.
+
+Consequences: four extra cull and depth passes per frame, not yet measured on the reference GPU; the frame budget in `architecture.md` has no row for them yet. Texel density in the first cascade drops as the scene gets deeper, so close-up shadows soften in large halls.
+
+Sources: [research/renderer-shading.md](research/renderer-shading.md).
+
+## D21. Image-based lighting with the sun extracted from the environment
+
+Context:
+
+- Metals have no diffuse color: they look like what they reflect. In the first renders under a flat sky, stainless rollers and galvanized steel read as grey paint.
+- Captured HDR environments contain the sun as a few very bright texels. Left in the image it lights through image-based lighting without shadows; removed, the scene has no sun.
+- `rgba32float` is not filterable in WebGPU core.
+
+Decision: the environment is an equirectangular image, either a Radiance `.hdr` file or a procedural clear sky. At load it is baked on the GPU into a 512 cube map (2x2 supersampled with manual bilinear reads), a 256 GGX-prefiltered cube with 6 mips (filtered importance sampling) and a 128 DFG table. Diffuse irradiance is a 9-coefficient spherical harmonic projection computed on the CPU. Specular uses split-sum with Lagarde specular occlusion and horizon occlusion. `EnvImage::extract_sun` finds the sun as the region more than 200 times the median luminance, integrates it into a direction and an illuminance for the shadowed analytic sun, and replaces it with the surrounding sky. A yaw rotates the environment.
+
+Alternatives:
+
+- A fixed analytic sky and ambient term: metals have nothing to reflect.
+- Reflection probes placed in the scene: need a probe bake pass and placement rules; one global environment comes first.
+
+Consequences: any `.hdr` file lights the scene at load. One environment lights the whole scene, so interiors lit by lamps are approximated by an environment captured in a similar hall; there are no local lights yet. The bake time at load has not been measured.
+
+Sources: [research/renderer-shading.md](research/renderer-shading.md).
+
+## D22. Khronos PBR Neutral tone mapping
+
+Context: digital twins show brand and safety colors (RAL yellow, signal red) and status colors from bindings. A tone mapper that shifts hue or desaturates mid-tones changes those colors.
+
+Decision: the HDR buffer (`rgba16float`) is scaled by exposure and mapped with Khronos PBR Neutral into an `rgba8unorm-srgb` target, then FXAA writes the output. PBR Neutral leaves base colors under normal exposure unchanged up to 0.76 and compresses only highlights.
+
+Alternatives:
+
+- ACES filmic: shifts hues and darkens and desaturates mid-tones, so a status color does not match its legend.
+- AgX: better highlight roll-off than ACES, but also changes mid-tone saturation.
+
+Consequences: colors match their legends under normal exposure. Highlights desaturate towards white, which a film look would handle with more contrast.
+
+Sources: [research/renderer-shading.md](research/renderer-shading.md).

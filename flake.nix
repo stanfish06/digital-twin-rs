@@ -71,6 +71,7 @@
           pkgs.pkg-config
           pkgs.gnumake
           pkgs.jq
+          pkgs.deno
           pkgs.lefthook
           pkgs.vulkan-tools
           pkgs.vulkan-validation-layers

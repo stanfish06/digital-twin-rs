@@ -8,7 +8,7 @@ The testing standard for every module. Commands are `Makefile` targets run from 
 flowchart LR
     change["change"] --> check["make check: format check, clippy, unit tests"]
     check --> render{"touches rendering or a benchmark?"}
-    render -->|"yes"| bench["benchmark runs with screenshots"]
+    render -->|"yes"| bench["viewer screenshots, native and Chromium; benchmark runs"]
     render -->|"no"| commit["git commit"]
     bench --> commit
     commit -->|"lefthook pre-commit on .rs files"| hook["cargo fmt --check, clippy"]
@@ -19,13 +19,44 @@ flowchart LR
 | Layer | Tool | Covers | Command |
 | --- | --- | --- | --- |
 | Format and lint | rustfmt, clippy with `-D warnings` | Every crate | `make lint` |
-| Unit | `cargo test` | Mesh winding and volume, part count and determinism, instance bounds (`dt-scenegen`); cluster coverage of LOD triangles (`bench-cluster`); view schedule and percentiles (`g1-common`) | `make test` |
+| Unit | `cargo test` | Mesh winding and volume, part count and determinism, instance bounds (`dt-scenegen`); cluster coverage of LOD triangles (`bench-cluster`); view schedule and percentiles (`g1-common`); WGSL validation of every shader module with naga, normal packing, vertex welding, scene file round trip, cascade coverage, RGBE parsing, irradiance, sun extraction (`dt-renderer`) | `make test` |
+| Integration | `cargo test` over a real socket | Producer writes, viewer receives bindings, catalog and batches and sends a click, monitor receives it (`dt-api` `tests/stream.rs`); binding resolution, thresholds, store, event sinks (`dt-data`) | `make test` |
+| Visual | `dt-viewer` | Every named view rendered offscreen to PNG, natively and in Chromium | `make viewer-shots`, `make viewer-web-shots` |
 | Benchmarks | `bench-cluster`, `bench-bevy`, `g1-serve` | GPU and frame time per view, screenshots, native and Chromium | `make g1-cluster`, `make g1-looped`, `make g1-bevy`, `make g1-web-cluster`, `make g1-web-bevy`, `make g1-summary` |
 | Docs | agentdoc | Links, section and decision references, module routes | `make docs` |
 
+## Visual checks
+
+`dt-viewer` renders the generated factory with `dt-renderer`. Material and lighting quality are judged by eye from its screenshots.
+
+| Run | Passes when |
+| --- | --- |
+| `make viewer-shots` | One PNG per named view lands in `shots/native` |
+| `make viewer-web-shots` | One PNG per named view lands in `shots/web` and the page reports no GPU validation error |
+
+`ARGS` passes viewer flags, such as `ARGS="--hdr assets/env/empty_warehouse_01.hdr"` natively or `ARGS="--hdr empty_warehouse_01.hdr"` in the browser, or `--debug N` for the albedo, normal, roughness, AO and shadow views. `make env-assets` downloads the test HDRIs. `make viewer` and `make viewer-web` open the interactive viewer.
+
+naga, which `make test` uses, accepts some WGSL that Chromium's compiler rejects, so a shader change is checked with `make viewer-web-shots` as well.
+
+## Live data checks
+
+The agreed end-to-end check for data in and UI events out:
+
+1. `make runtime` serves the API with `crates/dt-runtime/bindings/factory.json`.
+2. `make signal-gen` streams motor temperatures (25 to 95 degC) and cabinet alarms over the WebSocket.
+3. A viewer joins with `ARGS="--connect ws://127.0.0.1:8320/v1/stream"` (`make viewer` natively, `make viewer-web` in Chromium). Motors recolor green, amber or red at the 60 and 80 degC thresholds, and cabinets in alarm turn amber.
+4. `make events` prints the `dt.part.click`, `dt.part.hover` and `dt.camera.move` events the viewer sends. A click selects the part (blue).
+
+Every step has to work natively and in Chromium. `make live-check` and `make live-check-web` script it: they start the runtime, the generator and an event monitor, render the closeup view with `--pick` and pass when the click event arrives.
+
+| Run | Passes when |
+| --- | --- |
+| `make live-check` | `shots/live-native` holds `closeup.png` with recolored motors, `closeup-picked.png` with the picked motor in blue, and `events.jsonl` holds the `dt.part.click` event |
+| `make live-check-web` | The same in `shots/live-web` from Chromium |
+
 ## Benchmark runs
 
-No runtime binary exists yet, so there are no end-to-end flows. The G1 benchmarks are the only builds that run a full frame loop, natively and in Chromium.
+No runtime binary exists yet, so there are no end-to-end flows. The G1 benchmarks measure the draw scheme natively and in Chromium.
 
 | Run | Passes when |
 | --- | --- |
@@ -54,6 +85,7 @@ Gate G1 method and results: `bench-g1.md`.
 - The flake dev shell (`nix develop`, or direnv through `.envrc`) provides the Rust toolchain, the `wasm-bindgen` CLI and Chromium. `make doctor` prints their versions and the Vulkan device.
 - Gates count only on the reference GPU (RTX 3060 Laptop, 6 GB). Runs on the development machine's Radeon 780M compare draw schemes but do not test the 4K target.
 - No CI runs yet. lefthook's pre-commit hook runs `cargo fmt --check` and clippy when a commit touches `.rs` files.
+- The flake provides deno for `scripts/` (signal generator, event monitor).
 - `make docs` needs `agentdoc` on `PATH`. The flake does not provide it, so `make check` does not run it.
 
 ## Rules
@@ -62,4 +94,4 @@ Gate G1 method and results: `bench-g1.md`.
 - Assertions state what a requirement, contract or domain rule requires, with inputs from fixtures. A test that copies the implementation's current output proves nothing.
 - A flaky test gets fixed or removed in the change that finds it; retries stay at 0.
 - A benchmark run with a non-zero `work_overflow` or `cluster_overflow` is invalid: it dropped geometry.
-- A rendering change is handed over with the benchmark screenshots of each affected view.
+- A rendering change is handed over with viewer screenshots of each affected view, native and Chromium, and benchmark screenshots when it touches the draw scheme.

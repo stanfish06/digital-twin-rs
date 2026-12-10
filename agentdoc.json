@@ -11,6 +11,26 @@
     {
       "path": "crates/dt-scenegen",
       "stack": "Rust"
+    },
+    {
+      "path": "crates/dt-renderer",
+      "stack": "Rust, wgpu, WGSL, wasm32"
+    },
+    {
+      "path": "crates/dt-viewer",
+      "stack": "Rust, wgpu, winit, wasm32"
+    },
+    {
+      "path": "crates/dt-data",
+      "stack": "Rust, wasm32"
+    },
+    {
+      "path": "crates/dt-api",
+      "stack": "Rust, axum, tokio, Arrow IPC, wasm32"
+    },
+    {
+      "path": "crates/dt-runtime",
+      "stack": "Rust, tokio"
     }
   ]
 }

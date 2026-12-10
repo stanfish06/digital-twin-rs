@@ -58,12 +58,66 @@ pub mod color {
     pub const CONCRETE: u8 = 15;
 }
 
+/// What a part's surface is made of; renderers map it to a material together with `color`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Surface {
+    /// Sprayed or powder-coated paint in `color`.
+    Paint,
+    /// Paint over a cast housing (motors, gearboxes).
+    CastPaint,
+    /// Hot-dip galvanized steel.
+    Galvanized,
+    /// Brushed stainless steel, grain along the mesh Z axis.
+    Stainless,
+    /// Anodized or bare aluminum extrusion, grain along the mesh Z axis.
+    Aluminum,
+    /// Zinc-plated fasteners.
+    ZincPlated,
+    /// Black-oxide steel.
+    BlackOxide,
+    Concrete,
+    Rubber,
+    /// Wood, grain along the mesh X axis.
+    Wood,
+    /// Molded plastic in `color`.
+    Plastic,
+}
+
+/// Family of a library mesh: its name up to the first `_` ("motor_3" -> "motor").
+pub fn family(mesh_name: &str) -> &str {
+    mesh_name.split('_').next().unwrap_or(mesh_name)
+}
+
+impl Surface {
+    /// Surface of a library mesh drawn in `color`: what the part is in a real plant.
+    pub fn of(mesh_name: &str, color: u8) -> Self {
+        let kind = family(mesh_name);
+        match kind {
+            "bolt" | "nut" => Surface::ZincPlated,
+            "roller" | "handle" => Surface::Stainless,
+            "post" if color == color::STEEL => Surface::Aluminum,
+            "motor" => Surface::CastPaint,
+            "button" | "crate" => Surface::Plastic,
+            "pallet" => Surface::Wood,
+            "tray" | "pipe" if color == color::STEEL || color == color::STEEL_LIGHT => Surface::Galvanized,
+            _ => match color {
+                color::STEEL_LIGHT => Surface::Stainless,
+                color::STEEL => Surface::Galvanized,
+                color::STEEL_DARK => Surface::BlackOxide,
+                color::CONCRETE => Surface::Concrete,
+                _ => Surface::Paint,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Instance {
     /// Rigid transform, no scale: CAD parts keep their modelled size.
     pub transform: Affine3A,
     pub mesh: u32,
     pub color: u8,
+    pub surface: Surface,
     pub part_id: u64,
 }
 

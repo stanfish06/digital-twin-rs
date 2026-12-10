@@ -2,7 +2,7 @@
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D18 in `design.md` give the reason for each choice. `research/` holds the sources. Names with the `dt-` prefix and the `.dtpack` extension are placeholders.
+Records D1 to D22 in `design.md` give the reason for each choice. `research/` holds the sources. Names with the `dt-` prefix and the `.dtpack` extension are placeholders.
 
 ## Scope
 
@@ -22,6 +22,7 @@ Records D1 to D18 in `design.md` give the reason for each choice. `research/` ho
 - The first twin is a factory or production line: thousands to about 1M parts, live PLC and sensor signals, local coordinates.
 - The performance target is 60 fps at 4K (3840x2160) for that scene.
 - Team size is not fixed. The work has to split across any number of people (see `plan.md`).
+- Parts render as close to real materials as the frame budget allows: physically based procedural materials, image-based lighting and cascaded sun shadows (D19 to D22).
 
 **Assumed, not confirmed.**
 
@@ -30,7 +31,7 @@ Records D1 to D18 in `design.md` give the reason for each choice. `research/` ho
 - 10k to 1M signals at 1 Hz to 1 kHz.
 - "Simple physics" means signal-driven fields for visualization and what-if exploration, not certified analysis.
 
-**Out of the first version.** WebGL2, geospatial reference systems and terrain, shadows, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
+**Out of the first version.** WebGL2, geospatial reference systems and terrain, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
 
 ## Processes
 
@@ -76,6 +77,8 @@ One Cargo workspace holds every crate.
 | `dt-api` | Wire types, API client, API server behind the `server` feature | client yes, server no |
 | `dt-adapters` | MQTT and Sparkplug B, OPC UA, Modbus | no |
 | `dt-app` | App builder, frame loop, window and input integration | yes |
+
+Two development crates sit outside this graph: `dt-scenegen` generates factory scenes for tests and benchmarks, and `dt-viewer` renders them with `dt-renderer` in a window or to screenshots, natively and in Chromium.
 
 ```mermaid
 flowchart BT
@@ -160,6 +163,8 @@ Steps 2 to 6 cost time in proportion to what changed since the last frame, not t
 flowchart LR
   CULL["Cull and LOD select, compute"] --> VIS["Visibility and depth"]
   VIS --> HIZ["Hi-Z pyramid for the next cull"]
+  CULL --> SHD["Shadow cascades: cull and depth per cascade"]
+  SHD --> SHADE
   VIS --> PTS["Point clouds write ID and depth"]
   PTS --> SHADE["Shade opaque, edge lines, ambient occlusion"]
   SHADE --> PAN["World-space panels"]
@@ -174,7 +179,15 @@ flowchart LR
 - **Picking.** The renderer copies the ID and depth texel under the cursor into a buffer and maps it asynchronously. The result arrives one or more frames later as kind, PartId (or point or splat index) and world position.
 - **Ghosting and sections.** Ghosted parts draw with weighted blended order-independent transparency. Section planes discard fragments, and a stencil pass per plane draws the cap.
 - **Outlines.** A jump-flood pass grows the selection mask taken from the visibility buffer.
-- **Anti-aliasing.** A post pass. The visibility buffer rules out MSAA.
+- **Anti-aliasing.** FXAA after tone mapping. The visibility buffer rules out MSAA.
+
+**Shading.** The full-screen pass rebuilds each pixel's position, barycentrics and screen derivatives by intersecting the view ray with the triangle from the visibility buffer, so no attributes are stored per pixel.
+
+- **Materials (D19).** A 64-byte record per material. Procedural object-space patterns supply color variation, bump and roughness; no UVs and no textures.
+- **Lighting (D21).** One environment image, baked at load into a prefiltered cube map, a DFG table and spherical-harmonic irradiance, plus one analytic sun taken from the image or set directly.
+- **Shadows (D20).** Four cascades, each culled and drawn depth-only by the cluster path in orthographic mode, sampled with rotated Poisson PCF.
+- **Ambient occlusion.** GTAO from depth with a depth-aware blur, applied to indirect light only.
+- **Tone mapping (D22).** Exposure and Khronos PBR Neutral from an `rgba16float` buffer into `rgba8unorm-srgb`.
 
 ## Assets
 
@@ -443,6 +456,8 @@ An initial allocation for 16.6 ms at 4K. These are targets to test against, not 
 | Splats | 2.5 |
 | Labels and UI paint | 1.5 |
 | Headroom | 0.6 |
+
+Shadow cascades (D20) have no row yet. G1 reruns with shadows on will decide where their time comes from.
 
 GPU memory on the reference card is 6 GB. The pools for meshes, points, splats, fields and UI textures share about 4 GB. The rest covers 4K render targets (about 0.5 GB) and the desktop. This split is also an allocation, not a measurement.
 

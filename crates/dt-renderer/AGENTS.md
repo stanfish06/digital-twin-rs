@@ -1,0 +1,23 @@
+# crates/dt-renderer
+
+Renders a prepared scene (meshes cut into clusters, instances, materials) with GPU culling, a visibility buffer, procedural PBR materials, image-based lighting, cascaded sun shadows, GTAO, tone mapping and FXAA. Read `docs/architecture.md` (Renderer) and records D2, D3 and D19 to D22 in `docs/design.md`.
+
+## Layout
+
+- `src/scene.rs`: `build` turns `MeshInput` and `InstanceInput` into a `RenderScene`: welds vertices by position and normal, builds the LOD chain and clusters (meshopt, native only). `to_bytes` and `from_bytes` write and read the scene file the browser build loads.
+- `src/material.rs`: the 64-byte `Material` record, `Pattern` and presets (paint, galvanized, stainless, aluminum, zinc plated, black oxide, cast iron, concrete, rubber, wood, plastic).
+- `src/env.rs`: `EnvImage` (procedural sky or Radiance `.hdr`), sun extraction, SH9 irradiance, and `EnvGpu::bake` (cube map, GGX prefilter, DFG table).
+- `src/shadow.rs`: cascade splits and fitting, frustum planes.
+- `src/renderer.rs`: `Renderer`, `Settings`, `Camera`, `Lighting`; pipelines, bind groups and the frame graph in `encode`.
+- `src/gpu.rs`: wgpu helpers and `wgsl_section`.
+- `src/shaders/`: `common` (shared structs), `select` and `cull` (instance and cluster culling), `raster` (visibility and shadow depth), `pattern` (procedural surfaces), `brdf`, `shade` (material and lighting pass), `ao`, `post`, `env` (bake passes).
+
+## Rules
+
+- Use only WebGPU core features and default limits (D2): at most 8 storage buffers per stage, 4 bind groups, no filtering of `rgba32float`.
+- A WGSL module may not declare two resources at the same group and binding. Files with several entry points that bind differently (`env`, `ao`, `post`) are split into `//@ name` sections; `wgsl_section` builds one module per section.
+- Chromium's compiler (Tint) is stricter than naga: mixing `*` with `^`, `&` or `|` needs parentheses. `make test` validates every module with naga only, so a shader change also needs `make viewer-web-shots`.
+- `CameraUniform` and `LightingUniform` in `renderer.rs` mirror `Camera` and `Lighting` in `src/shaders/common.wgsl` field for field. Change both together. Cameras sit at a 512-byte stride for dynamic offsets.
+- Materials are object-space procedural patterns with no UVs (D19). Pattern detail fades with the pixel footprint and its lost slope variance goes into roughness; keep that when adding a pattern.
+- Shadow cascades reuse the cluster cull path in orthographic mode (`camera.proj.x = 1`) with their own, smaller list set (D20).
+- A rendering change is handed over with viewer screenshots of the affected views, native and Chromium (`docs/testing.md` (Rules)).

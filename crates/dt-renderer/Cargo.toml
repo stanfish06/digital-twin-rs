@@ -1,0 +1,19 @@
+[package]
+name = "dt-renderer"
+description = "GPU-driven wgpu renderer: cluster culling, visibility buffer, PBR materials, shadows, AO"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+meshopt.workspace = true

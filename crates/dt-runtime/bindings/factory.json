@@ -1,0 +1,32 @@
+[
+  {
+    "id": "motor-temp",
+    "select": {
+      "family": "motor"
+    },
+    "source": "line/motor/{n}/temp",
+    "map": {
+      "thresholds": [
+        [
+          60,
+          "#77AC30"
+        ],
+        [
+          80,
+          "#EDB120"
+        ]
+      ],
+      "else": "#A2142F"
+    },
+    "target": "color",
+    "opacity": 0.85
+  },
+  {
+    "id": "cabinet-alarm",
+    "select": {
+      "family": "cabinet"
+    },
+    "source": "line/cabinet/{n}/alarm",
+    "target": "highlight"
+  }
+]
