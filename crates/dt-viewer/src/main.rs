@@ -77,6 +77,9 @@ struct Args {
     sun: f32,
     #[arg(long, default_value_t = 0.5)]
     exposure: f32,
+    /// Render the dark procedural cosmic sky behind the scene while keeping full PBR lighting.
+    #[arg(long, default_value_t = false)]
+    cosmic_background: bool,
     /// 0 lit, 1 albedo, 2 normal, 3 roughness, 4 AO, 5 sun shadow.
     #[arg(long, default_value_t = 0)]
     debug: u32,
@@ -112,6 +115,7 @@ impl Args {
             env_intensity: self.env_intensity,
             env_yaw: self.env_yaw,
             exposure: self.exposure,
+            cosmic_background: self.cosmic_background,
         }
     }
 }

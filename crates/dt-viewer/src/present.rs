@@ -165,11 +165,12 @@ fn size(s: TextSize) -> dt_ui::Size {
     }
 }
 
-fn format(unit: &str, digits: Option<u8>, clock: bool) -> Format {
+fn format(unit: &str, digits: Option<u8>, kind: NumberFormat) -> Format {
     Format {
         unit: unit.to_owned(),
         digits,
-        clock,
+        clock: kind == NumberFormat::Clock,
+        time_of_day: kind == NumberFormat::TimeOfDay,
     }
 }
 
@@ -190,7 +191,7 @@ impl Ctx<'_> {
         unit: &str,
         digits: Option<u8>,
         states: &[(f64, String)],
-        clock: bool,
+        kind: NumberFormat,
     ) -> Value {
         let v = self.value(path, s);
         match v {
@@ -199,7 +200,7 @@ impl Ctx<'_> {
             }
             _ => Value::Number {
                 value: v,
-                format: format(unit, digits, clock),
+                format: format(unit, digits, kind),
             },
         }
     }
@@ -265,7 +266,7 @@ impl Ctx<'_> {
                 format: f,
                 boxed: b,
             } => {
-                let value = self.shown(readout, s, unit, *digits, states, *f == NumberFormat::Clock);
+                let value = self.shown(readout, s, unit, *digits, states, *f);
                 let color = self.value(readout, s).and_then(|v| map_color(colors, v));
                 push(
                     Kind::Readout {
@@ -294,7 +295,7 @@ impl Ctx<'_> {
                         value,
                         min: *min,
                         max: *max,
-                        format: format(unit, *digits, false),
+                        format: format(unit, *digits, NumberFormat::Number),
                         color: value.and_then(|v| map_color(colors, v)),
                     },
                     b,
@@ -316,7 +317,7 @@ impl Ctx<'_> {
                         value,
                         span: *span,
                         step: *step,
-                        format: format(unit, *digits, false),
+                        format: format(unit, *digits, NumberFormat::Number),
                     },
                     b,
                 )
@@ -338,7 +339,7 @@ impl Ctx<'_> {
                         value,
                         min: *min,
                         max: *max,
-                        format: format(unit, *digits, false),
+                        format: format(unit, *digits, NumberFormat::Number),
                         color: value.and_then(|v| map_color(colors, v)),
                     },
                     b,
@@ -470,7 +471,7 @@ impl Ctx<'_> {
                 colors,
                 boxed: b,
             } => {
-                let value = self.shown(signal, s, unit, *digits, states, false);
+                let value = self.shown(signal, s, unit, *digits, states, NumberFormat::Number);
                 let color = self.value(signal, s).and_then(|v| map_color(colors, v));
                 push(
                     Kind::Field {
@@ -494,7 +495,7 @@ impl Ctx<'_> {
                         label: self.text(label, s),
                         value: Value::Number {
                             value: Some(n),
-                            format: format("", Some(0), false),
+                            format: format("", Some(0), NumberFormat::Number),
                         },
                         color: map_color(colors, n),
                     },
@@ -522,9 +523,15 @@ impl Ctx<'_> {
                     }
                 }
             }
-            Node::Button { button, boxed: b, .. } => push(
+            Node::Button {
+                button,
+                active,
+                boxed: b,
+                ..
+            } => push(
                 Kind::Button {
                     label: self.text(button, s),
+                    active: *active,
                     path: path.to_vec(),
                 },
                 b,

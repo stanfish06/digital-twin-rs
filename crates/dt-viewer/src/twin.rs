@@ -101,7 +101,10 @@ impl World {
             }
         };
         self.states.mark_all();
-        self.load_motions(&document);
+        // Preserve integrated motion state across HUD-only document reloads.
+        if document.motions != self.document.motions {
+            self.load_motions(&document);
+        }
         self.open = document
             .panels
             .iter()
@@ -127,6 +130,7 @@ impl World {
             .filter(|(_, p)| self.history_patterns.iter().any(|g| dt_data::glob(g, p)))
             .map(|(id, _)| id)
             .collect();
+        self.history.retain(|id| known.contains(&id));
         for id in known {
             self.history.track(id, History::DEFAULT_CAPACITY);
         }
@@ -863,5 +867,98 @@ impl Twin {
         self.last_camera_sent = web_time::Instant::now();
         self.bus
             .emit("dt.camera.move", serde_json::json!({ "eye": now.0, "target": now.1 }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dt_renderer::{InstanceInput, Material, MeshInput, PrepOptions};
+
+    fn test_twin() -> Twin {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let normals = [[0.0, 0.0, 1.0]; 3];
+        let indices = [0u32, 1, 2];
+        let scene = dt_renderer::build(
+            &[MeshInput {
+                positions: &positions,
+                normals: &normals,
+                indices: &indices,
+            }],
+            &[InstanceInput {
+                transform: Affine3A::IDENTITY,
+                mesh: 0,
+                material: 0,
+                part_id: 1,
+            }],
+            vec![Material::paint([180, 180, 180])],
+            &PrepOptions::default(),
+        );
+        let meta = crate::Meta {
+            views: Vec::new(),
+            families: vec!["roller".into()],
+            meshes: vec!["roller_0".into()],
+            parents: vec![None],
+        };
+        Twin::new("test", &scene, &meta, None)
+    }
+
+    #[test]
+    fn history_drops_untracked_signals_on_document_reload() {
+        let mut twin = test_twin();
+        let doc_a: Document = serde_json::from_str(
+            r#"{
+                "panels": [{
+                    "id": "p",
+                    "place": { "hud": "top-left" },
+                    "rows": [{ "chart": ["line/temp"], "window": 30 }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        twin.load_document(doc_a);
+        twin.write([("line/temp", 55.0)], 1_000_000_000);
+        let id = twin.world.catalog.get("line/temp").unwrap();
+        assert!(twin.world.history.is_tracked(id));
+
+        let doc_b: Document = serde_json::from_str(r#"{ "panels": [] }"#).unwrap();
+        twin.load_document(doc_b);
+        assert!(!twin.world.history.is_tracked(id));
+    }
+
+    #[test]
+    fn hud_only_document_reload_preserves_motion_state() {
+        let mut twin = test_twin();
+        let doc_a: Document = serde_json::from_str(
+            r#"{
+                "motions": [{
+                    "id": "rollers",
+                    "select": { "family": "roller" },
+                    "motion": [{ "rotate": "y", "angle": { "signal": "belt/speed", "integrate": true, "scale": 10.0 } }]
+                }],
+                "panels": [{ "id": "a", "place": { "hud": "top-left" }, "rows": [] }]
+            }"#,
+        )
+        .unwrap();
+        twin.load_document(doc_a);
+        twin.world.motion_time = Some(12.5);
+
+        let doc_b: Document = serde_json::from_str(
+            r#"{
+                "motions": [{
+                    "id": "rollers",
+                    "select": { "family": "roller" },
+                    "motion": [{ "rotate": "y", "angle": { "signal": "belt/speed", "integrate": true, "scale": 10.0 } }]
+                }],
+                "panels": [{ "id": "b", "place": { "hud": "top-right" }, "rows": [] }]
+            }"#,
+        )
+        .unwrap();
+        twin.load_document(doc_b);
+        assert_eq!(twin.world.motion_time, Some(12.5));
+
+        let doc_c: Document = serde_json::from_str(r#"{ "motions": [] }"#).unwrap();
+        twin.load_document(doc_c);
+        assert_eq!(twin.world.motion_time, None);
     }
 }

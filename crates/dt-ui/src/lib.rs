@@ -202,6 +202,9 @@ pub struct Format {
     /// Seconds as `T-hh:mm:ss` / `T+hh:mm:ss`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub clock: bool,
+    /// Seconds since midnight as `HH:MM:SS`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub time_of_day: bool,
 }
 
 /// A value to show: fixed text, or a number that springs animate.
@@ -350,6 +353,8 @@ pub enum Kind {
     /// `path` comes back in `Hit::button`.
     Button {
         label: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        active: bool,
         path: Vec<usize>,
     },
     Divider,
@@ -536,6 +541,10 @@ impl Fonts {
         }
     }
 
+    pub(crate) fn register(&mut self, data: std::sync::Arc<Vec<u8>>) {
+        self.fonts.collection.register_fonts(Blob::new(data), None);
+    }
+
     pub(crate) fn text(&mut self, s: &str, size: f32, bold: bool, mono: bool) -> Text {
         let mut b = self.layouts.ranged_builder(&mut self.fonts, s, 1.0, true);
         b.push_default(StyleProperty::FontFamily(FontFamily::named(if mono {
@@ -630,6 +639,12 @@ impl Ui {
             self.scale = scale;
             self.panels.iter_mut().for_each(|p| p.dirty = true);
         }
+    }
+
+    /// Registers an additional fallback font (TTF/OTF bytes) for text shaping.
+    pub fn register_font(&mut self, data: std::sync::Arc<Vec<u8>>) {
+        self.fonts.register(data);
+        self.panels.iter_mut().for_each(|p| p.dirty = true);
     }
 
     /// Adds panel `key` or updates it; it repaints only when the content changed.
@@ -878,66 +893,95 @@ impl Ui {
     }
 
     /// Positions every panel for a camera with world-to-clip `view_proj` (reverse-Z) at `eye`,
-    /// on a target of `viewport` pixels. World panels behind the camera are not placed.
+    /// on a target of `viewport` pixels. World panels behind the camera or with offscreen anchors
+    /// are not placed; 2D world callouts pick a quadrant that avoids screen-docked HUD panels.
     pub fn place(&mut self, view_proj: Mat4, eye: Vec3, viewport: (u32, u32)) {
         let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
         self.viewport = (vw.max(1.0), vh.max(1.0));
         let off = OFFSET * self.scale;
+        let mut docked: Vec<[f32; 4]> = Vec::new();
         for p in &mut self.panels {
+            let Anchor::Screen(d) = p.anchor else {
+                continue;
+            };
             let (w, h) = (p.size.0 * self.scale, p.size.1 * self.scale);
             let surf = p.content.surface.as_ref().filter(|s| s.is_active());
-            let placed = match p.anchor {
-                Anchor::Screen(d) => {
-                    use Dock::*;
-                    let x = match d {
-                        TopLeft | Left | BottomLeft => off,
-                        Top | Center | Bottom => (vw - w) / 2.0,
-                        _ => vw - off - w,
-                    };
-                    let y = match d {
-                        TopLeft | Top | TopRight => off,
-                        Left | Center | Right => (vh - h) / 2.0,
-                        _ => vh - off - h,
-                    };
-                    Some(Placed {
-                        rect: [x, y, w, h],
-                        texture: [x, y, w, h],
-                        depth: None,
-                        surface: surf.map(|s| surface::screen_placement(s, (vw, vh))),
-                    })
-                }
-                Anchor::World(a) => {
-                    let anchor = Vec3::from(a);
-                    p.distance = (anchor - eye).length();
-                    if let Some(s) = surf
-                        && s.world_size.is_some()
-                    {
-                        surface::world_placement(s, view_proj, eye, anchor, (vw, vh), p.size, p.margin).map(
-                            |(bounds, sp)| Placed {
-                                rect: bounds,
-                                texture: bounds,
-                                depth: Some(1.0),
-                                surface: Some(sp),
-                            },
-                        )
-                    } else {
-                        place_world(view_proj, eye, anchor, (vw, vh), (w, h), off).map(|mut pl| {
-                            pl.surface = surf.map(|s| surface::screen_placement(s, (vw, vh)));
-                            pl
-                        })
-                    }
-                }
+            use Dock::*;
+            let x = match d {
+                TopLeft | Left | BottomLeft => off,
+                Top | Center | Bottom => (vw - w) / 2.0,
+                _ => vw - off - w,
             };
+            let y = match d {
+                TopLeft | Top | TopRight => off,
+                Left | Center | Right => (vh - h) / 2.0,
+                _ => vh - off - h,
+            };
+            let m = p.margin * self.scale;
+            let rect = [x, y, w, h];
+            let texture = [x - m, y - m, w + 2.0 * m, h + 2.0 * m];
+            let surface = surf.map(|s| surface::screen_placement(s, (vw, vh)));
+            let avoid = surface
+                .as_ref()
+                .and_then(|sp| surface::projected_bounds(sp, texture, (vw, vh)))
+                .unwrap_or(rect);
+            docked.push(avoid);
+            p.placed = Some(Placed {
+                rect,
+                texture,
+                depth: None,
+                surface,
+            });
+        }
+        // Place World3d surfaces before 2D callouts so callouts avoid both HUD panels and 3D boards.
+        for p in &mut self.panels {
+            let Anchor::World(a) = p.anchor else {
+                continue;
+            };
+            let Some(s) = p
+                .content
+                .surface
+                .as_ref()
+                .filter(|s| s.is_active() && s.world_size.is_some())
+            else {
+                continue;
+            };
+            let anchor = Vec3::from(a);
+            p.distance = (anchor - eye).length();
+            p.placed =
+                surface::world_placement(s, view_proj, eye, anchor, (vw, vh), p.size, p.margin).map(|(bounds, sp)| {
+                    docked.push(bounds);
+                    Placed {
+                        rect: bounds,
+                        texture: bounds,
+                        depth: Some(1.0),
+                        surface: Some(sp),
+                    }
+                });
+        }
+        for p in &mut self.panels {
+            let Anchor::World(a) = p.anchor else {
+                continue;
+            };
+            let surf = p.content.surface.as_ref().filter(|s| s.is_active());
+            if surf.is_some_and(|s| s.world_size.is_some()) {
+                continue;
+            }
+            let (w, h) = (p.size.0 * self.scale, p.size.1 * self.scale);
+            let anchor = Vec3::from(a);
+            p.distance = (anchor - eye).length();
+            let placed = place_world_avoiding(view_proj, eye, anchor, (vw, vh), (w, h), off, &docked).map(|mut pl| {
+                pl.surface = surf.map(|s| surface::screen_placement(s, (vw, vh)));
+                pl
+            });
             p.placed = placed.map(|mut pl| {
-                if !matches!(pl.surface.map(|s| s.mode), Some(SurfaceMode::World3d)) {
-                    let m = p.margin * self.scale * pl.rect[2] / w.max(1e-3);
-                    pl.texture = [
-                        pl.rect[0] - m,
-                        pl.rect[1] - m,
-                        pl.rect[2] + 2.0 * m,
-                        pl.rect[3] + 2.0 * m,
-                    ];
-                }
+                let m = p.margin * self.scale * pl.rect[2] / w.max(1e-3);
+                pl.texture = [
+                    pl.rect[0] - m,
+                    pl.rect[1] - m,
+                    pl.rect[2] + 2.0 * m,
+                    pl.rect[3] + 2.0 * m,
+                ];
                 pl
             });
         }
@@ -1046,6 +1090,26 @@ impl Ui {
                 .into_iter()
                 .map(|i| {
                     let p = &self.panels[i];
+                    let button_rects: Vec<serde_json::Value> = p
+                        .placed
+                        .map(|pl| {
+                            let k = pl.rect[2] / p.size.0.max(1e-3);
+                            p.buttons
+                                .iter()
+                                .map(|(path, b)| {
+                                    serde_json::json!({
+                                        "path": path,
+                                        "rect": [
+                                            pl.rect[0] + b[0] * k,
+                                            pl.rect[1] + b[1] * k,
+                                            pl.rect[0] + b[2] * k,
+                                            pl.rect[1] + b[3] * k,
+                                        ],
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     serde_json::json!({
                         "key": p.key,
                         "anchor": p.anchor,
@@ -1056,11 +1120,20 @@ impl Ui {
                         "title": p.content.title,
                         "body": p.content.body,
                         "buttons": p.buttons.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+                        "button_rects": button_rects,
                     })
                 })
                 .collect(),
         )
     }
+}
+
+fn overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
 }
 
 /// Places a `size` panel next to world point `anchor`: right of and above it, flipped to stay
@@ -1074,6 +1147,21 @@ pub fn place_world(
     size: (f32, f32),
     offset: f32,
 ) -> Option<Placed> {
+    place_world_avoiding(view_proj, eye, anchor, viewport, size, offset, &[])
+}
+
+/// Like `place_world`, preferring a quadrant around the projected anchor that stays on screen and
+/// avoids overlapping any rect in `docked`. Returns `None` when the anchor is behind the camera
+/// or projects outside the viewport.
+pub fn place_world_avoiding(
+    view_proj: Mat4,
+    eye: Vec3,
+    anchor: Vec3,
+    viewport: (f32, f32),
+    size: (f32, f32),
+    offset: f32,
+    docked: &[[f32; 4]],
+) -> Option<Placed> {
     let clip = view_proj * Vec4::from((anchor, 1.0));
     if clip.w <= 1e-3 {
         return None;
@@ -1081,18 +1169,36 @@ pub fn place_world(
     let (vw, vh) = viewport;
     let ax = (clip.x / clip.w + 1.0) * 0.5 * vw;
     let ay = (1.0 - clip.y / clip.w) * 0.5 * vh;
+    if ax < 0.0 || ax > vw || ay < 0.0 || ay > vh {
+        return None;
+    }
     let to_eye = eye - anchor;
     let dist = to_eye.length();
     let s = (FULL_SIZE_DISTANCE / dist.max(1e-3)).clamp(MIN_SCALE, 1.0);
     let (w, h, off) = (size.0 * s, size.1 * s, offset * s);
-    let mut x = ax + off;
-    if x + w > vw {
-        x = ax - off - w;
+    let candidates = [
+        (ax + off, ay - off - h),
+        (ax - off - w, ay - off - h),
+        (ax + off, ay + off),
+        (ax - off - w, ay + off),
+    ];
+    let max_x = (vw - w).max(0.0);
+    let max_y = (vh - h).max(0.0);
+    let mut best = (0.0f32, 0.0f32);
+    let mut best_score = (true, true, f32::INFINITY, f32::INFINITY);
+    for (cx, cy) in candidates {
+        let rx = cx.clamp(0.0, max_x);
+        let ry = cy.clamp(0.0, max_y);
+        let shift = (rx - cx).abs() + (ry - cy).abs();
+        let rect = [rx, ry, w, h];
+        let overlap: f32 = docked.iter().map(|&d| overlap_area(rect, d)).sum();
+        let score = (overlap > 0.0, shift > 0.0, overlap, shift);
+        if score < best_score {
+            best_score = score;
+            best = (rx, ry);
+        }
     }
-    let mut y = ay - off - h;
-    if y < 0.0 {
-        y = ay + off;
-    }
+    let (x, y) = best;
     let front = anchor + to_eye.normalize_or_zero() * (0.25 * dist).min(0.5);
     let fc = view_proj * Vec4::from((front, 1.0));
     Some(Placed {
@@ -1155,6 +1261,13 @@ mod tests {
         assert!(right.rect[0] + right.rect[2] <= 1600.0);
         // Behind the camera: not placed.
         assert!(place_world(vp, eye, Vec3::new(0.0, -20.0, 2.0), vpx, (200.0, 100.0), 16.0).is_none());
+        // Offscreen to the right: not placed.
+        assert!(place_world(vp, eye, Vec3::new(50.0, 0.0, 2.0), vpx, (200.0, 100.0), 16.0).is_none());
+        // Avoids a docked HUD panel occupying the default right-above quadrant.
+        let docked = [[800.0, 300.0, 260.0, 160.0]];
+        let avoided =
+            place_world_avoiding(vp, eye, Vec3::new(0.0, 0.0, 2.0), vpx, (200.0, 100.0), 16.0, &docked).unwrap();
+        assert_eq!(overlap_area(avoided.rect, docked[0]), 0.0);
     }
 
     #[test]
@@ -1254,6 +1367,7 @@ mod tests {
                 field("A", 1.0),
                 Node::new(Kind::Button {
                     label: "Ack".into(),
+                    active: true,
                     path: vec![0, 1],
                 }),
             ],
@@ -1267,16 +1381,37 @@ mod tests {
 
     #[test]
     fn numbers_take_digits_from_the_target_and_clocks_count_mission_time() {
-        let f = |unit: &str, digits: Option<u8>, clock: bool| Format {
+        let f = |unit: &str, digits: Option<u8>, clock: bool, time_of_day: bool| Format {
             unit: unit.into(),
             digits,
             clock,
+            time_of_day,
         };
-        assert_eq!(widgets::format_number(12.34, 12.0, &f("", None, false)), "12");
-        assert_eq!(widgets::format_number(12.34, 12.5, &f("km", None, false)), "12.3 km");
-        assert_eq!(widgets::format_number(1.0, 1.0, &f("g", Some(2), false)), "1.00 g");
-        assert_eq!(widgets::format_number(-12.7, 0.0, &f("", None, true)), "T-00:00:12");
-        assert_eq!(widgets::format_number(3725.0, 0.0, &f("", None, true)), "T+01:02:05");
+        assert_eq!(widgets::format_number(12.34, 12.0, &f("", None, false, false)), "12");
+        assert_eq!(
+            widgets::format_number(12.34, 12.5, &f("km", None, false, false)),
+            "12.3 km"
+        );
+        assert_eq!(
+            widgets::format_number(1.0, 1.0, &f("g", Some(2), false, false)),
+            "1.00 g"
+        );
+        assert_eq!(
+            widgets::format_number(-12.7, 0.0, &f("", None, true, false)),
+            "T-00:00:12"
+        );
+        assert_eq!(
+            widgets::format_number(3725.0, 0.0, &f("", None, true, false)),
+            "T+01:02:05"
+        );
+        assert_eq!(
+            widgets::format_number(86_400.0 + 3725.0, 0.0, &f("", None, false, true)),
+            "01:02:05"
+        );
+        assert_eq!(
+            widgets::format_number(-60.0, 0.0, &f("", None, false, true)),
+            "23:59:00"
+        );
     }
 
     #[test]
@@ -1313,6 +1448,7 @@ mod tests {
         let btn = |label: &str, path: Vec<usize>| {
             Node::new(Kind::Button {
                 label: label.into(),
+                active: false,
                 path,
             })
         };

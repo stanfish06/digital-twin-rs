@@ -28,6 +28,7 @@ pub struct Options {
     pub env_intensity: Option<f32>,
     pub env_yaw: Option<f32>,
     pub exposure: Option<f32>,
+    pub cosmic_background: Option<bool>,
 }
 
 impl Options {
@@ -47,6 +48,7 @@ impl Options {
             env_intensity: self.env_intensity.unwrap_or(d.env_intensity),
             env_yaw: self.env_yaw.unwrap_or(d.env_yaw),
             exposure: self.exposure.unwrap_or(d.exposure),
+            cosmic_background: self.cosmic_background.unwrap_or(d.cosmic_background),
         }
     }
 }

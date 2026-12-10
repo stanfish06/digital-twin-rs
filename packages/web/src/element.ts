@@ -12,8 +12,20 @@ import {
   decodeViews,
 } from "./schema.js";
 
-/** Attributes read when the viewer starts; changing `scene`, `runtime` or `wasm` restarts it. */
-const RESTART = ["scene", "runtime", "wasm", "hdr"] as const;
+/** Attributes read when the viewer starts; changing one restarts it. */
+const RESTART = [
+  "scene",
+  "runtime",
+  "wasm",
+  "hdr",
+  "exposure",
+  "cosmic-background",
+  "sun-elevation",
+  "sun-azimuth",
+  "sun",
+  "env-intensity",
+  "env-yaw",
+] as const;
 
 /** One wasm module per page and URL. */
 const modules = new Map<string, Promise<unknown>>();
@@ -59,7 +71,20 @@ export type TwinEventMap = {
  * Calls made before the viewer is ready are queued and run in order once it is.
  */
 export class DigitalTwinElement extends HTMLElement {
-  static observedAttributes = ["scene", "runtime", "wasm", "hdr", "view", "exposure"];
+  static observedAttributes = [
+    "scene",
+    "runtime",
+    "wasm",
+    "hdr",
+    "view",
+    "exposure",
+    "cosmic-background",
+    "sun-elevation",
+    "sun-azimuth",
+    "sun",
+    "env-intensity",
+    "env-yaw",
+  ];
 
   readonly canvas: HTMLCanvasElement;
   #viewer: Viewer | null = null;
@@ -260,12 +285,24 @@ export class DigitalTwinElement extends HTMLElement {
         loadModule(this.getAttribute("wasm") ?? undefined),
       ]);
       if (generation !== this.#generation) return;
-      const exposure = this.getAttribute("exposure");
+      const num = (name: string): number | undefined => {
+        const raw = this.getAttribute(name);
+        if (raw === null || raw.trim() === "") return undefined;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : undefined;
+      };
+      const cosmicAttr = this.getAttribute("cosmic-background");
       const options = {
         view: this.getAttribute("view") ?? undefined,
         runtime: this.getAttribute("runtime") ?? undefined,
         source: this.id ? `digital-twin#${this.id}` : undefined,
-        exposure: exposure ? Number(exposure) : undefined,
+        exposure: num("exposure"),
+        cosmicBackground: cosmicAttr !== null ? cosmicAttr !== "false" : undefined,
+        sunElevation: num("sun-elevation"),
+        sunAzimuth: num("sun-azimuth"),
+        sun: num("sun"),
+        envIntensity: num("env-intensity"),
+        envYaw: num("env-yaw"),
       };
       const viewer = await Viewer.create(this.canvas, bytes, JSON.stringify(options), hdr);
       if (generation !== this.#generation) {

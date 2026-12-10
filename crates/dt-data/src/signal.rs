@@ -191,6 +191,11 @@ impl History {
         self.rings.contains_key(&id)
     }
 
+    /// Keeps only tracked rings for which `keep` returns true.
+    pub fn retain(&mut self, mut keep: impl FnMut(SignalId) -> bool) {
+        self.rings.retain(|&id, _| keep(id));
+    }
+
     /// Appends samples of tracked signals; a sample older than the newest kept one is dropped.
     pub fn record(&mut self, samples: &[Sample]) {
         for s in samples {
@@ -233,6 +238,12 @@ mod tests {
         assert_eq!(h.since(1, 30).count(), 2);
         assert_eq!(h.latest(1), Some(40));
         assert_eq!(h.since(2, 0).count(), 0);
+        h.track(3, 2);
+        h.record(&[s(3, 50, 7.0)]);
+        h.retain(|id| id == 3);
+        assert!(!h.is_tracked(1));
+        assert!(h.is_tracked(3));
+        assert_eq!(h.latest(3), Some(50));
     }
 
     fn s(id: SignalId, t: i64, v: f64) -> Sample {

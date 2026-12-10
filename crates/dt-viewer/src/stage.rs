@@ -41,6 +41,8 @@ pub struct Sky {
     /// Environment rotation about Z in degrees.
     pub env_yaw: f32,
     pub exposure: f32,
+    /// Render the dark procedural cosmic sky behind the scene while keeping full PBR lighting.
+    pub cosmic_background: bool,
 }
 
 impl Default for Sky {
@@ -52,6 +54,7 @@ impl Default for Sky {
             env_intensity: 1.0,
             env_yaw: 0.0,
             exposure: 0.5,
+            cosmic_background: false,
         }
     }
 }
@@ -64,6 +67,7 @@ impl Sky {
             sun_illuminance: Vec3::new(6.0, 5.7, 5.2) * self.sun,
             env_intensity: self.env_intensity,
             background_intensity: self.env_intensity,
+            cosmic_background: self.cosmic_background,
             exposure: self.exposure,
             ..Default::default()
         }
@@ -313,6 +317,12 @@ impl Stage {
     /// Device pixels per CSS or logical pixel.
     pub fn set_scale(&mut self, scale: f32) {
         self.ui.set_scale(scale);
+    }
+
+    /// Registers an additional fallback font (TTF/OTF bytes) for HUD text shaping.
+    pub fn register_font(&mut self, data: std::sync::Arc<Vec<u8>>) {
+        self.ui.register_font(data);
+        self.dirty = true;
     }
 
     /// Moves the camera to a named view; false when there is none.

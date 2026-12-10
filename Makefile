@@ -95,7 +95,9 @@ DOCUMENT ?= crates/dt-runtime/documents/factory.json
 DENO := $(RUN) deno run --allow-net
 CHECK_PANELS := $(RUN) deno run --allow-read scripts/check-panels.ts
 CHECK_HUD := $(RUN) deno run --allow-read scripts/check-hud.ts
+CHECK_SCIFI := $(RUN) deno run --allow-read scripts/check-scifi.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
+SCIFI := crates/dt-runtime/documents/scifi.json
 # The live checks: the closeup with a click, then the aisle with the AGVs; timed frames fill charts.
 LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 60 --connect $(STREAM) --pick $(PICK)
 LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
@@ -105,6 +107,10 @@ CHECK_MOTION := $(RUN) deno run --allow-read scripts/check-motion.ts
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
 HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 240 --connect $(STREAM)
+# The sci-fi command deck: curved cockpit HUD, 3D holographic boards, glowing floor brackets, cosmic sky.
+SCIFI_GEN = --mode scifi --hz 30 --seconds 60
+SCIFI_VIEWS ?= closeup,aisle,mezzanine,overview
+SCIFI_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --cosmic-background --views $(SCIFI_VIEWS) --frames 120 --connect $(STREAM)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
 
@@ -195,6 +201,40 @@ hud-check-web: web-viewer ## hud-check with the viewer in Chromium (shots/hud-we
 	sleep 2; \
 	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(HUD_ARGS) --shots hud-web $(ARGS)"; \
 	$(CHECK_HUD) shots/hud-web
+
+.PHONY: scifi-check
+scifi-check: ## Sci-fi command deck run: runtime with documents/scifi.json, scifi signals at 30 Hz, 120 timed native frames per view with cosmic sky (shots/scifi-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/scifi-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCIFI) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(SCIFI_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(SCIFI_ARGS) --shots shots/scifi-native $(ARGS); \
+	$(CHECK_SCIFI) shots/scifi-native --views $(SCIFI_VIEWS)
+
+.PHONY: scifi-check-web
+scifi-check-web: web-viewer ## scifi-check with the viewer in Chromium (shots/scifi-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/scifi-web
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCIFI) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(SCIFI_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(SCIFI_ARGS) --shots scifi-web $(ARGS)"; \
+	$(CHECK_SCIFI) shots/scifi-web --views $(SCIFI_VIEWS)
+
+.PHONY: scifi-viewer
+scifi-viewer: ## Interactive sci-fi command deck: starts runtime, signal-gen and native viewer with cosmic sky
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCIFI) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode scifi --hz 30 > /dev/null & gen=$$!; \
+	sleep 1; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --cosmic-background --connect $(STREAM) $(ARGS)
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000

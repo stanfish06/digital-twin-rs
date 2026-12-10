@@ -1,0 +1,1242 @@
+{
+  "theme": {
+    "background": [
+      "#061622EB",
+      "#092130DF",
+      "#05121CD4"
+    ],
+    "border": "#65E6ED5E",
+    "accent": "#65E6ED",
+    "text": "#F0F7FB",
+    "label": "#8BB8CC",
+    "radius": 6,
+    "padding": 12,
+    "gap": 8,
+    "blur": 14,
+    "glow": 7,
+    "glow_strength": 0.42,
+    "spring": 0.25,
+    "fade": 0.3,
+    "mono": true
+  },
+  "bindings": [
+    {
+      "id": "motor-temp",
+      "select": {
+        "family": "motor"
+      },
+      "source": "line/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [60, "#43E8C6"],
+          [80, "#F5B841"]
+        ],
+        "else": "#FF4D5E"
+      },
+      "target": "color",
+      "opacity": 0.85
+    },
+    {
+      "id": "cabinet-alarm",
+      "select": {
+        "family": "cabinet"
+      },
+      "source": "line/cabinet/{n}/alarm",
+      "target": "highlight"
+    },
+    {
+      "id": "cabinet-ack",
+      "select": {
+        "family": "cabinet"
+      },
+      "source": "local/cabinet/{n}/ack",
+      "map": {
+        "thresholds": [
+          [0.5, "#00000000"]
+        ],
+        "else": "#65E6ED"
+      },
+      "target": "color",
+      "opacity": 0.6
+    },
+    {
+      "id": "cabinet-alarm-outline",
+      "select": {
+        "family": "cabinet"
+      },
+      "source": "line/cabinet/{n}/alarm",
+      "map": {
+        "thresholds": [
+          [0.5, "#00000000"]
+        ],
+        "else": "#FF4D5E"
+      },
+      "target": "outline"
+    },
+    {
+      "id": "motor-hot-outline",
+      "select": {
+        "family": "motor"
+      },
+      "source": "line/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [84, "#00000000"]
+        ],
+        "else": "#F5B841"
+      },
+      "target": "outline"
+    }
+  ],
+  "panels": [
+    {
+      "id": "command-deck",
+      "place": {
+        "hud": "bottom"
+      },
+      "style": {
+        "shape": {
+          "arch": {
+            "rise": 34,
+            "edge": "top",
+            "shoulder": 0.17
+          }
+        },
+        "border": "#65E6ED75",
+        "padding": 14
+      },
+      "surface": {
+        "bend": 14,
+        "pitch": -7,
+        "fov": 46,
+        "segments": [32, 8]
+      },
+      "body": {
+        "stack": [
+          {
+            "vector": [
+              {
+                "d": "M 18 32 L 18 14 L 46 14 M 942 32 L 942 14 L 914 14 M 18 110 L 18 128 L 46 128 M 942 110 L 942 128 L 914 128",
+                "stroke": "#65E6ED55",
+                "stroke_width": 1.2
+              },
+              {
+                "d": "M 248 20 L 385 6 L 575 6 L 712 20",
+                "stroke": "#65E6ED38",
+                "stroke_width": 1.0
+              },
+              {
+                "d": "M 268 128 L 692 128",
+                "stroke": "#65E6ED30",
+                "stroke_width": 1.0
+              }
+            ],
+            "view_box": [0, 0, 960, 138],
+            "width": 940,
+            "height": 138
+          },
+          {
+            "arc": [
+              {
+                "row": [
+                  {
+                    "gauge": "line/belt/speed",
+                    "label": "BELT VEL",
+                    "unit": "m/s",
+                    "min": 0,
+                    "max": 1.5,
+                    "digits": 2,
+                    "width": 112
+                  },
+                  {
+                    "gauge": "plant/oee",
+                    "label": "PLANT OEE",
+                    "unit": "%",
+                    "min": 0,
+                    "max": 100,
+                    "digits": 1,
+                    "colors": {
+                      "thresholds": [
+                        [70, "#FF4D5E"],
+                        [85, "#F5B841"]
+                      ],
+                      "else": "#43E8C6"
+                    },
+                    "width": 112
+                  }
+                ],
+                "gap": 10
+              },
+              {
+                "column": [
+                  {
+                    "text": "SECTOR 04 // COMMAND DECK",
+                    "size": "small",
+                    "color": "#65E6ED"
+                  },
+                  {
+                    "readout": "plant/clock",
+                    "format": "time_of_day",
+                    "size": "huge",
+                    "align": "center"
+                  },
+                  {
+                    "timeline": "plant/shift/clock",
+                    "curve": 16,
+                    "events": [
+                      [0, "Shift"],
+                      [120, "Calib"],
+                      [240, "Batch A"],
+                      [360, "QA Scan"],
+                      [480, "Batch B"],
+                      [600, "Handoff"]
+                    ],
+                    "width": 410
+                  },
+                  {
+                    "row": [
+                      {
+                        "button": "TELEMETRY",
+                        "active": true,
+                        "do": [
+                          {
+                            "toggle": "local/mode/telemetry"
+                          }
+                        ]
+                      },
+                      {
+                        "button": "THERMAL",
+                        "active": false,
+                        "do": [
+                          {
+                            "toggle": "local/mode/thermal"
+                          }
+                        ]
+                      },
+                      {
+                        "button": "FLOW",
+                        "active": false,
+                        "do": [
+                          {
+                            "toggle": "local/mode/flow"
+                          }
+                        ]
+                      }
+                    ],
+                    "gap": 8,
+                    "justify": "center"
+                  }
+                ],
+                "gap": 4,
+                "align": "center",
+                "grow": 1
+              },
+              {
+                "row": [
+                  {
+                    "gauge": "plant/power_kw",
+                    "label": "GRID LOAD",
+                    "unit": "kW",
+                    "min": 150,
+                    "max": 500,
+                    "digits": 0,
+                    "colors": {
+                      "thresholds": [
+                        [360, "#65E6ED"],
+                        [430, "#F5B841"]
+                      ],
+                      "else": "#FF4D5E"
+                    },
+                    "width": 112
+                  },
+                  {
+                    "gauge": "plant/core_temp",
+                    "label": "CORE TEMP",
+                    "unit": "°C",
+                    "min": 20,
+                    "max": 100,
+                    "digits": 1,
+                    "colors": {
+                      "thresholds": [
+                        [65, "#43E8C6"],
+                        [80, "#F5B841"]
+                      ],
+                      "else": "#FF4D5E"
+                    },
+                    "width": 112
+                  }
+                ],
+                "gap": 10
+              }
+            ],
+            "curve": 14,
+            "gap": 18,
+            "align": "end"
+          }
+        ]
+      }
+    },
+    {
+      "id": "telemetry-deck",
+      "place": {
+        "hud": "top-left"
+      },
+      "title": "SECTOR 04 TELEMETRY",
+      "style": {
+        "shape": {
+          "chamfer": {
+            "corners": [6, 20, 6, 18]
+          }
+        }
+      },
+      "surface": {
+        "yaw": 12,
+        "bend": 6
+      },
+      "body": {
+        "column": [
+          {
+            "chart": [
+              {
+                "signal": "plant/core_temp",
+                "color": "#65E6ED",
+                "label": "Core"
+              },
+              {
+                "signal": "plant/cell/2/temp",
+                "color": "#F5B841",
+                "label": "Cell 02"
+              }
+            ],
+            "label": "Thermal Envelope",
+            "unit": "°C",
+            "window": 60,
+            "min": 20,
+            "max": 100,
+            "fill": true,
+            "height": 82,
+            "width": 296
+          },
+          {
+            "chart": [
+              {
+                "signal": "plant/throughput",
+                "color": "#43E8C6",
+                "label": "Units/min"
+              }
+            ],
+            "label": "Line Throughput",
+            "unit": "u/m",
+            "window": 60,
+            "min": 80,
+            "max": 160,
+            "fill": true,
+            "height": 68,
+            "width": 296
+          },
+          {
+            "grid": [
+              {
+                "readout": "plant/throughput",
+                "label": "OUTPUT RATE",
+                "unit": "u/m",
+                "digits": 1,
+                "size": "medium"
+              },
+              {
+                "readout": "plant/oee",
+                "label": "EFFICIENCY",
+                "unit": "%",
+                "digits": 1,
+                "size": "medium",
+                "colors": {
+                  "thresholds": [
+                    [70, "#FF4D5E"],
+                    [85, "#F5B841"]
+                  ],
+                  "else": "#43E8C6"
+                }
+              }
+            ],
+            "columns": 2,
+            "gap": 10
+          }
+        ],
+        "gap": 8
+      }
+    },
+    {
+      "id": "ops-deck",
+      "place": {
+        "hud": "top-right"
+      },
+      "title": "OPERATIONS // ALERTS",
+      "style": {
+        "shape": {
+          "chamfer": {
+            "corners": [20, 6, 18, 6]
+          }
+        }
+      },
+      "surface": {
+        "yaw": -12,
+        "bend": 6
+      },
+      "body": {
+        "row": [
+          {
+            "column": [
+              {
+                "status": "plant/status",
+                "label": "Line 04",
+                "states": [
+                  [0, "Nominal"],
+                  [1, "Caution"],
+                  [2, "Alert"]
+                ],
+                "colors": {
+                  "thresholds": [
+                    [0.5, "#43E8C6"],
+                    [1.5, "#F5B841"]
+                  ],
+                  "else": "#FF4D5E"
+                }
+              },
+              {
+                "status": "plant/robotics_status",
+                "label": "Robotics",
+                "states": [
+                  [0, "Hold"],
+                  [1, "Synced"]
+                ],
+                "colors": {
+                  "thresholds": [
+                    [0.5, "#F5B841"]
+                  ],
+                  "else": "#43E8C6"
+                }
+              },
+              {
+                "status": "plant/agv_status",
+                "label": "AGV Fleet",
+                "states": [
+                  [0, "Idle"],
+                  [1, "Autonomous"],
+                  [2, "Yielding"]
+                ],
+                "colors": {
+                  "thresholds": [
+                    [1.5, "#65E6ED"]
+                  ],
+                  "else": "#F5B841"
+                }
+              },
+              {
+                "divider": true
+              },
+              {
+                "label": "Hot Motors >80°C",
+                "count": "line/motor/*/temp",
+                "above": 80,
+                "colors": {
+                  "thresholds": [
+                    [0.5, "#43E8C6"]
+                  ],
+                  "else": "#FF4D5E"
+                }
+              },
+              {
+                "label": "Active Alarms",
+                "count": "line/cabinet/*/alarm",
+                "above": 0.5,
+                "colors": {
+                  "thresholds": [
+                    [0.5, "#43E8C6"]
+                  ],
+                  "else": "#FF4D5E"
+                }
+              },
+              {
+                "label": "Open Doors",
+                "count": "line/cabinet/*/door",
+                "above": 0.5
+              },
+              {
+                "divider": true
+              },
+              {
+                "bar": "agv/0/battery",
+                "label": "AGV-01 Cell",
+                "unit": "%",
+                "digits": 0,
+                "min": 0,
+                "max": 100,
+                "colors": {
+                  "thresholds": [
+                    [25, "#FF4D5E"],
+                    [50, "#F5B841"]
+                  ],
+                  "else": "#43E8C6"
+                }
+              },
+              {
+                "bar": "agv/1/battery",
+                "label": "AGV-02 Cell",
+                "unit": "%",
+                "digits": 0,
+                "min": 0,
+                "max": 100,
+                "colors": {
+                  "thresholds": [
+                    [25, "#FF4D5E"],
+                    [50, "#F5B841"]
+                  ],
+                  "else": "#43E8C6"
+                }
+              }
+            ],
+            "width": 216,
+            "gap": 6
+          },
+          {
+            "tape": "plant/power_kw",
+            "label": "PWR",
+            "unit": "kW",
+            "span": 120,
+            "step": 20,
+            "digits": 0
+          }
+        ],
+        "gap": 12
+      }
+    },
+    {
+      "id": "holo-cell-02",
+      "at": [100.0, 58.8, 2.95],
+      "title": "CELL 02 // HOLOGRAM",
+      "style": {
+        "background": [
+          "#061D2EE0",
+          "#04131FCC"
+        ],
+        "border": "#65E6ED96",
+        "glow": 8,
+        "glow_strength": 0.5,
+        "padding": 10,
+        "shape": {
+          "chamfer": {
+            "corners": [14, 4, 14, 4]
+          }
+        }
+      },
+      "surface": {
+        "bend": 14,
+        "world_size": [2.25, 0.96],
+        "rotation": [-28, 0, 0]
+      },
+      "body": {
+        "row": [
+          {
+            "gauge": "plant/cell/2/temp",
+            "label": "SPINDLE",
+            "unit": "°C",
+            "min": 20,
+            "max": 100,
+            "digits": 1,
+            "colors": {
+              "thresholds": [
+                [65, "#43E8C6"],
+                [80, "#F5B841"]
+              ],
+              "else": "#FF4D5E"
+            },
+            "width": 98
+          },
+          {
+            "column": [
+              {
+                "status": "plant/status",
+                "label": "Status",
+                "states": [
+                  [0, "Online"],
+                  [1, "Warm"],
+                  [2, "Fault"]
+                ],
+                "colors": {
+                  "thresholds": [
+                    [0.5, "#43E8C6"],
+                    [1.5, "#F5B841"]
+                  ],
+                  "else": "#FF4D5E"
+                }
+              },
+              {
+                "bar": "plant/cell/2/load",
+                "label": "Torque Load",
+                "unit": "%",
+                "digits": 0,
+                "min": 0,
+                "max": 100,
+                "colors": {
+                  "thresholds": [
+                    [70, "#65E6ED"],
+                    [88, "#F5B841"]
+                  ],
+                  "else": "#FF4D5E"
+                }
+              },
+              {
+                "label": "Belt Sync",
+                "signal": "line/belt/speed",
+                "unit": "m/s",
+                "digits": 2
+              }
+            ],
+            "width": 168,
+            "gap": 6
+          }
+        ],
+        "gap": 10,
+        "align": "center"
+      }
+    },
+    {
+      "id": "holo-line-gantry",
+      "at": [89.0, 52.7, 3.25],
+      "title": "LINE 04 // OVERHEAD GANTRY",
+      "style": {
+        "background": [
+          "#061D2EE0",
+          "#04131FCC"
+        ],
+        "border": "#65E6ED90",
+        "glow": 8,
+        "glow_strength": 0.48,
+        "padding": 12,
+        "shape": {
+          "chamfer": {
+            "corners": [16, 16, 4, 4]
+          }
+        }
+      },
+      "surface": {
+        "bend": 14,
+        "world_size": [3.2, 1.15],
+        "rotation": [-90, 0, 0]
+      },
+      "body": {
+        "row": [
+          {
+            "readout": "plant/throughput",
+            "label": "FLOW RATE",
+            "unit": "u/m",
+            "digits": 1,
+            "size": "medium",
+            "width": 112
+          },
+          {
+            "readout": "plant/oee",
+            "label": "LINE OEE",
+            "unit": "%",
+            "digits": 1,
+            "size": "medium",
+            "width": 96,
+            "colors": {
+              "thresholds": [
+                [75, "#F5B841"]
+              ],
+              "else": "#43E8C6"
+            }
+          },
+          {
+            "readout": "line/belt/speed",
+            "label": "BELT VEL",
+            "unit": "m/s",
+            "digits": 2,
+            "size": "medium",
+            "width": 112
+          }
+        ],
+        "gap": 14,
+        "align": "center"
+      }
+    },
+    {
+      "id": "agv-0",
+      "at": ["agv/0/x", "agv/0/y", 1.35],
+      "title": "AGV-01",
+      "style": {
+        "padding": 8,
+        "glow": 4,
+        "background": [
+          "#061724E0",
+          "#05111AC8"
+        ],
+        "shape": {
+          "chamfer": {
+            "corners": [10, 4, 10, 4]
+          }
+        }
+      },
+      "rows": [
+        {
+          "status": "agv/0/state",
+          "label": "State",
+          "states": [
+            [0, "Idle"],
+            [1, "Active"],
+            [2, "Blocked"]
+          ],
+          "colors": {
+            "thresholds": [
+              [1.5, "#43E8C6"]
+            ],
+            "else": "#FF4D5E"
+          }
+        },
+        {
+          "label": "Vel",
+          "signal": "agv/0/speed",
+          "unit": "m/s",
+          "digits": 1
+        },
+        {
+          "bar": "agv/0/battery",
+          "label": "Cell",
+          "unit": "%",
+          "digits": 0,
+          "min": 0,
+          "max": 100,
+          "colors": {
+            "thresholds": [
+              [25, "#FF4D5E"],
+              [50, "#F5B841"]
+            ],
+            "else": "#43E8C6"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agv-1",
+      "at": ["agv/1/x", "agv/1/y", 1.35],
+      "title": "AGV-02",
+      "style": {
+        "padding": 8,
+        "glow": 4,
+        "background": [
+          "#061724E0",
+          "#05111AC8"
+        ],
+        "shape": {
+          "chamfer": {
+            "corners": [10, 4, 10, 4]
+          }
+        }
+      },
+      "rows": [
+        {
+          "status": "agv/1/state",
+          "label": "State",
+          "states": [
+            [0, "Idle"],
+            [1, "Active"],
+            [2, "Blocked"]
+          ],
+          "colors": {
+            "thresholds": [
+              [1.5, "#43E8C6"]
+            ],
+            "else": "#FF4D5E"
+          }
+        },
+        {
+          "label": "Vel",
+          "signal": "agv/1/speed",
+          "unit": "m/s",
+          "digits": 1
+        },
+        {
+          "bar": "agv/1/battery",
+          "label": "Cell",
+          "unit": "%",
+          "digits": 0,
+          "min": 0,
+          "max": 100,
+          "colors": {
+            "thresholds": [
+              [25, "#FF4D5E"],
+              [50, "#F5B841"]
+            ],
+            "else": "#43E8C6"
+          }
+        }
+      ]
+    },
+    {
+      "id": "motor-info",
+      "title": "MOTOR UNIT {n}",
+      "style": {
+        "shape": {
+          "chamfer": {
+            "corners": [12, 4, 12, 4]
+          }
+        }
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/{n}/temp",
+                "label": "TEMP",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [60, "#43E8C6"],
+                    [80, "#F5B841"]
+                  ],
+                  "else": "#FF4D5E"
+                },
+                "width": 112
+              },
+              {
+                "chart": [
+                  {
+                    "signal": "line/motor/{n}/temp",
+                    "color": "#65E6ED"
+                  }
+                ],
+                "label": "Thermal History",
+                "unit": "°C",
+                "window": 60,
+                "min": 20,
+                "max": 100,
+                "fill": true,
+                "width": 200,
+                "grow": 1
+              }
+            ],
+            "gap": 10
+          },
+          {
+            "label": "Part ID",
+            "text": "{part}"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cabinet-info",
+      "title": "CONTROL CABINET {n}",
+      "style": {
+        "shape": {
+          "chamfer": {
+            "corners": [12, 4, 12, 4]
+          }
+        }
+      },
+      "rows": [
+        {
+          "status": "line/cabinet/{n}/door",
+          "label": "Door",
+          "states": [
+            [0, "Sealed"],
+            [1, "Open"]
+          ],
+          "colors": {
+            "thresholds": [
+              [0.5, "#43E8C6"]
+            ],
+            "else": "#F5B841"
+          }
+        },
+        {
+          "status": "line/cabinet/{n}/alarm",
+          "label": "Alarm",
+          "states": [
+            [0, "Nominal"],
+            [1, "Triggered"]
+          ],
+          "colors": {
+            "thresholds": [
+              [0.5, "#43E8C6"]
+            ],
+            "else": "#FF4D5E"
+          }
+        },
+        {
+          "button": "ACKNOWLEDGE",
+          "active": true,
+          "do": [
+            {
+              "toggle": "local/cabinet/{n}/ack"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "motor"
+      },
+      "do": [
+        {
+          "open": "motor-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "cabinet"
+      },
+      "do": [
+        {
+          "open": "cabinet-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
+    }
+  ],
+  "motions": [
+    {
+      "id": "rollers",
+      "select": {
+        "family": "roller"
+      },
+      "motion": [
+        {
+          "rotate": "y",
+          "angle": {
+            "signal": "line/belt/speed",
+            "integrate": true,
+            "scale": 1763
+          }
+        }
+      ]
+    },
+    {
+      "id": "robot-base",
+      "select": {
+        "family": "robotbase"
+      },
+      "motion": [
+        {
+          "rotate": "z",
+          "angle": {
+            "signal": "robot/{n}/j0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robot-joints",
+      "select": {
+        "family": "robot"
+      },
+      "motion": [
+        {
+          "rotate": "y",
+          "angle": {
+            "signal": "robot/{root.n}/j{depth}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "cabinet-doors",
+      "select": {
+        "family": "door"
+      },
+      "smooth": 0.6,
+      "motion": [
+        {
+          "rotate": "z",
+          "angle": {
+            "signal": "line/cabinet/{parent.n}/door",
+            "scale": -100
+          }
+        }
+      ]
+    }
+  ],
+  "scene": [
+    {
+      "path": [
+        [76.5, 56.0, 0.97],
+        [135.5, 56.0, 0.97]
+      ],
+      "color": "#65E6ED",
+      "width": 0.08,
+      "glow": 0.65,
+      "dash": 0.6,
+      "speed": "line/belt/speed",
+      "intensity": 1.8
+    },
+    {
+      "path": [
+        [98.1, 58.05, 0.03],
+        [98.1, 57.3, 0.03],
+        [98.85, 57.3, 0.03]
+      ],
+      "color": "#65E6ED",
+      "width": 0.048,
+      "glow": 0.45,
+      "flat": true,
+      "intensity": 1.8
+    },
+    {
+      "path": [
+        [101.15, 57.3, 0.03],
+        [101.9, 57.3, 0.03],
+        [101.9, 58.05, 0.03]
+      ],
+      "color": "#65E6ED",
+      "width": 0.048,
+      "glow": 0.45,
+      "flat": true,
+      "intensity": 1.8
+    },
+    {
+      "path": [
+        [101.9, 59.55, 0.03],
+        [101.9, 60.3, 0.03],
+        [101.15, 60.3, 0.03]
+      ],
+      "color": "#65E6ED",
+      "width": 0.048,
+      "glow": 0.45,
+      "flat": true,
+      "intensity": 1.8
+    },
+    {
+      "path": [
+        [98.85, 60.3, 0.03],
+        [98.1, 60.3, 0.03],
+        [98.1, 59.55, 0.03]
+      ],
+      "color": "#65E6ED",
+      "width": 0.048,
+      "glow": 0.45,
+      "flat": true,
+      "intensity": 1.8
+    },
+    {
+      "path": [
+        [96.7, 53.15, 0.03],
+        [96.7, 52.5, 0.03],
+        [97.35, 52.5, 0.03]
+      ],
+      "color": "#43E8C6",
+      "width": 0.038,
+      "glow": 0.4,
+      "flat": true,
+      "intensity": 1.5
+    },
+    {
+      "path": [
+        [98.65, 52.5, 0.03],
+        [99.3, 52.5, 0.03],
+        [99.3, 53.15, 0.03]
+      ],
+      "color": "#43E8C6",
+      "width": 0.038,
+      "glow": 0.4,
+      "flat": true,
+      "intensity": 1.5
+    },
+    {
+      "path": [
+        [99.3, 54.45, 0.03],
+        [99.3, 55.1, 0.03],
+        [98.65, 55.1, 0.03]
+      ],
+      "color": "#43E8C6",
+      "width": 0.038,
+      "glow": 0.4,
+      "flat": true,
+      "intensity": 1.5
+    },
+    {
+      "path": [
+        [97.35, 55.1, 0.03],
+        [96.7, 55.1, 0.03],
+        [96.7, 54.45, 0.03]
+      ],
+      "color": "#43E8C6",
+      "width": 0.038,
+      "glow": 0.4,
+      "flat": true,
+      "intensity": 1.5
+    },
+    {
+      "path": [
+        [100.0, 58.8, 2.08],
+        [100.0, 58.8, 2.46]
+      ],
+      "color": "#65E6ED",
+      "width": 0.018,
+      "glow": 0.55,
+      "flat": false,
+      "intensity": 2.0
+    },
+    {
+      "path": [
+        [89.0, 55.3, 1.05],
+        [89.0, 54.0, 2.25],
+        [89.0, 52.7, 2.68]
+      ],
+      "color": "#65E6ED",
+      "width": 0.02,
+      "glow": 0.5,
+      "flat": false,
+      "intensity": 1.8
+    },
+    {
+      "path": [
+        ["agv/0/x", "agv/0/y", 0.05],
+        ["agv/0/x", "agv/0/y", 1.25]
+      ],
+      "color": "#65E6ED",
+      "width": 0.016,
+      "glow": 0.45,
+      "flat": false,
+      "intensity": 1.5
+    },
+    {
+      "path": [
+        ["agv/1/x", "agv/1/y", 0.05],
+        ["agv/1/x", "agv/1/y", 1.25]
+      ],
+      "color": "#65E6ED",
+      "width": 0.016,
+      "glow": 0.45,
+      "flat": false,
+      "intensity": 1.5
+    },
+    {
+      "path": [
+        ["agv/0/x", "agv/0/y", 0.03],
+        ["agv/0/plan/0/x", "agv/0/plan/0/y", 0.03],
+        ["agv/0/plan/1/x", "agv/0/plan/1/y", 0.03],
+        ["agv/0/plan/2/x", "agv/0/plan/2/y", 0.03],
+        ["agv/0/plan/3/x", "agv/0/plan/3/y", 0.03],
+        ["agv/0/plan/4/x", "agv/0/plan/4/y", 0.03],
+        ["agv/0/plan/5/x", "agv/0/plan/5/y", 0.03]
+      ],
+      "color": "#65E6ED",
+      "width": 0.3,
+      "glow": 0.7,
+      "dash": 0.8,
+      "speed": 1.6,
+      "intensity": 1.7,
+      "value": "agv/0/state",
+      "colors": {
+        "thresholds": [
+          [1.5, "#65E6ED"]
+        ],
+        "else": "#FF4D5E"
+      }
+    },
+    {
+      "trail": ["agv/0/x", "agv/0/y"],
+      "seconds": 12,
+      "color": "#65E6ED",
+      "width": 0.1,
+      "glow": 0.25,
+      "intensity": 0.7
+    },
+    {
+      "marker": "ring",
+      "at": ["agv/0/x", "agv/0/y", 0.03],
+      "radius": 0.85,
+      "width": 0.08,
+      "glow": 0.85,
+      "pulse": 0.9,
+      "intensity": 2.0,
+      "value": "agv/0/state",
+      "colors": {
+        "thresholds": [
+          [1.5, "#65E6ED"]
+        ],
+        "else": "#FF4D5E"
+      }
+    },
+    {
+      "path": [
+        ["agv/1/x", "agv/1/y", 0.03],
+        ["agv/1/plan/0/x", "agv/1/plan/0/y", 0.03],
+        ["agv/1/plan/1/x", "agv/1/plan/1/y", 0.03],
+        ["agv/1/plan/2/x", "agv/1/plan/2/y", 0.03],
+        ["agv/1/plan/3/x", "agv/1/plan/3/y", 0.03],
+        ["agv/1/plan/4/x", "agv/1/plan/4/y", 0.03],
+        ["agv/1/plan/5/x", "agv/1/plan/5/y", 0.03]
+      ],
+      "color": "#65E6ED",
+      "width": 0.3,
+      "glow": 0.7,
+      "dash": 0.8,
+      "speed": 1.6,
+      "intensity": 1.7,
+      "value": "agv/1/state",
+      "colors": {
+        "thresholds": [
+          [1.5, "#65E6ED"]
+        ],
+        "else": "#FF4D5E"
+      }
+    },
+    {
+      "trail": ["agv/1/x", "agv/1/y"],
+      "seconds": 12,
+      "color": "#65E6ED",
+      "width": 0.1,
+      "glow": 0.25,
+      "intensity": 0.7
+    },
+    {
+      "marker": "ring",
+      "at": ["agv/1/x", "agv/1/y", 0.03],
+      "radius": 0.85,
+      "width": 0.08,
+      "glow": 0.85,
+      "pulse": 0.9,
+      "intensity": 2.0,
+      "value": "agv/1/state",
+      "colors": {
+        "thresholds": [
+          [1.5, "#65E6ED"]
+        ],
+        "else": "#FF4D5E"
+      }
+    },
+    {
+      "marker": "ring",
+      "on": {
+        "family": "cabinet"
+      },
+      "when": "line/cabinet/{n}/alarm",
+      "radius": 1.3,
+      "color": "#FF4D5E",
+      "width": 0.06,
+      "glow": 0.9,
+      "pulse": 1.2,
+      "intensity": 2.0
+    }
+  ]
+}

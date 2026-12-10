@@ -133,7 +133,19 @@ fn sun_shadow(p: vec3<f32>, ng: vec3<f32>, view_depth: f32, px: vec2<f32>) -> f3
     return s;
 }
 
+fn cosmic_sky(d: vec3<f32>) -> vec3<f32> {
+    let n = fbm(d + vec3<f32>(2.4, -1.7, 0.6), 3.0, 3).w;
+    let band = smoothstep(-0.35, 0.45, d.z) * (1.0 - smoothstep(0.45, 0.95, d.z));
+    let haze = smoothstep(-0.25, 0.45, n) * (0.28 + 0.72 * band);
+    let navy = vec3<f32>(0.023, 0.028, 0.049);
+    let glow = vec3<f32>(0.024, 0.045, 0.097);
+    return mix(navy, glow, haze);
+}
+
 fn background(d: vec3<f32>) -> vec3<f32> {
+    if (light.env.w > 0.5) {
+        return cosmic_sky(d);
+    }
     return textureSampleLevel(sky_cube, lin, d, 0.0).rgb * light.env.z;
 }
 

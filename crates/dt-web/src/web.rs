@@ -236,6 +236,11 @@ impl Viewer {
         self.stage.ui.tree().to_string()
     }
 
+    /// Registers an additional fallback font (TTF/OTF bytes) for HUD text shaping.
+    pub fn register_font(&mut self, bytes: Vec<u8>) {
+        self.stage.register_font(std::sync::Arc::new(bytes));
+    }
+
     /// Whether the runtime connection is open (false without a runtime).
     pub fn connected(&self) -> bool {
         self.stage.twin.connected()

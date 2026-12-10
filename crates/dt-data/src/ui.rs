@@ -497,6 +497,8 @@ pub enum NumberFormat {
     Number,
     /// Seconds as a mission clock: `T-00:01:05`, `T+00:02:30`.
     Clock,
+    /// Seconds since midnight as `HH:MM:SS` (wrapped to 24 hours).
+    TimeOfDay,
 }
 
 /// One chart series: a signal path, or a path with a color and a legend label.
@@ -737,6 +739,8 @@ pub enum Node {
     /// A button that runs `do` with this panel's subject.
     Button {
         button: String,
+        #[serde(default)]
+        active: bool,
         #[serde(rename = "do")]
         actions: Vec<Action>,
         #[serde(flatten)]

@@ -46,6 +46,10 @@ fn alpha(c: [u8; 4], a: f32) -> [u8; 4] {
 
 /// `v` written with `f`; `target` picks the default digits so an animated value keeps them.
 pub(crate) fn format_number(v: f64, target: f64, f: &Format) -> String {
+    if f.time_of_day {
+        let s = v.rem_euclid(86_400.0).floor() as u64;
+        return format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+    }
     if f.clock {
         let s = v.abs().floor() as u64;
         let sign = if v < 0.0 { '-' } else { '+' };
@@ -596,7 +600,13 @@ impl Painter<'_, '_> {
                     (text_px(*size), matches!(size, Size::Large | Size::Huge))
                 };
                 let t = self.text(text, px, bold, false);
-                let c = c.unwrap_or(if *size == Size::Small { look.label } else { look.text });
+                let c = c.unwrap_or(if leaf.title {
+                    look.accent
+                } else if *size == Size::Small {
+                    look.label
+                } else {
+                    look.text
+                });
                 self.draw(&t, x, y + (h - t.height()) / 2.0, c);
             }
             Kind::Field { label, value, color: c } => {
@@ -699,15 +709,43 @@ impl Painter<'_, '_> {
                 let s = self.text(state, 13.0, true, false);
                 self.draw(&s, x + w - s.width(), y + (h - s.height()) / 2.0, c);
             }
-            Kind::Button { label, path } => {
-                let shape = RoundedRect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64, 6.0);
-                self.fill(&shape, alpha(look.accent, 0.9));
+            Kind::Button { label, active, path } => {
+                let mut bevel = shape::build_path(
+                    &Shape::Chamfer {
+                        cut: 4.0,
+                        corners: Some([4.0, 0.0, 4.0, 0.0]),
+                    },
+                    w,
+                    h,
+                    0.0,
+                );
+                bevel.apply_affine(Affine::translate((x as f64, y as f64)));
+                let ink = if *active { look.accent } else { look.label };
+                self.fill(&bevel, alpha(ink, if *active { 0.18 } else { 0.08 }));
+                self.scene.stroke(
+                    &Stroke::new(0.8),
+                    self.base,
+                    color(alpha(ink, if *active { 0.65 } else { 0.28 })),
+                    None,
+                    &bevel,
+                );
+                let rail = Line::new(
+                    ((x + 4.0) as f64, (y + h - 1.0) as f64),
+                    ((x + w - 4.0) as f64, (y + h - 1.0) as f64),
+                );
+                self.scene.stroke(
+                    &Stroke::new(if *active { 2.0 } else { 0.75 }),
+                    self.base,
+                    color(if *active { look.accent } else { alpha(look.label, 0.35) }),
+                    None,
+                    &rail,
+                );
                 let t = self.text(label, 13.0, true, false);
                 self.draw(
                     &t,
                     x + (w - t.width()) / 2.0,
                     y + (h - t.height()) / 2.0,
-                    [255, 255, 255, 255],
+                    if *active { look.text } else { alpha(look.text, 0.88) },
                 );
                 self.buttons.push((path.clone(), [x, y, x + w, y + h]));
             }
@@ -769,16 +807,45 @@ impl Painter<'_, '_> {
         // 240 degrees from lower left, clockwise over the top (y points down).
         let (start, sweep) = (150f64.to_radians(), 240f64.to_radians());
         let track = Arc::new(center, (rr, rr), start, sweep, 0.0);
-        self.stroke(&track, 3.0, alpha(look.label, 0.25));
-        for k in 0..=8 {
-            let a = start + sweep * k as f64 / 8.0;
+        self.scene.stroke(
+            &Stroke::new(2.0).with_caps(Cap::Butt),
+            self.base,
+            color(alpha(look.label, 0.25)),
+            None,
+            &track,
+        );
+        if rr > 8.0 {
+            let inner = Arc::new(center, (rr - 4.0, rr - 4.0), start, sweep, 0.0);
+            self.scene.stroke(
+                &Stroke::new(0.75).with_caps(Cap::Butt),
+                self.base,
+                color(alpha(c, 0.24)),
+                None,
+                &inner,
+            );
+        }
+        let ticks = if w < 72.0 { 12 } else { 32 };
+        let major_step = if ticks == 32 { 8 } else { 4 };
+        for k in 0..=ticks {
+            let a = start + sweep * k as f64 / ticks as f64;
             let (s, co) = a.sin_cos();
-            let (r0, r1) = (rr + 5.0, rr + if k % 4 == 0 { 9.0 } else { 7.0 });
+            let major = k % major_step == 0;
+            let (r0, r1) = if major {
+                (rr + 3.0, rr + 8.0)
+            } else {
+                (rr + 4.5, rr + 6.8)
+            };
             let tick = Line::new(
                 (center.x + co * r0, center.y + s * r0),
                 (center.x + co * r1, center.y + s * r1),
             );
-            self.stroke(&tick, 1.0, alpha(look.label, 0.6));
+            self.scene.stroke(
+                &Stroke::new(if major { 1.1 } else { 0.75 }),
+                self.base,
+                color(alpha(look.label, if major { 0.68 } else { 0.30 })),
+                None,
+                &tick,
+            );
         }
         let shown = shown(self.values, key, value);
         if let Some(v) = shown {
@@ -788,8 +855,21 @@ impl Painter<'_, '_> {
                 let g = Gradient::new_linear((x as f64, 0.0), ((x + w) as f64, 0.0))
                     .with_stops([(0.0, color(alpha(c, 0.45))), (1.0, color(c))].as_slice());
                 self.scene
-                    .stroke(&Stroke::new(5.0).with_caps(Cap::Round), self.base, &g, None, &arc);
+                    .stroke(&Stroke::new(3.5).with_caps(Cap::Butt), self.base, &g, None, &arc);
             }
+            let a = start + sweep * f;
+            let (s, co) = a.sin_cos();
+            let needle = Line::new(
+                (center.x + co * (rr - 5.0), center.y + s * (rr - 5.0)),
+                (center.x + co * (rr + 4.0), center.y + s * (rr + 4.0)),
+            );
+            self.scene.stroke(
+                &Stroke::new(1.8).with_caps(Cap::Butt),
+                self.base,
+                color(look.text),
+                None,
+                &needle,
+            );
         }
         let (s, unit) = match shown {
             Some(v) => {
@@ -858,9 +938,8 @@ impl Painter<'_, '_> {
                     self.stroke(&minor, 1.0, alpha(look.label, 0.35));
                 }
                 let bare = Format {
-                    unit: String::new(),
                     digits: Some(0),
-                    clock: false,
+                    ..Default::default()
                 };
                 let t = self.text(&format_number(tv, tv, &bare), LABEL_PX, false, look.mono);
                 // Labels under the value box would show through its edges.
@@ -926,8 +1005,7 @@ impl Painter<'_, '_> {
             let v = s.last.map_or(MISSING.to_owned(), |v| {
                 let f = Format {
                     unit: unit.to_owned(),
-                    digits: None,
-                    clock: false,
+                    ..Default::default()
                 };
                 format_number(v as f64, v as f64, &f)
             });
@@ -962,6 +1040,17 @@ impl Painter<'_, '_> {
                 color(alpha(look.label, if k == 3 { 0.35 } else { 0.1 })),
                 None,
                 &line,
+            );
+        }
+        for k in 0..=4 {
+            let tx = (x + w * k as f32 / 4.0) as f64;
+            let tick = Line::new((tx, (top + ph - 3.5) as f64), (tx, (top + ph) as f64));
+            self.scene.stroke(
+                &Stroke::new(1.0),
+                self.base,
+                color(alpha(look.label, 0.65)),
+                None,
+                &tick,
             );
         }
         // The axis grows with the data until it spans `window`, so a chart fills from its first sample.

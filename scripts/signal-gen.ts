@@ -1,9 +1,10 @@
 // Streams synthetic signals to a dt-runtime over its WebSocket.
 //
 //   deno run --allow-net scripts/signal-gen.ts [--url ws://127.0.0.1:8320/v1/stream]
-//     [--mode factory|launch] [--hz 10] [--seconds 0 (run until stopped)]
+//     [--mode factory|launch|scifi] [--hz 10] [--seconds 0 (run until stopped)]
 //     factory: [--motors 200] [--cabinets 120] [--agvs 2] [--robots 40]
 //     launch:  [--met -15 (mission clock at start, seconds)] [--rate 1 (clock speed)]
+//     scifi:   factory signals plus plant command-deck telemetry (clock, OEE, power, cell 2)
 //
 // factory (crates/dt-runtime/documents/factory.json): motor temperatures swing between 25 and
 // 95 degC with a different phase per motor, so they cross the 60 and 80 thresholds; each cabinet
@@ -158,6 +159,35 @@ function launch(met: number): Sample[] {
   ];
 }
 
+// Futuristic factory command deck (crates/dt-runtime/documents/scifi.json): extends the factory
+// signals with plant-wide OEE, grid power, thermal envelope, shift timeline and cell 02 metrics.
+function scifi(t: number): Sample[] {
+  const samples = factory(t);
+  const belt = 0.8 + 0.3 * Math.sin(0.1 * t);
+  const coreTemp = 58 + 14 * Math.sin(0.18 * t) + 4 * Math.cos(0.47 * t);
+  const cell2Temp = 64 + 16 * Math.sin(0.22 * t + 0.9);
+  const cell2Load = 68 + 18 * Math.sin(0.31 * t + 0.4);
+  const oee = 89.4 + 4.8 * Math.sin(0.14 * t + 0.5);
+  const powerKw = 315 + 52 * Math.sin(0.16 * t) + 18 * Math.cos(0.55 * t);
+  const throughput = 112 + 22 * (belt - 0.5) + 4 * Math.sin(0.4 * t);
+  const agvBlocked = ((t % 40) > 34) || (((t + 13) % 40) > 34);
+  const plantStatus = cell2Temp > 82 ? 2 : cell2Temp > 72 ? 1 : 0;
+  samples.push(
+    { path: "plant/clock", value: 14 * 3600 + 32 * 60 + t },
+    { path: "plant/shift/clock", value: (255 + t * 4) % 600 },
+    { path: "plant/oee", value: oee },
+    { path: "plant/power_kw", value: powerKw },
+    { path: "plant/core_temp", value: coreTemp },
+    { path: "plant/throughput", value: throughput },
+    { path: "plant/status", value: plantStatus },
+    { path: "plant/robotics_status", value: 1 },
+    { path: "plant/agv_status", value: agvBlocked ? 2 : 1 },
+    { path: "plant/cell/2/temp", value: cell2Temp },
+    { path: "plant/cell/2/load", value: cell2Load },
+  );
+  return samples;
+}
+
 const ws = new WebSocket(args.url);
 ws.onerror = (e) => {
   console.error("websocket error", (e as ErrorEvent).message ?? e);
@@ -170,7 +200,7 @@ ws.onopen = () => {
   let frames = 0;
   const timer = setInterval(() => {
     const t = (performance.now() - start) / 1000;
-    const samples = args.mode === "launch" ? launch(metStart + t * rate) : factory(t);
+    const samples = args.mode === "launch" ? launch(metStart + t * rate) : args.mode === "scifi" ? scifi(t) : factory(t);
     ws.send(JSON.stringify({ type: "write", samples }));
     if (++frames % (hz * 5) === 0) console.log(`t=${t.toFixed(0)}s, ${samples.length} signals per frame`);
     if (seconds > 0 && t >= seconds) {

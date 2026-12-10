@@ -164,6 +164,8 @@ pub struct Lighting {
     pub env_intensity: f32,
     /// Scale of the visible background.
     pub background_intensity: f32,
+    /// Render a dark procedural cosmic sky behind the scene while keeping full PBR lighting.
+    pub cosmic_background: bool,
     pub exposure: f32,
     /// AO strength in [0, 1].
     pub ao_strength: f32,
@@ -179,6 +181,7 @@ impl Default for Lighting {
             sun_illuminance: Vec3::new(3.3, 3.1, 2.85),
             env_intensity: 1.0,
             background_intensity: 1.0,
+            cosmic_background: false,
             exposure: 0.62,
             ao_strength: 1.0,
             shadows: true,
@@ -193,14 +196,13 @@ struct Capacities {
     bucket_cap: [u32; 4],
 }
 
-/// Sizes the work and visible lists from the scene's worst case, scaled by `fraction`, within
-/// one storage binding.
-fn capacities(scene: &RenderScene, max_binding: u64, fraction: f64) -> Capacities {
+/// Sizes the work and visible lists from the scene's worst case, within one storage binding.
+fn capacities(scene: &RenderScene, max_binding: u64) -> Capacities {
     let max_entries = (max_binding / 8).min(u32::MAX as u64);
-    let work = ((scene.worst_case_work() as f64 * fraction) as u64).clamp(1, max_entries) as u32;
+    let work = scene.worst_case_work().clamp(1, max_entries) as u32;
     let worst = scene.worst_case_per_class();
     let total: u64 = worst.iter().sum::<u64>().max(1);
-    let scale = (max_entries as f64 / total as f64).min(1.0) * fraction;
+    let scale = (max_entries as f64 / total as f64).min(1.0);
     let mut base = [0u32; 4];
     let mut cap = [0u32; 4];
     let mut next = 0u32;
@@ -728,11 +730,11 @@ impl Lists {
         l: &Layouts,
         b: &SceneBuffers,
         cameras: &wgpu::Buffer,
+        work: &wgpu::Buffer,
         caps: Capacities,
         label: &str,
     ) -> Self {
         let st = wgpu::BufferUsages::STORAGE;
-        let work = empty_buffer(device, &format!("{label} work"), caps.work as u64 * 8, st);
         let visible_len: u64 = caps.bucket_cap.iter().map(|&c| c as u64).sum();
         let visible = empty_buffer(device, &format!("{label} visible"), visible_len * 8, st);
         let control = empty_buffer(
@@ -1021,21 +1023,23 @@ impl Renderer {
         );
         let limits = device.limits();
         let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        let main = Lists::new(
+        let main_caps = capacities(scene, max_binding);
+        // Main and shadow culls run sequentially, so both share the work scratch buffer and keep
+        // full worst-case capacity for every shadow cascade.
+        let work = empty_buffer(
             device,
-            &layouts,
-            &buffers,
-            &cameras,
-            capacities(scene, max_binding, 1.0),
-            "main",
+            "cull work",
+            main_caps.work as u64 * 8,
+            wgpu::BufferUsages::STORAGE,
         );
-        // Shadow cascades draw coarser LODs and skip sub-texel parts, so their lists are smaller.
+        let main = Lists::new(device, &layouts, &buffers, &cameras, &work, main_caps, "main");
         let shadow = Lists::new(
             device,
             &layouts,
             &buffers,
             &cameras,
-            capacities(scene, max_binding, 0.5),
+            &work,
+            capacities(scene, max_binding),
             "shadow",
         );
 
@@ -1689,7 +1693,7 @@ impl Renderer {
                 light.env_intensity,
                 (SPEC_MIPS - 1) as f32,
                 light.background_intensity,
-                0.0,
+                if light.cosmic_background { 1.0 } else { 0.0 },
             ],
             post: [
                 light.exposure,

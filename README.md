@@ -5,13 +5,19 @@ A Rust framework for digital twin UIs: a GPU-driven WebGPU renderer, live signal
 <table width="100%">
   <tr>
     <th>Factory with live signals</th>
+    <th>Sci-fi command deck</th>
+  </tr>
+  <tr>
+    <td width="50%"><img src="./docs/images/factory-live.jpg" width="100%" /></td>
+    <td width="50%"><img src="./docs/images/scifi-hud.jpg" width="100%" /></td>
+  </tr>
+  <tr>
     <th>Parabolic launch HUD</th>
     <th>Embedded in a web page</th>
   </tr>
   <tr>
-    <td width="33%"><img src="./docs/images/factory-live.jpg" width="100%" /></td>
-    <td width="33%"><img src="./docs/images/launch-hud.jpg" width="100%" /></td>
-    <td width="33%"><img src="./docs/images/web-embed.jpg" width="100%" /></td>
+    <td width="50%"><img src="./docs/images/launch-hud.jpg" width="100%" /></td>
+    <td width="50%"><img src="./docs/images/web-embed.jpg" width="100%" /></td>
   </tr>
 </table>
 
