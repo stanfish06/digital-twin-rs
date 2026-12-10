@@ -43,7 +43,7 @@ naga, which `make test` uses, accepts some WGSL that Chromium's compiler rejects
 The agreed end-to-end check for data in and UI events out:
 
 1. `make runtime` serves the API with `crates/dt-runtime/documents/factory.json` (bindings, panels, rules).
-2. `make signal-gen` streams motor temperatures (25 to 95 degC), cabinet alarms and door states, belt speed and two AGVs (position, speed, battery, state and a planned path) over the WebSocket.
+2. `make signal-gen` streams motor temperatures (25 to 95 degC), cabinet alarms and door states, belt speed, robot joint angles and two AGVs (position, speed, battery, state and a planned path) over the WebSocket.
 3. A viewer joins with `ARGS="--connect ws://127.0.0.1:8320/v1/stream"` (`make viewer` natively, `make viewer-web` in Chromium). Motors recolor green, amber or red at the 60 and 80 degC thresholds, and cabinets in alarm turn amber.
 4. `make events` prints the `dt.part.click`, `dt.part.hover`, `dt.camera.move` and `dt.ui.button` events the viewer sends. A click selects the part (blue).
 5. A click on a motor opens its panel with the live temperature; a click on a cabinet opens a panel with door and alarm state and an Acknowledge button. The button sets `local/cabinet/{n}/ack`: the panel shows "Yes", the Line 1 HUD count goes up, and the cabinet is tinted light blue by the `cabinet-ack` binding. A click on empty space or Escape closes the panel. The panel stays next to its part as the camera moves and shows through at 25% where geometry is in front.
@@ -61,6 +61,13 @@ The launch HUD check covers the widgets and their cost: `make hud-check` (and `h
 | `make hud-check` | `shots/hud-native/closeup.png` shows the webcast bar (two gauge pairs, the T+ clock, the event timeline), the trajectory charts filled from launch and the vehicle panel with tape and bars; `check-hud` prints the widget counts and frame and paint times |
 | `make hud-check-web` | The same in `shots/hud-web` from Chromium |
 
+Motion (D31) has its own scripted check. `make motion-check` (and `motion-check-web` in Chromium) serves `factory.json` with its motions, runs `signal-gen` at 30 Hz (robot joints, door states, belt speed), and renders the aisle and closeup views about a second apart. `dt-viewer --shots` writes `<shot>-motion.json` with each moved part's rest and current transform and the signal values the motions read. `scripts/check-motion.ts` passes when every carried part keeps its rest offset to its parent, at least 90% of robot joints, robot bases and doors are within 10 degrees of their signal, and at least 90% of rollers and robot links moved between the two shots.
+
+| Run | Passes when |
+| --- | --- |
+| `make motion-check` | `check-motion` prints all checks ok; `shots/motion-native/aisle.png` shows robots off their rest pose and `closeup.png` cabinets with open doors swung out on their hinges |
+| `make motion-check-web` | The same in `shots/motion-web` from Chromium |
+
 ## Embedding checks
 
 `make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium (headed, WebGPU on Vulkan). `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`.
@@ -71,6 +78,7 @@ The launch HUD check covers the widgets and their cost: `make hud-check` (and `h
 | page write | moving the speed slider and unchecking Running change the gauge to 95, then 0 |
 | click | a click on the scene puts a `dt.part.click` event with a part id in the page's log |
 | app selection | `select` and `focusPart` on motor 3 come back as a click event with `source: app`, and the `motor-info` panel opens titled "Motor 3" with a temperature (`shots/embed/<page>-selected.png`) |
+| motion | writing `plant/robot/0/yaw` 0 then 90 turns robot 0's first link 90 degrees about its base (`partSphere`), shown in `shots/embed/<page>-robot-0.png` and `-robot-90.png` |
 | no freeze | no long task reaches 500 ms from page load through orbit, zoom and slider moves |
 | runtime | the runtime page connects, the runtime's `line` panel shows signal values, and a click reaches the page (`shots/embed/runtime.png`) |
 

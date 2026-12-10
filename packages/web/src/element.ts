@@ -2,11 +2,13 @@ import init, { Viewer } from "../wasm/dt_web.js";
 import {
   type Camera,
   type Signals,
+  type Sphere,
   type TwinDocument,
   type TwinEvent,
   decodeCamera,
   decodeEvents,
   decodeParts,
+  decodeSphere,
   decodeViews,
 } from "./schema.js";
 
@@ -163,6 +165,11 @@ export class DigitalTwinElement extends HTMLElement {
   /** The part id of the `n`th part of `family` (the `{n}` of signal paths); null when absent. */
   partId(family: string, n: number): Promise<number | null> {
     return this.#call((v) => v.part_id(family, n) ?? null);
+  }
+
+  /** Bounding sphere of a part where it is now, after document motions; null when absent. */
+  partSphere(partId: number): Promise<Sphere | null> {
+    return this.#call((v) => decodeSphere(v.part_sphere(partId)));
   }
 
   /** Part count per mesh family ("motor", "cabinet", ...); `{n}` in signal paths runs below it. */

@@ -57,7 +57,7 @@ pub fn open_scene(bytes: &[u8], options: &Options) -> Result<(RenderScene, dt_vi
     let (meta, scene) = RenderScene::from_bytes(bytes).context("parsing the scene file")?;
     let meta = parse_meta(&meta)?;
     let source = options.source.as_deref().unwrap_or("dt-web");
-    let mut twin = Twin::new(source, &scene, &meta.families, options.runtime.as_deref());
+    let mut twin = Twin::new(source, &scene, &meta, options.runtime.as_deref());
     twin.collect_events = true;
     Ok((scene, meta, twin))
 }

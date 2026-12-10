@@ -1,13 +1,13 @@
 # crates/dt-viewer
 
-Development viewer for `dt-renderer` on the generated factory scene: an interactive window and an offscreen screenshot mode, natively and in Chromium. Read `docs/testing.md` (Visual checks) and records D19 to D21, D23 to D28 and D30 in `docs/design.md`.
+Development viewer for `dt-renderer` on the generated factory scene: an interactive window and an offscreen screenshot mode, natively and in Chromium. Read `docs/testing.md` (Visual checks) and records D19 to D21, D23 to D28, D30 and D31 in `docs/design.md`.
 
 ## Layout
 
 - `src/lib.rs`: the library shared with `dt-web` (D30): `twin`, `present`, `stage`.
 - `src/stage.rs`: `Stage`: renderer, panels, twin, orbit camera and pointer, wheel and key handling; `render` draws a frame into a texture view and `wants_frame` says whether one is needed. `Sky` and `environment` build the environment and lighting.
 - `src/main.rs`: arguments, scene preparation, the winit app over `Stage`, `render_shots`, and the wasm32 entry point.
-- `src/twin.rs`: `Twin`: the signal store, document (bindings, panels, rules), open panels, the event bus with the built-in hooks, and the optional runtime connection. `update` runs once a frame before rendering.
+- `src/twin.rs`: `Twin`: the signal store, document (bindings, panels, rules), open panels, the event bus with the built-in hooks, and the optional runtime connection. `update` runs once a frame before rendering, then `animate` moves the parts of the document's motions (D31).
 - `src/present.rs`: document nodes to `dt_ui::Node`s with values and history (`Ctx`), panel styles to `dt_ui::Look`, scene entries to `dt_renderer::Path` ribbons (`marks`).
 - `src/materials.rs`: maps `dt_scenegen::Surface` and the palette color to a `dt_renderer::Material`.
 
@@ -17,7 +17,7 @@ Development viewer for `dt-renderer` on the generated factory scene: an interact
 - `--hdr` takes a path natively and a file name under `target/web/env` in the browser. `make env-assets` downloads the CC0 test HDRIs into `assets/env` (gitignored).
 - With `--hdr`, the sun comes from the image (D21); `--sun-elevation` and `--sun-azimuth` apply only to the procedural sky.
 - `--shots` fails on any GPU validation error, so a shader that one compiler rejects cannot pass as blank images.
-- `--connect URL` joins a runtime. In `--shots` mode the viewer waits up to `--wait-ms` for the document and signals, and `--pick X,Y` clicks a pixel in the first view and also writes `<view>-picked.png` and `<view>-moved.png` (camera turned 25 degrees). Each shot with panels also gets `<view>-ui.json` from `dt_ui::Ui::tree`, and with scene overlays `<view>-scene.json`. `--frames N` renders N frames paced to 60 fps before each shot and writes `<view>-timing.json` (frame and UI paint p50, p95, max); without it the UI is ticked 10 s so springs and fades are settled.
+- `--connect URL` joins a runtime. In `--shots` mode the viewer waits up to `--wait-ms` for the document and signals, and `--pick X,Y` clicks a pixel in the first view and also writes `<view>-picked.png` and `<view>-moved.png` (camera turned 25 degrees). Each shot with panels also gets `<view>-ui.json` from `dt_ui::Ui::tree`, with scene overlays `<view>-scene.json`, and with motions `<view>-motion.json` (moved parts' rest and current transforms, the signals motions read). `--frames N` renders N frames paced to 60 fps before each shot and writes `<view>-timing.json` (frame and UI paint p50, p95, max); without it the UI is ticked 10 s so springs and fades are settled.
 - Hooks and rules work without a connection too; only the document and signals need a runtime. Built-in hooks: a click selects its part, `dt.ui.button` runs the button's actions, Escape closes pop-up world panels (those without `at`); a click opens one pop-up at a time and leaves panels pinned with `at` open, and every event runs the document's rules. Add app hooks with `twin.bus.on` (D23). Without a runtime an app feeds the twin with `load_document`, `write`, `emit` and `select_part`, and with `collect_events` takes dispatched events from `take_events` (D30).
 - Panels take clicks before the scene pick; the pointer over a panel hovers no part.
 - Screenshots go to `shots/` (gitignored): `shots/native` and `shots/web` from the Makefile targets.

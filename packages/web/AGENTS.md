@@ -4,8 +4,8 @@ The `<digital-twin>` custom element (`@digital-twin-rs/web`): loads the `dt-web`
 
 ## Layout
 
-- `src/element.ts`: `DigitalTwinElement`: attributes, lifecycle (start, restart on `scene`/`runtime`/`wasm`/`hdr` changes, stop), the call queue before ready, the frame loop, input forwarding and the methods (`load`, `write`, `emit`, `select`, `focusPart`, `goTo`, `on`, `panels`, `partId`, `parts`, `camera`, `views`, `connected`).
-- `src/schema.ts`: effect Schemas for what the wasm module returns (`TwinEvent`, `Camera`, views, parts) and the `TwinDocument` and `Signals` input types.
+- `src/element.ts`: `DigitalTwinElement`: attributes, lifecycle (start, restart on `scene`/`runtime`/`wasm`/`hdr` changes, stop), the call queue before ready, the frame loop, input forwarding and the methods (`load`, `write`, `emit`, `select`, `focusPart`, `goTo`, `on`, `panels`, `partId`, `partSphere`, `parts`, `camera`, `views`, `connected`).
+- `src/schema.ts`: effect Schemas for what the wasm module returns (`TwinEvent`, `Camera`, views, parts, part spheres) and the `TwinDocument` and `Signals` input types.
 - `src/index.ts`: exports and registers the element.
 - `wasm/`: wasm-bindgen output of `crates/dt-web`, written by `make web-embed` (gitignored).
 

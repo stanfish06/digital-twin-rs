@@ -2,14 +2,15 @@
 //
 //   deno run --allow-net scripts/signal-gen.ts [--url ws://127.0.0.1:8320/v1/stream]
 //     [--mode factory|launch] [--hz 10] [--seconds 0 (run until stopped)]
-//     factory: [--motors 200] [--cabinets 120] [--agvs 2]
+//     factory: [--motors 200] [--cabinets 120] [--agvs 2] [--robots 40]
 //     launch:  [--met -15 (mission clock at start, seconds)] [--rate 1 (clock speed)]
 //
 // factory (crates/dt-runtime/documents/factory.json): motor temperatures swing between 25 and
 // 95 degC with a different phase per motor, so they cross the 60 and 80 thresholds; each cabinet
 // raises its alarm about 10% of the time and has its door open about a third of the time; the
 // belt speed varies around 0.8 m/s; AGVs drive loops in the floor strips next to the middle
-// line and publish their position, the next waypoints of their plan, speed, battery and state.
+// line and publish their position, the next waypoints of their plan, speed, battery and state;
+// each robot runs a 10 s pick-and-place cycle on its six joints (degrees from the rest pose).
 //
 // launch (crates/dt-runtime/documents/launch.json): a two-stage flight profile under the
 // `launch/` prefix: mission clock, speed, altitude, acceleration, propellant and engine state.
@@ -24,6 +25,7 @@ const args = parseArgs(Deno.args, {
     motors: 200,
     cabinets: 120,
     agvs: 2,
+    robots: 40,
     hz: 10,
     seconds: 0,
     met: -15,
@@ -33,6 +35,7 @@ const args = parseArgs(Deno.args, {
 const motors = Number(args.motors);
 const cabinets = Number(args.cabinets);
 const agvs = Number(args.agvs);
+const robots = Number(args.robots);
 const hz = Number(args.hz);
 const seconds = Number(args.seconds);
 const metStart = Number(args.met);
@@ -82,6 +85,14 @@ function factory(t: number): Sample[] {
   for (let i = 0; i < cabinets; i++) {
     samples.push({ path: `line/cabinet/${i}/alarm`, value: Math.sin(0.15 * t + 3 * phase(i)) > 0.95 ? 1 : 0 });
     samples.push({ path: `line/cabinet/${i}/door`, value: Math.sin(0.05 * t + 5 * phase(i)) > 0.5 ? 1 : 0 });
+  }
+  // Joint amplitudes in degrees; base yaw first, wrist last.
+  const reach = [70, 25, -30, 40, 30, 60];
+  for (let i = 0; i < robots; i++) {
+    const a = (2 * Math.PI * t) / 10 + phase(i);
+    reach.forEach((amp, j) => {
+      samples.push({ path: `robot/${i}/j${j}`, value: amp * Math.sin(a + 0.4 * j) });
+    });
   }
   samples.push({ path: "line/belt/speed", value: 0.8 + 0.3 * Math.sin(0.1 * t) });
   for (let i = 0; i < agvs; i++) {

@@ -119,6 +119,10 @@ pub struct Instance {
     pub color: u8,
     pub surface: Surface,
     pub part_id: u64,
+    /// Index of the instance this part is mounted on (a robot link on the previous link, a
+    /// door on its cabinet); parents come before their children. Motion moves children with
+    /// their parent.
+    pub parent: Option<u32>,
 }
 
 /// A named camera view. One key is a static view; several keys form a path sampled by

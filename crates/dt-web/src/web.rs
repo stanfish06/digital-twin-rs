@@ -213,6 +213,12 @@ impl Viewer {
         self.stage.twin.part_id(family, n).map(|p| p as f64)
     }
 
+    /// Bounding sphere of the part with `part_id` where it is now (after motion), as JSON
+    /// `[x, y, z, radius]`; `null` when no part has the id.
+    pub fn part_sphere(&self, part_id: f64) -> String {
+        serde_json::to_string(&self.stage.twin.part_sphere(part_id as u64)).unwrap_or_default()
+    }
+
     /// Part count per mesh family, as a JSON object.
     pub fn parts(&self) -> String {
         serde_json::to_string(&self.stage.twin.family_counts()).unwrap_or_default()

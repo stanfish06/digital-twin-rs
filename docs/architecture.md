@@ -298,6 +298,21 @@ A binding has four parts.
 
 Bindings resolve to (signal id, instance or UI node) pairs at load. They are stored grouped by mapping kind and target kind. Each frame one kernel per group walks the dirty signals and writes instance-state ranges or UI node values. An expression (CEL) defines a derived signal, so it runs once per source change and not once per bound part.
 
+### Motion
+
+A document's `motions` entries move parts (D31). Each entry selects parts by family, mesh-name glob or part ids and lists steps in the part's frame: `rotate` (axis, pivot, angle in degrees), `translate` (axis, distance) or `position` and `heading` in world space. An amount is a number, or `offset + scale * source` with a signal (smoothed, or integrated for speeds), a `rate` or a `wave` as source. Scene instances may have a parent; a part's pose is its parent's motion applied to its rest pose, then its own steps.
+
+```mermaid
+flowchart LR
+  S[signals in Store] --> M[Motions.evaluate]
+  T[clock] --> M
+  M --> P[poses of moved parts and their children]
+  P --> R[Renderer.set_instances]
+  P --> C[bounding spheres: markers, selection, panel anchors]
+```
+
+`Twin::animate` runs once a frame after `update`. Culling reads transforms on the GPU, so the rewritten instances move with their shadows and picks.
+
 ### Events
 
 UI and scene interactions (click, hover, selection, widget action, camera move, alarm acknowledge) enter an event bus. Each sink has a bounded queue with a policy per event type: keep the latest for hover and camera, drop the oldest and count for the rest. Sinks are WebSocket subscriptions, webhooks and MQTT publishes. Event bodies use CloudEvents 1.0 attribute names.

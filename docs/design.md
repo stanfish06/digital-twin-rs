@@ -36,6 +36,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D28 | Panel effects: glow, backdrop blur, gradients, springs, fade | flat panels with instant value changes |
 | D29 | Liquid glass as a panel material | CSS backdrop-filter or an SVG displacement map |
 | D30 | Embed the viewer as a custom element over a page-driven wasm Viewer | Run the dt-viewer winit app in the page |
+| D31 | Declarative part motion over the instance buffer | A scene graph with per-frame transforms from the app |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -530,3 +531,16 @@ Alternatives:
 - Typed bindings through serde-wasm-bindgen: JSON strings keep the Rust side free of JS types; the TypeScript side validates what comes back.
 
 Consequences: one wasm module (8.5 MB, 2.3 MB gzipped) serves every twin on a page; each element has its own device and scene. A twin with no runtime, no animation and no input renders no frames. Selection from the app can target a part out of view; `focus` turns the camera to it, since world pop-ups only draw where their anchor is on screen. Events and values cross as JSON each frame, which is negligible next to the frame itself.
+
+## D31. Declarative part motion over the instance buffer
+
+Context: the owner wants every part to be able to move: constant motion, rotation, oscillation, and motion driven by external signals, with realistic examples (rollers at belt speed, robot joints, cabinet doors). Scale was explicitly deferred. The renderer culls on the GPU from each instance's transform, so rewriting an instance's transform moves it, its shadow and its pick.
+
+Decision: motion is part of the document. A `motions` entry selects parts (family, mesh-name glob, part ids) and lists steps in the part's frame: `rotate` about an axis and pivot by `angle` degrees, `translate` along an axis by `distance`, or `position` and `heading` in world space. Each amount is a number or `offset + scale * source`, where the source is a signal (its smoothed value, or with `integrate` its running integral, for speeds), `rate` per second, or a `wave`. Signal paths take `{n}`, `{part}`, `{family}`, `{parent.n}`, `{root.n}` and `{depth}`. Scene instances carry an optional parent (`dt_scenegen::Instance::parent`, written into the scene file meta as `parents`); a part's pose is its parent's motion applied to its rest pose, then its own steps, so carried parts (bolts on a link, a handle on a door) follow without entries of their own. `dt_data::Motions` resolves and evaluates the entries; `Twin::animate` runs once a frame after `update`, updates poses and bounding spheres (markers, selection, panel anchors) and rewrites the moved instances with `Renderer::set_instances`, one write per run of nearby instances. World panels opened on a part keep their anchor in the part's frame.
+
+Alternatives:
+
+- A scene graph with per-frame transforms from the app: the app would compute kinematics and push transforms every frame across the wasm boundary; documents could not describe motion, and the runtime path would need a transform stream next to signals.
+- A GPU motion pass that evaluates steps in a compute shader: scales to millions of moving parts, but signals, smoothing and integration live on the CPU, and the owner deferred scale.
+
+Consequences: the twin keeps rest and current transforms for every instance (96 bytes each) and re-evaluates every moving part and its descendants each frame on the CPU; the factory document moves about 7,000 of 20,000 parts at a web frame p50 of 15 ms. A document with motions renders every frame. Mesh-specific geometry still matters: a door turns about its hinge because its mesh origin is on the hinge edge, and a robot joint because each link's origin is on its joint axis. Scene bounds are not updated, so a part that moves far outside the scene's bounds may lose shadows.

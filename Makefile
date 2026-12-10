@@ -99,6 +99,9 @@ LAUNCH := crates/dt-runtime/documents/launch.json
 # The live checks: the closeup with a click, then the aisle with the AGVs; timed frames fill charts.
 LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 60 --connect $(STREAM) --pick $(PICK)
 LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
+# Motion checks: two views rendered about a second apart, 60 timed frames each.
+MOTION_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views aisle,closeup --frames 60 --connect $(STREAM)
+CHECK_MOTION := $(RUN) deno run --allow-read scripts/check-motion.ts
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
 HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 240 --connect $(STREAM)
@@ -130,6 +133,30 @@ live-check: ## Scripted run: runtime, signals, native viewer shots with a click;
 	$(RUN) ./target/release/dt-viewer $(LIVE_ARGS) --shots shots/live-native $(ARGS); \
 	wait $$ev; echo "click event:"; cat shots/live-native/events.jsonl; \
 	$(CHECK_PANELS) shots/live-native $(LIVE_CHECK)
+
+.PHONY: motion-check
+motion-check: ## Scripted run: runtime, signals, native viewer shots of moving parts; passes when children follow their parents, signal-driven joints and doors match their signals and parts move between shots (shots/motion-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/motion-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --hz 30 --seconds 40 > /dev/null & gen=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(MOTION_ARGS) --shots shots/motion-native $(ARGS); \
+	$(CHECK_MOTION) shots/motion-native
+
+.PHONY: motion-check-web
+motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/motion-web
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --hz 30 --seconds 50 > /dev/null & gen=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(MOTION_ARGS) --shots motion-web $(ARGS)"; \
+	$(CHECK_MOTION) shots/motion-web
 
 .PHONY: live-check-web
 live-check-web: web-viewer ## live-check with the viewer in Chromium; shots and events in shots/live-web

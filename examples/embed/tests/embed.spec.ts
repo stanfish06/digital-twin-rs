@@ -108,6 +108,28 @@ for (const { name, path } of PAGES) {
       await page.screenshot({ path: resolve(SHOTS, `${name}-selected.png`) });
     });
 
+    test("a page write turns a robot through the document's motions", async ({ page }) => {
+      await open(page, path);
+      // Azimuth in degrees of robot 0's first link around its base's vertical axis.
+      const azimuth = (yaw: number) =>
+        page.evaluate(async (yaw) => {
+          const twin = document.querySelector("digital-twin")!;
+          const base = (await twin.partId("robotbase", 0))!;
+          const link = (await twin.partId("robot", 0))!;
+          await twin.focusPart(base);
+          await twin.write({ "plant/robot/0/yaw": yaw });
+          const [b, l] = [(await twin.partSphere(base))!, (await twin.partSphere(link))!];
+          return (Math.atan2(l[1] - b[1], l[0] - b[0]) * 180) / Math.PI;
+        }, yaw);
+      const at0 = await azimuth(0);
+      await page.screenshot({ path: resolve(SHOTS, `${name}-robot-0.png`) });
+      // Smoothing takes a few frames; wait until the arm has turned 90 degrees.
+      await expect
+        .poll(async () => (((await azimuth(90)) - at0 + 540) % 360) - 180, { timeout: 5000 })
+        .toBeCloseTo(90, 0);
+      await page.screenshot({ path: resolve(SHOTS, `${name}-robot-90.png`) });
+    });
+
     test("no freeze over 500 ms while starting and interacting", async ({ page }) => {
       await open(page, path);
       const box = (await page.locator("digital-twin").boundingBox())!;

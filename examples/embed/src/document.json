@@ -158,5 +158,55 @@
     "mono": true,
     "spring": 0.3,
     "fade": 0.25
-  }
+  },
+  "motions": [
+    {
+      "id": "rollers",
+      "select": {
+        "family": "roller"
+      },
+      "motion": [
+        {
+          "rotate": "y",
+          "angle": {
+            "signal": "plant/line/speed",
+            "integrate": true,
+            "scale": 29.4
+          }
+        }
+      ]
+    },
+    {
+      "id": "robot-yaw",
+      "select": {
+        "family": "robotbase"
+      },
+      "motion": [
+        {
+          "rotate": "z",
+          "angle": {
+            "signal": "plant/robot/{n}/yaw"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robot-arm",
+      "select": {
+        "mesh": "robot_link_*"
+      },
+      "motion": [
+        {
+          "rotate": "y",
+          "angle": {
+            "wave": {
+              "amplitude": 12,
+              "period": 6,
+              "phase_step": 0.13
+            }
+          }
+        }
+      ]
+    }
+  ]
 }

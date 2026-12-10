@@ -2879,6 +2879,7 @@ dependencies = [
 name = "dt-data"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "serde",
  "serde_json",
  "web-time",

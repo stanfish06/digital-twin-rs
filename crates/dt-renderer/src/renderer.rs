@@ -1993,6 +1993,26 @@ impl Renderer {
         self.instance_mesh.len()
     }
 
+    /// Rewrites instances `first..first + instances.len()`: transform, mesh, material and
+    /// PartId. Culling reads transforms on the GPU each frame, so this moves parts, shadows
+    /// included. Hidden instances stay hidden.
+    pub fn set_instances(&mut self, queue: &wgpu::Queue, first: usize, instances: &[crate::GpuInstance]) {
+        if instances.is_empty() {
+            return;
+        }
+        let mut v = instances.to_vec();
+        for (k, inst) in v.iter_mut().enumerate() {
+            if self.hidden[first + k] {
+                inst.mesh |= INSTANCE_HIDDEN;
+            }
+        }
+        queue.write_buffer(
+            &self.buffers.instances,
+            first as u64 * INSTANCE_BYTES,
+            bytemuck::cast_slice(&v),
+        );
+    }
+
     /// Writes the styles of instances `first..first + styles.len()`. `STATE_HIDDEN` removes an
     /// instance from culling in every view, shadows included.
     pub fn set_styles(&mut self, queue: &wgpu::Queue, first: usize, styles: &[InstanceStyle]) {

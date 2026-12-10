@@ -518,6 +518,68 @@
       ]
     }
   ],
+  "motions": [
+    {
+      "id": "rollers",
+      "select": {
+        "family": "roller"
+      },
+      "motion": [
+        {
+          "rotate": "y",
+          "angle": {
+            "signal": "line/belt/speed",
+            "integrate": true,
+            "scale": 1763
+          }
+        }
+      ]
+    },
+    {
+      "id": "robot-base",
+      "select": {
+        "family": "robotbase"
+      },
+      "motion": [
+        {
+          "rotate": "z",
+          "angle": {
+            "signal": "robot/{n}/j0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robot-joints",
+      "select": {
+        "family": "robot"
+      },
+      "motion": [
+        {
+          "rotate": "y",
+          "angle": {
+            "signal": "robot/{root.n}/j{depth}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "cabinet-doors",
+      "select": {
+        "family": "door"
+      },
+      "smooth": 0.6,
+      "motion": [
+        {
+          "rotate": "z",
+          "angle": {
+            "signal": "line/cabinet/{parent.n}/door",
+            "scale": -100
+          }
+        }
+      ]
+    }
+  ],
   "theme": {
     "background": [
       "#14181EE6",

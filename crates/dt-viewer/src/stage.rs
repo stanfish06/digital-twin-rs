@@ -13,12 +13,18 @@ pub struct Meta {
     pub views: Vec<View>,
     /// Mesh family of each mesh ("motor", "bolt", ...), for binding selectors.
     pub families: Vec<String>,
+    /// Name of each mesh, for motion selectors; empty in older scene files.
+    pub meshes: Vec<String>,
+    /// Index of the instance each instance is mounted on, for motion; empty when no part has one.
+    pub parents: Vec<Option<u32>>,
 }
 
 pub fn parse_meta(v: &serde_json::Value) -> Result<Meta> {
     Ok(Meta {
         views: serde_json::from_value(v["views"].clone()).context("scene file has no views")?,
         families: serde_json::from_value(v["families"].clone()).context("scene file has no mesh families")?,
+        meshes: serde_json::from_value(v["meshes"].clone()).unwrap_or_default(),
+        parents: serde_json::from_value(v["parents"].clone()).unwrap_or_default(),
     })
 }
 
@@ -425,6 +431,7 @@ impl Stage {
             || self.hover_moved
             || self.animating
             || !self.twin.world.document.scene.is_empty()
+            || self.twin.animating()
     }
 
     /// Updates the twin and panels and renders the frame into `target` (a view of the surface
@@ -436,6 +443,7 @@ impl Stage {
         twin.camera(&cam);
         twin.update();
         twin.upload(&mut self.renderer, &self.queue);
+        twin.animate(&mut self.renderer, &self.queue, self.clock.elapsed().as_secs_f64());
         // A click takes the pick slot before a hover; a busy slot keeps the click for later.
         // The pointer over a panel hovers no part.
         let over_panel = self

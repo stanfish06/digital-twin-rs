@@ -42,6 +42,8 @@ struct Builder {
     rng: fastrand::Rng,
     detail: f32,
     variety: u32,
+    /// Parent of the instances `put` adds, set by `under`.
+    parent: Option<u32>,
 }
 
 fn at(p: Vec3) -> Affine3A {
@@ -80,7 +82,8 @@ impl Builder {
         id
     }
 
-    fn put(&mut self, mesh: u32, transform: Affine3A, color: u8) {
+    /// Adds an instance and returns its index.
+    fn put(&mut self, mesh: u32, transform: Affine3A, color: u8) -> u32 {
         let part_id = self.instances.len() as u64;
         let surface = Surface::of(&self.meshes[mesh as usize].name, color);
         self.instances.push(Instance {
@@ -89,7 +92,17 @@ impl Builder {
             color,
             surface,
             part_id,
+            parent: self.parent,
         });
+        part_id as u32
+    }
+
+    /// Runs `f` with `parent` as the parent of the instances it adds.
+    fn under<R>(&mut self, parent: u32, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.parent.replace(parent);
+        let r = f(self);
+        self.parent = outer;
+        r
     }
 
     // ---- library parts -------------------------------------------------------------------
@@ -235,6 +248,14 @@ impl Builder {
         })
     }
 
+    /// Door leaf with its hinge edge on the local Z axis, extending along +X.
+    fn door(&mut self, w_mm: u32, t_mm: u32, h_mm: u32) -> u32 {
+        self.mesh(format!("door_{w_mm}x{t_mm}x{h_mm}"), |_| {
+            let s = Vec3::new(w_mm as f32, t_mm as f32, h_mm as f32) / 1000.0;
+            MeshData::default().with(&block(s), at(Vec3::X * s.x * 0.5))
+        })
+    }
+
     fn handle(&mut self) -> u32 {
         self.mesh("handle".into(), |b| {
             MeshData::default()
@@ -270,7 +291,8 @@ impl Builder {
     }
 
     fn robot_base(&mut self, r_mm: u32) -> u32 {
-        self.mesh(format!("robot_base_{r_mm}"), |b| {
+        // Its own family, so `{n}` of a base counts robots.
+        self.mesh(format!("robotbase_{r_mm}"), |b| {
             let r = r_mm as f32 / 1000.0;
             MeshData::default()
                 .with(&prism(r * 1.4, 0.04, b.seg(32), true, true), Affine3A::IDENTITY)
@@ -381,24 +403,35 @@ impl Builder {
         let (w, d, h) = (w + 100 * v, d + 50 * v, h + 50 * (v % 4));
         let cab = self.cabinet(w, d, h);
         let colors = [color::ORANGE, color::GREEN, color::CYAN, color::PURPLE];
-        self.put(cab, o, colors[variant as usize % 4]);
+        let cab = self.put(cab, o, colors[variant as usize % 4]);
+        self.under(cab, |b| b.machine_parts(o, variant, w, d, h));
+    }
+
+    /// Doors, control panel, motor, process connections and anchors of a machine whose cabinet
+    /// is at `o`.
+    fn machine_parts(&mut self, o: Affine3A, variant: u32, w: u32, d: u32, h: u32) {
+        let colors = [color::ORANGE, color::GREEN, color::CYAN, color::PURPLE];
         let (wf, df, hf) = (w as f32 / 1000.0, d as f32 / 1000.0, h as f32 / 1000.0);
         // Doors with handles and hinges on the aisle side.
-        let door = self.plate((w / 3).max(400), 20, h - 400);
+        let door_w = (w / 3).max(400);
+        let door = self.door(door_w, 20, h - 400);
         let handle = self.handle();
         let hinge = self.bolt(8, 12);
         for k in 0..3 {
             let x = -wf * 0.5 + wf / 6.0 + k as f32 * wf / 3.0;
-            self.put(
+            let hinge_x = x - door_w as f32 / 2000.0;
+            let leaf = self.put(
                 door,
-                o * at(Vec3::new(x, -df * 0.5 - 0.01, 0.2)),
+                o * at(Vec3::new(hinge_x, -df * 0.5 - 0.01, 0.2)),
                 colors[variant as usize % 4],
             );
-            self.put(
-                handle,
-                o * at(Vec3::new(x + wf / 8.0, -df * 0.5 - 0.02, hf * 0.5)),
-                color::STEEL_DARK,
-            );
+            self.under(leaf, |b| {
+                b.put(
+                    handle,
+                    o * at(Vec3::new(x + wf / 8.0, -df * 0.5 - 0.02, hf * 0.5)),
+                    color::STEEL_DARK,
+                )
+            });
             for z in [0.4, hf * 0.5, hf - 0.4] {
                 self.put(
                     hinge,
@@ -491,28 +524,35 @@ impl Builder {
 
     fn robot(&mut self, o: Affine3A, variant: u32, phase: f32) {
         let base = self.robot_base(300 + 50 * (variant % 3));
-        self.put(base, o, color::GOLD);
-        self.bolt_circle(o * at(Vec3::Z * 0.04), 12, 0.38 + 0.06 * (variant % 3) as f32, 16, 60);
+        let mut parent = self.put(base, o, color::GOLD);
+        self.under(parent, |b| {
+            b.bolt_circle(o * at(Vec3::Z * 0.04), 12, 0.38 + 0.06 * (variant % 3) as f32, 16, 60)
+        });
         let links = [(800, 140), (900, 110), (700, 90), (300, 70), (150, 55)];
         let mut xf = o * at(Vec3::Z * (0.44 + 0.06 * (variant % 3) as f32)) * Affine3A::from_rotation_z(phase);
         for (k, (len, r)) in links.iter().enumerate() {
             let link = self.robot_link(*len, *r);
             let bend_angle = [0.6, -1.2, 0.9, -0.5, 0.3][k] + phase * 0.2;
             xf *= Affine3A::from_rotation_y(bend_angle);
-            self.put(link, xf, color::GOLD);
-            self.bolt_circle(
-                xf * at_rot(Vec3::new(0.0, -(*r as f32) / 1000.0 * 1.1, 0.0), z_to_y()),
-                8,
-                *r as f32 / 1000.0 * 0.7,
-                8,
-                20,
-            );
+            // Each link hangs on the one before it, the first on the base.
+            parent = self.under(parent, |b| b.put(link, xf, color::GOLD));
+            self.under(parent, |b| {
+                b.bolt_circle(
+                    xf * at_rot(Vec3::new(0.0, -(*r as f32) / 1000.0 * 1.1, 0.0), z_to_y()),
+                    8,
+                    *r as f32 / 1000.0 * 0.7,
+                    8,
+                    20,
+                )
+            });
             xf *= at(Vec3::Z * (*len as f32 / 1000.0));
         }
         let gripper = self.plate(160, 40, 120);
-        for s in [-1.0f32, 1.0] {
-            self.put(gripper, xf * at(Vec3::new(0.0, s * 0.06, 0.0)), color::STEEL_DARK);
-        }
+        self.under(parent, |b| {
+            for s in [-1.0f32, 1.0] {
+                b.put(gripper, xf * at(Vec3::new(0.0, s * 0.06, 0.0)), color::STEEL_DARK);
+            }
+        });
     }
 
     fn pipe_rack(&mut self, o: Affine3A, len: f32, v: u32) {
@@ -721,6 +761,7 @@ pub fn factory(params: &FactoryParams) -> Scene {
         rng: fastrand::Rng::with_seed(params.seed),
         detail: params.detail,
         variety: params.variety,
+        parent: None,
     };
     // Measure one line to size the hall grid.
     let per_line = {
@@ -848,5 +889,30 @@ mod tests {
             );
         }
         assert!(s.meshes.iter().all(|m| m.triangle_count() > 0));
+    }
+
+    #[test]
+    fn parents_come_first_and_chain_robots() {
+        let s = factory(&FactoryParams {
+            parts: 20_000,
+            ..Default::default()
+        });
+        for (i, inst) in s.instances.iter().enumerate() {
+            assert!(inst.parent.is_none_or(|p| (p as usize) < i), "instance {i}");
+        }
+        let name = |i: usize| s.meshes[s.instances[i].mesh as usize].name.as_str();
+        let (mut links, mut doors) = (0, 0);
+        for (i, inst) in s.instances.iter().enumerate() {
+            let p = inst.parent.map(|p| name(p as usize));
+            if name(i).starts_with("robot_link") {
+                links += 1;
+                assert!(p.is_some_and(|p| p.starts_with("robot_link") || p.starts_with("robotbase")));
+            }
+            if name(i).starts_with("door") {
+                doors += 1;
+                assert!(p.is_some_and(|p| p.starts_with("cabinet")));
+            }
+        }
+        assert!(links > 0 && doors > 0);
     }
 }

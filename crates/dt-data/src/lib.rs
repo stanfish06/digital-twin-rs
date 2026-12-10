@@ -7,17 +7,20 @@
 //!   [`Bindings::apply`] writes the dirty signals into an [`InstanceStates`] table.
 //! - [`Event`] and [`Sink`]: UI events in CloudEvents attribute names, and the bounded queue
 //!   each event consumer reads from. [`Bus`]: the viewer's event queue with hooks.
+//! - [`Motions`]: document motion entries resolved to parts; moves parts and their children.
 //! - [`Document`]: bindings, panels and rules; [`Resolver`] fills panel templates from the
 //!   store.
 
 mod binding;
 mod event;
+mod motion;
 mod signal;
 mod state;
 mod ui;
 
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
+pub use motion::{Axis, Drive, DriveSpec, MotionPart, MotionSelect, MotionSpec, Motions, StepSpec, Wave};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use state::{InstanceState, InstanceStates};
 pub use ui::{

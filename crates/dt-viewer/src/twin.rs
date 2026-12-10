@@ -9,17 +9,19 @@
 use crate::present::{self, Ctx, Parts};
 use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg};
 use dt_data::{
-    Action, Bindings, Bus, Catalog, Document, Event, History, InstanceState, InstanceStates, Node, PanelSpec, PartInfo,
-    Place, Quality, Resolver, Sample, SignalId, Store, Subject, SubjectFrom, action_sample,
+    Action, Bindings, Bus, Catalog, Document, Event, History, InstanceState, InstanceStates, MotionPart, Motions, Node,
+    PanelSpec, PartInfo, Place, Quality, Resolver, Sample, SignalId, Store, Subject, SubjectFrom, action_sample,
 };
-use dt_renderer::{Camera, InstanceStyle, Pick, RenderScene, Renderer, STATE_SELECTED};
-use glam::Vec3;
+use dt_renderer::{Camera, GpuInstance, InstanceStyle, Pick, RenderScene, Renderer, STATE_SELECTED};
+use glam::{Affine3A, Vec3};
 
 /// A panel on screen: the document's panel `spec`, about part `subject`, at `anchor`.
 #[derive(Clone, Debug)]
 pub struct Open {
     pub spec: usize,
     pub subject: Option<usize>,
+    /// In the subject's frame when there is a subject, so the panel moves with its part;
+    /// otherwise in world space.
     pub anchor: Option<[f32; 3]>,
 }
 
@@ -31,6 +33,20 @@ pub struct World {
     ordinals: Vec<usize>,
     /// World center xyz and radius of each instance, for markers.
     centers: Vec<[f32; 4]>,
+    /// Scene transform of each instance, and its transform now (moved by `motions`).
+    rest: Vec<Affine3A>,
+    pub poses: Vec<Affine3A>,
+    /// Mesh, material and PartId words of each instance, for uploading moved instances.
+    tails: Vec<[u32; 4]>,
+    /// Bounding sphere of each mesh (center xyz, radius) and its name.
+    spheres: Vec<[f32; 4]>,
+    mesh_names: Vec<String>,
+    parents: Vec<Option<usize>>,
+    motions: Motions,
+    /// Instances moved by the previous document's motions, to put back at rest.
+    stale: Vec<usize>,
+    /// Time of the last `animate`, in seconds.
+    motion_time: Option<f64>,
     pub catalog: Catalog,
     pub store: Store,
     /// Recent samples of the signals charts and trails read.
@@ -85,6 +101,7 @@ impl World {
             }
         };
         self.states.mark_all();
+        self.load_motions(&document);
         self.open = document
             .panels
             .iter()
@@ -116,6 +133,47 @@ impl World {
         self.document = document;
     }
 
+    fn load_motions(&mut self, document: &Document) {
+        let parts: Vec<MotionPart> = (0..self.part_ids.len())
+            .map(|i| MotionPart {
+                part_id: self.part_ids[i],
+                family: &self.families[i],
+                mesh: self
+                    .mesh_names
+                    .get(self.tails[i][0] as usize)
+                    .map_or(&self.families[i], |m| m),
+                n: self.ordinals[i],
+                parent: self.parents[i],
+            })
+            .collect();
+        for &i in self.motions.affected() {
+            self.poses[i] = self.rest[i];
+            self.stale.push(i);
+        }
+        self.motions = match Motions::resolve(&document.motions, &parts, &mut self.catalog) {
+            Ok(m) => m,
+            Err(e) => {
+                log::error!("motions rejected: {e}");
+                Motions::default()
+            }
+        };
+        self.motion_time = None;
+        if !document.motions.is_empty() {
+            log::info!(
+                "motions: {} entries moving {} parts",
+                document.motions.len(),
+                self.motions.affected().len()
+            );
+        }
+    }
+
+    /// World bounding sphere of instance `i` at its current pose.
+    fn sphere(&self, i: usize) -> [f32; 4] {
+        let s = self.spheres[self.tails[i][0] as usize];
+        let c = self.poses[i].transform_point3(Vec3::new(s[0], s[1], s[2]));
+        [c.x, c.y, c.z, s[3]]
+    }
+
     /// Runs one rule or button action about part `subject`; `at` anchors opened world panels.
     pub fn run(&mut self, action: &Action, subject: Option<usize>, at: Option<[f32; 3]>) {
         match action {
@@ -130,11 +188,12 @@ impl World {
                 let replaces = popup(&panels[spec]);
                 self.open
                     .retain(|o| o.spec != spec && !(replaces && popup(&panels[o.spec])));
-                self.open.push(Open {
-                    spec,
-                    subject,
-                    anchor: at,
-                });
+                // Keep the anchor in the subject's frame so the panel follows a moving part.
+                let anchor = match (at, subject) {
+                    (Some(a), Some(i)) => Some(self.poses[i].inverse().transform_point3(Vec3::from(a)).to_array()),
+                    (a, _) => a,
+                };
+                self.open.push(Open { spec, subject, anchor });
             }
             Action::Close(id) => {
                 let panels = &self.document.panels;
@@ -240,6 +299,21 @@ pub struct Twin {
     pub collect_events: bool,
 }
 
+fn gpu_instance(x: &Affine3A, [mesh, material, part_lo, part_hi]: [u32; 4]) -> GpuInstance {
+    let (m, t) = (x.matrix3, x.translation);
+    GpuInstance {
+        rows: [
+            [m.x_axis.x, m.y_axis.x, m.z_axis.x, t.x],
+            [m.x_axis.y, m.y_axis.y, m.z_axis.y, t.y],
+            [m.x_axis.z, m.y_axis.z, m.z_axis.z, t.z],
+        ],
+        mesh,
+        material,
+        part_lo,
+        part_hi,
+    }
+}
+
 /// Glob patterns of the signals the document's charts and trails read.
 fn history_patterns(doc: &Document) -> Vec<String> {
     fn pattern(t: &str) -> String {
@@ -278,7 +352,8 @@ fn expand_title(t: &str, s: Option<&Subject>) -> String {
 
 impl Twin {
     /// `families` holds the mesh family of each mesh. With `url`, joins a runtime as a viewer.
-    pub fn new(source: &str, scene: &RenderScene, families: &[String], url: Option<&str>) -> Self {
+    pub fn new(source: &str, scene: &RenderScene, meta: &crate::Meta, url: Option<&str>) -> Self {
+        let families = &meta.families;
         let conn = url.map(|url| {
             let c = Connection::connect(url);
             c.send(&ClientMsg::Hello {
@@ -318,8 +393,34 @@ impl Twin {
                 [c.x, c.y, c.z, s[3] * k]
             })
             .collect();
+        let rest: Vec<Affine3A> = scene
+            .instances
+            .iter()
+            .map(|i| {
+                let r = i.rows;
+                Affine3A::from_cols_array(&[
+                    r[0][0], r[1][0], r[2][0], r[0][1], r[1][1], r[2][1], r[0][2], r[1][2], r[2][2], r[0][3], r[1][3],
+                    r[2][3],
+                ])
+            })
+            .collect();
         let world = World {
             centers,
+            poses: rest.clone(),
+            rest,
+            tails: scene
+                .instances
+                .iter()
+                .map(|i| [i.mesh, i.material, i.part_lo, i.part_hi])
+                .collect(),
+            spheres: scene.meshes.iter().map(|m| m.sphere).collect(),
+            mesh_names: meta.meshes.clone(),
+            parents: (0..scene.instances.len())
+                .map(|i| meta.parents.get(i).copied().flatten().map(|p| p as usize))
+                .collect(),
+            motions: Motions::default(),
+            stale: Vec::new(),
+            motion_time: None,
             history: History::default(),
             history_patterns: Vec::new(),
             part_ids: scene
@@ -544,6 +645,75 @@ impl Twin {
         }
     }
 
+    /// Whether document motions are moving parts, so every frame differs.
+    pub fn animating(&self) -> bool {
+        !self.world.motions.is_empty()
+    }
+
+    /// Moves parts to their motion poses at `time` seconds: updates poses and centers and
+    /// rewrites the moved instances. Runs after `update`, so signal motions see this frame's values.
+    pub fn animate(&mut self, renderer: &mut Renderer, queue: &wgpu::Queue, time: f64) {
+        let w = &mut self.world;
+        if w.motions.is_empty() && w.stale.is_empty() {
+            return;
+        }
+        let dt = w.motion_time.map_or(0.0, |t0| (time - t0).max(0.0));
+        w.motion_time = Some(time);
+        w.motions.evaluate(time, dt, &w.store, &w.rest, &mut w.poses);
+        let mut moved = std::mem::take(&mut w.stale);
+        moved.extend_from_slice(w.motions.affected());
+        moved.sort_unstable();
+        moved.dedup();
+        for &i in &moved {
+            w.centers[i] = w.sphere(i);
+        }
+        // One write per run of nearby instances; the gaps carry their current poses.
+        const GAP: usize = 8;
+        let mut k = 0;
+        while k < moved.len() {
+            let first = moved[k];
+            let mut last = first;
+            while k < moved.len() && moved[k] <= last + GAP {
+                last = moved[k];
+                k += 1;
+            }
+            let run: Vec<GpuInstance> = (first..=last).map(|i| gpu_instance(&w.poses[i], w.tails[i])).collect();
+            renderer.set_instances(queue, first, &run);
+        }
+    }
+
+    /// What motion did, for headless checks: every moved part with its mesh, parent, rest and
+    /// current transforms (3x4 rows), and the signal values the motions read.
+    pub fn motion_report(&self) -> serde_json::Value {
+        let w = &self.world;
+        let rows = |x: &Affine3A| gpu_instance(x, [0; 4]).rows;
+        let parts: Vec<serde_json::Value> = w
+            .motions
+            .affected()
+            .iter()
+            .map(|&i| {
+                serde_json::json!({
+                    "instance": i,
+                    "part": w.part_ids[i],
+                    "mesh": w.mesh_names.get(w.tails[i][0] as usize),
+                    "family": w.families[i],
+                    "n": w.ordinals[i],
+                    "parent": w.parents[i],
+                    "own": w.motions.has_steps(i),
+                    "rest": rows(&w.rest[i]),
+                    "pose": rows(&w.poses[i]),
+                })
+            })
+            .collect();
+        let signals: serde_json::Map<String, serde_json::Value> = w
+            .motions
+            .signals()
+            .into_iter()
+            .filter_map(|id| Some((w.catalog.path(id)?.to_owned(), w.store.get(id)?.into())))
+            .collect();
+        serde_json::json!({ "parts": parts, "signals": signals })
+    }
+
     /// Uploads changed instance styles.
     pub fn upload(&mut self, renderer: &mut Renderer, queue: &wgpu::Queue) {
         if let Some((a, b)) = self.world.states.take_dirty() {
@@ -577,7 +747,10 @@ impl Twin {
                     Some(p) => dt_ui::Anchor::World(p.to_array()),
                     None => continue,
                 },
-                (Place::World, None, Some(a)) => dt_ui::Anchor::World(a),
+                (Place::World, None, Some(a)) => dt_ui::Anchor::World(match o.subject {
+                    Some(i) => w.poses[i].transform_point3(Vec3::from(a)).to_array(),
+                    None => a,
+                }),
                 // A world panel opened without a position has nowhere to go.
                 (Place::World, None, None) => continue,
             };

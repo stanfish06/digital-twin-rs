@@ -24,6 +24,9 @@ pub struct Document {
     /// Paths, trails and markers drawn in the scene (record D27).
     #[serde(default)]
     pub scene: Vec<SceneSpec>,
+    /// Part motions (record D31).
+    #[serde(default)]
+    pub motions: Vec<crate::MotionSpec>,
     /// Style every panel starts from; a panel's `style` overrides it field by field.
     #[serde(default)]
     pub theme: PanelStyle,

@@ -19,6 +19,11 @@ export const Camera = Schema.Struct({ eye: Vec3, target: Vec3, fov_y_deg: Schema
 export type Camera = typeof Camera.Type;
 export const decodeCamera = Schema.decodeUnknownSync(Schema.fromJsonString(Camera));
 
+/** Bounding sphere of a part where it is now: center x, y, z and radius. */
+export const Sphere = Schema.Tuple([Schema.Number, Schema.Number, Schema.Number, Schema.Number]);
+export type Sphere = typeof Sphere.Type;
+export const decodeSphere = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.NullOr(Sphere)));
+
 export const decodeParts = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Number)),
 );
@@ -36,6 +41,7 @@ export interface TwinDocument {
   panels?: readonly unknown[];
   rules?: readonly unknown[];
   scene?: readonly unknown[];
+  motions?: readonly unknown[];
   theme?: Readonly<Record<string, unknown>>;
 }
 

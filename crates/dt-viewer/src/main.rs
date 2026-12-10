@@ -50,7 +50,8 @@ struct Args {
     #[arg(long, default_value = "closeup")]
     view: String,
     /// Render every named view (or only those in --views) to DIR/<view>.png and exit. Shots with
-    /// panels also write DIR/<view>-ui.json, shots with scene overlays DIR/<view>-scene.json.
+    /// panels also write DIR/<view>-ui.json, shots with scene overlays DIR/<view>-scene.json,
+    /// shots with document motions DIR/<view>-motion.json.
     #[arg(long)]
     shots: Option<String>,
     /// Comma-separated subset of views for --shots.
@@ -117,7 +118,13 @@ impl Args {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn meta_json(meta: &Meta, parts: usize) -> serde_json::Value {
-    serde_json::json!({ "parts": parts, "views": meta.views, "families": meta.families })
+    serde_json::json!({
+        "parts": parts,
+        "views": meta.views,
+        "families": meta.families,
+        "meshes": meta.meshes,
+        "parents": meta.parents,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -177,6 +184,8 @@ fn build_scene(args: &Args) -> (RenderScene, Meta) {
         Meta {
             views: scene.views,
             families,
+            meshes: scene.meshes.iter().map(|m| m.name.clone()).collect(),
+            parents: scene.instances.iter().map(|i| i.parent).collect(),
         },
     )
 }
@@ -370,6 +379,7 @@ async fn render_shots(
             last = t0;
             twin.update();
             twin.upload(&mut renderer, queue);
+            twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
             twin.sync_panels(&mut ui);
             ui.tick(dt);
             let p0 = web_time::Instant::now();
@@ -401,6 +411,7 @@ async fn render_shots(
         }
         twin.update();
         twin.upload(&mut renderer, queue);
+        twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
         twin.sync_panels(&mut ui);
         // Without timed frames, settle springs and fade-ins so the shot shows final values.
         ui.tick(if args.frames == 0 {
@@ -455,6 +466,12 @@ async fn render_shots(
         let tree = ui.tree();
         if tree.as_array().is_some_and(|t| !t.is_empty()) {
             out.push((format!("{name}-ui.json"), serde_json::to_vec_pretty(&tree)?));
+        }
+        if twin.animating() {
+            out.push((
+                format!("{name}-motion.json"),
+                serde_json::to_vec(&twin.motion_report())?,
+            ));
         }
         if !twin.marks.is_empty() {
             out.push((format!("{name}-scene.json"), serde_json::to_vec_pretty(&twin.marks)?));
@@ -736,7 +753,7 @@ fn main() -> Result<()> {
         None => None,
     };
     let (env, light) = environment(&args, hdr)?;
-    let mut twin = Twin::new("viewer-native", &scene, &meta.families, args.connect.as_deref());
+    let mut twin = Twin::new("viewer-native", &scene, &meta, args.connect.as_deref());
     if let Some(dir) = &args.shots {
         let instance = new_instance(None);
         let (device, queue) = pollster::block_on(request_device(&instance, None))?;
@@ -780,7 +797,7 @@ fn main() {
                 None => None,
             };
             let (env, light) = environment(&args, hdr)?;
-            let mut twin = Twin::new("viewer-web", &scene, &meta.families, args.connect.as_deref());
+            let mut twin = Twin::new("viewer-web", &scene, &meta, args.connect.as_deref());
             if let Some(dir) = &args.shots {
                 let instance = new_instance(None);
                 let (device, queue) = request_device(&instance, None).await?;
