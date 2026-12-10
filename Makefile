@@ -96,8 +96,10 @@ DENO := $(RUN) deno run --allow-net
 CHECK_PANELS := $(RUN) deno run --allow-read scripts/check-panels.ts
 CHECK_HUD := $(RUN) deno run --allow-read scripts/check-hud.ts
 CHECK_SCIFI := $(RUN) deno run --allow-read scripts/check-scifi.ts
+CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
+PARTICLES := crates/dt-runtime/documents/particles.json
 # The live checks: the closeup with a click, then the aisle with the AGVs; timed frames fill charts.
 LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 60 --connect $(STREAM) --pick $(PICK)
 LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
@@ -111,6 +113,10 @@ HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --fra
 SCIFI_GEN = --mode scifi --hz 30 --seconds 60
 SCIFI_VIEWS ?= closeup,aisle,mezzanine,overview
 SCIFI_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --cosmic-background --views $(SCIFI_VIEWS) --frames 120 --connect $(STREAM)
+# The GPU particle simulation: 65k airflow + thermal plume particles deflecting around factory obstacles.
+PARTICLES_GEN = --mode particles --hz 30 --seconds 60
+PARTICLES_VIEWS ?= closeup,aisle,mezzanine,overview
+PARTICLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views $(PARTICLES_VIEWS) --frames 90 --connect $(STREAM)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
 
@@ -235,6 +241,40 @@ scifi-viewer: ## Interactive sci-fi command deck: starts runtime, signal-gen and
 	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode scifi --hz 30 > /dev/null & gen=$$!; \
 	sleep 1; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --cosmic-background --connect $(STREAM) $(ARGS)
+
+.PHONY: particles-check
+particles-check: ## GPU particle simulation run: runtime with documents/particles.json, 65k airflow + thermal plume particles deflecting around factory obstacles (shots/particles-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/particles-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(PARTICLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(PARTICLES_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(PARTICLES_ARGS) --shots shots/particles-native $(ARGS); \
+	$(CHECK_PARTICLES) shots/particles-native --views $(PARTICLES_VIEWS)
+
+.PHONY: particles-check-web
+particles-check-web: web-viewer ## particles-check with the viewer in Chromium WebGPU (shots/particles-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/particles-web
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(PARTICLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(PARTICLES_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(PARTICLES_ARGS) --shots particles-web $(ARGS)"; \
+	$(CHECK_PARTICLES) shots/particles-web --views $(PARTICLES_VIEWS)
+
+.PHONY: particles-viewer
+particles-viewer: ## Interactive GPU particle simulation: starts runtime, signal-gen and native viewer
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(PARTICLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode particles --hz 30 > /dev/null & gen=$$!; \
+	sleep 1; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --connect $(STREAM) $(ARGS)
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000

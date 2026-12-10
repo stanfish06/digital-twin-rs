@@ -9,7 +9,8 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/state.rs`: `InstanceState` and `InstanceStates` with the written range for upload.
 - `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `Bus` (event queue with hooks, D23), `rfc3339`.
 - `src/motion.rs`: `MotionSpec` (the document's `motions` entries: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31.
-- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, theme), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26, D32), `PanelStyle` with `shape: Option<ShapeSpec>`, `SceneSpec` and `LineSpec` (D27), `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
+- `src/sim.rs`: `SimSpec`, `ParamValue` (constant or signal binding), `SimParamsSpec`, `EmitterSpec`, `ProbeSpec`, `ParticleStyleSpec` (the document's `sim` entries, D17).
+- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, theme), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26, D32), `PanelStyle` with `shape: Option<ShapeSpec>`, `SceneSpec` and `LineSpec` (D27), `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
 
 ## Rules
 

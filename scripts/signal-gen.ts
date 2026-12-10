@@ -1,10 +1,11 @@
 // Streams synthetic signals to a dt-runtime over its WebSocket.
 //
 //   deno run --allow-net scripts/signal-gen.ts [--url ws://127.0.0.1:8320/v1/stream]
-//     [--mode factory|launch|scifi] [--hz 10] [--seconds 0 (run until stopped)]
-//     factory: [--motors 200] [--cabinets 120] [--agvs 2] [--robots 40]
-//     launch:  [--met -15 (mission clock at start, seconds)] [--rate 1 (clock speed)]
-//     scifi:   factory signals plus plant command-deck telemetry (clock, OEE, power, cell 2)
+//     [--mode factory|launch|scifi|particles] [--hz 10] [--seconds 0 (run until stopped)]
+//     factory:   [--motors 200] [--cabinets 120] [--agvs 2] [--robots 40]
+//     launch:    [--met -15 (mission clock at start, seconds)] [--rate 1 (clock speed)]
+//     scifi:     factory signals plus plant command-deck telemetry (clock, OEE, power, cell 2)
+//     particles: factory motor temperatures plus HVAC supply wind/turbulence and exhaust thermal plumes
 //
 // factory (crates/dt-runtime/documents/factory.json): motor temperatures swing between 25 and
 // 95 degC with a different phase per motor, so they cross the 60 and 80 thresholds; each cabinet
@@ -188,6 +189,25 @@ function scifi(t: number): Sample[] {
   return samples;
 }
 
+// Airflow & thermal plume simulation (crates/dt-runtime/documents/particles.json): drives HVAC
+// intake wind, cross-breeze, curl turbulence and thermal exhaust temperatures alongside motor heat.
+function particles(t: number): Sample[] {
+  const samples = factory(t);
+  const wind = 3.6 + 1.1 * Math.sin(0.35 * t);
+  const cross = 0.25 + 0.35 * Math.cos(0.22 * t);
+  const turb = 1.15 + 0.35 * Math.sin(0.5 * t + 0.7);
+  const exhaustTemp = 84.0 + 10.0 * Math.sin(0.28 * t);
+  samples.push(
+    { path: "hvac/supply/wind", value: wind },
+    { path: "hvac/supply/cross", value: cross },
+    { path: "hvac/supply/turb", value: turb },
+    { path: "hvac/supply/temp", value: 19.0 },
+    { path: "hvac/ambient/temp", value: 21.0 },
+    { path: "hvac/exhaust/temp", value: exhaustTemp },
+  );
+  return samples;
+}
+
 const ws = new WebSocket(args.url);
 ws.onerror = (e) => {
   console.error("websocket error", (e as ErrorEvent).message ?? e);
@@ -200,7 +220,13 @@ ws.onopen = () => {
   let frames = 0;
   const timer = setInterval(() => {
     const t = (performance.now() - start) / 1000;
-    const samples = args.mode === "launch" ? launch(metStart + t * rate) : args.mode === "scifi" ? scifi(t) : factory(t);
+    const samples = args.mode === "launch"
+      ? launch(metStart + t * rate)
+      : args.mode === "scifi"
+      ? scifi(t)
+      : args.mode === "particles"
+      ? particles(t)
+      : factory(t);
     ws.send(JSON.stringify({ type: "write", samples }));
     if (++frames % (hz * 5) === 0) console.log(`t=${t.toFixed(0)}s, ${samples.length} signals per frame`);
     if (seconds > 0 && t >= seconds) {

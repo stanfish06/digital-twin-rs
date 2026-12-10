@@ -15,6 +15,7 @@ mod binding;
 mod event;
 mod motion;
 mod signal;
+mod sim;
 mod state;
 mod ui;
 
@@ -22,6 +23,10 @@ pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_co
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
 pub use motion::{Axis, Drive, DriveSpec, MotionPart, MotionSelect, MotionSpec, Motions, StepSpec, Wave};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
+pub use sim::{
+    EmitterSpec, ParamValue, ParticleColorBySpec, ParticleStyleSpec, ProbeSpec, SimParamsSpec, SimProvenance,
+    SimSolverKind, SimSpec,
+};
 pub use state::{InstanceState, InstanceStates};
 pub use ui::{
     Action, Align, ArchEdge, BoxSpec, Coord, Dock, Document, GlassKind, GlassLook, GlassSpec, Justify, LineSpec,

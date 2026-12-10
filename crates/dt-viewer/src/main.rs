@@ -21,7 +21,7 @@ use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings};
 use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
-use dt_viewer::{Button, Meta, Sky, Stage, Twin, overlays, request_device};
+use dt_viewer::{Button, Meta, SimManager, Sky, Stage, Twin, overlays, request_device};
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -298,6 +298,11 @@ async fn render_shots(
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
     let mut ui = dt_ui::Ui::new(device).map_err(anyhow::Error::msg)?;
+    let mut sims = SimManager::new(scene);
+    sims.sync(device, twin);
+    if args.frames == 0 && !sims.is_empty() {
+        sims.warm_steps(device, queue, &mut renderer, twin, 90);
+    }
     let clock = web_time::Instant::now();
     // Cleared at the end of each timed frame; mapping it waits for the GPU.
     let fence = device.create_buffer(&wgpu::BufferDescriptor {
@@ -392,13 +397,16 @@ async fn render_shots(
             let time = clock.elapsed().as_secs_f32();
             renderer.settings.time = time;
             twin.sync_scene(&mut renderer, device, queue, time);
+            sims.sync(device, twin);
             renderer.prepare(queue, &cam, light);
             ui.place(renderer.view_proj(), cam.eye, (w, h));
             let mut enc = device.create_command_encoder(&Default::default());
+            sims.step(device, queue, &mut enc, &mut renderer, twin, dt.max(1.0 / 60.0));
             renderer.encode(&mut enc, &view);
             renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(&ui));
             enc.clear_buffer(&fence, 0, None);
             queue.submit([enc.finish()]);
+            sims.after_submit(device, twin);
             map_read(device, &fence).await?;
             fence.unmap();
             timing.push((t0.elapsed().as_secs_f64() * 1e3, paint_ms));
@@ -427,6 +435,7 @@ async fn render_shots(
         let time = clock.elapsed().as_secs_f32();
         renderer.settings.time = time;
         twin.sync_scene(&mut renderer, device, queue, time);
+        sims.sync(device, twin);
         renderer.prepare(queue, &cam, light);
         ui.place(renderer.view_proj(), cam.eye, (w, h));
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -436,8 +445,14 @@ async fn render_shots(
             mapped_at_creation: false,
         });
         let mut enc = device.create_command_encoder(&Default::default());
+        sims.step(device, queue, &mut enc, &mut renderer, twin, 1.0 / 60.0);
         renderer.encode(&mut enc, &view);
         renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(&ui));
+        let sim_sample_bufs = if !sims.is_empty() {
+            sims.encode_sample_readback(device, &mut enc, 1024)
+        } else {
+            Vec::new()
+        };
         enc.copy_texture_to_buffer(
             tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -451,7 +466,17 @@ async fn render_shots(
             tex.size(),
         );
         queue.submit([enc.finish()]);
+        sims.after_submit(device, twin);
         map_read(device, &buffer).await?;
+        let mut sim_samples: Vec<(usize, Vec<dt_sim::ParticleRecord>)> = Vec::with_capacity(sim_sample_bufs.len());
+        for (idx, count, sbuf) in sim_sample_bufs {
+            map_read(device, &sbuf).await?;
+            let range = sbuf.get_mapped_range(..)?;
+            let recs: &[dt_sim::ParticleRecord] = bytemuck::cast_slice(&range);
+            sim_samples.push((idx, recs[..count as usize].to_vec()));
+            drop(range);
+            sbuf.unmap();
+        }
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         {
             let data = buffer.get_mapped_range(..)?;
@@ -479,6 +504,12 @@ async fn render_shots(
         }
         if !twin.marks.is_empty() {
             out.push((format!("{name}-scene.json"), serde_json::to_vec_pretty(&twin.marks)?));
+        }
+        if !sims.is_empty() {
+            out.push((
+                format!("{name}-sim.json"),
+                serde_json::to_vec_pretty(&sims.build_report(&sim_samples))?,
+            ));
         }
         out.push((format!("{name}.png"), png_bytes));
     }
