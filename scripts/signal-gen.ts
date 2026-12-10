@@ -1,11 +1,12 @@
 // Streams synthetic signals to a dt-runtime over its WebSocket, for the example bindings in
-// crates/dt-runtime/bindings/factory.json.
+// crates/dt-runtime/documents/factory.json.
 //
 //   deno run --allow-net scripts/signal-gen.ts [--url ws://127.0.0.1:8320/v1/stream]
 //     [--motors 200] [--cabinets 120] [--hz 10] [--seconds 0 (run until stopped)]
 //
 // Motor temperatures swing between 25 and 95 degC with a different phase per motor, so they cross
-// the 60 and 80 thresholds; each cabinet raises its alarm about 10% of the time.
+// the 60 and 80 thresholds; each cabinet raises its alarm about 10% of the time and has its door
+// open about a third of the time.
 
 import { parseArgs } from "jsr:@std/cli@1/parse-args";
 
@@ -39,6 +40,7 @@ ws.onopen = () => {
     }
     for (let i = 0; i < cabinets; i++) {
       samples.push({ path: `line/cabinet/${i}/alarm`, value: Math.sin(0.15 * t + 3 * phase(i)) > 0.95 ? 1 : 0 });
+      samples.push({ path: `line/cabinet/${i}/door`, value: Math.sin(0.05 * t + 5 * phase(i)) > 0.5 ? 1 : 0 });
     }
     ws.send(JSON.stringify({ type: "write", samples }));
     if (++frames % (hz * 5) === 0) console.log(`t=${t.toFixed(0)}s, ${samples.length} signals per frame`);

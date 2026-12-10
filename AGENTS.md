@@ -13,6 +13,7 @@ Read a module's `AGENTS.md` before editing in it.
 - `crates/dt-data/`: signal catalog and store, bindings to instance state, UI events (Rust, wasm32).
 - `crates/dt-api/`: wire protocol, WebSocket client for native and browser, REST and WebSocket server (Rust, axum, tokio, Arrow IPC, wasm32).
 - `crates/dt-runtime/`: headless runtime that serves the API with a binding document (Rust, tokio).
+- `crates/dt-ui/`: UI panels: text layout, vello painting into textures, world and HUD placement, hit testing (Rust, vello, parley, wgpu, wasm32).
 
 ## Tasks
 

@@ -1,13 +1,14 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Data) and records D14 to D16 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Data) and records D14 to D16 and D23 in `docs/design.md`.
 
 ## Layout
 
 - `src/signal.rs`: `Catalog` (path to dense id), `Store` (struct-of-arrays latest values, dirty list, write epochs), `Sample`, `Quality`.
 - `src/binding.rs`: `Binding` (the scene-file JSON form), `Selector`, `Mapping` (thresholds, scale), `Target` (color, highlight, visible), and `Bindings` (resolved per signal, applied to dirty signals).
 - `src/state.rs`: `InstanceState` and `InstanceStates` with the written range for upload.
-- `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `rfc3339`.
+- `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `Bus` (event queue with hooks, D23), `rfc3339`.
+- `src/ui.rs`: `Document` (bindings, panels, rules), `PanelSpec` and `RowSpec`, `Rule` and `Action`, `Resolver` (panel templates to `PanelView` from the store), `action_sample` (what `set` and `toggle` write).
 
 ## Rules
 
@@ -15,3 +16,5 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - Builds for wasm32: no threads, no I/O, no tokio.
 - Binding templates: `{n}` is the part's position among the selected parts, `{part}` its PartId. Bindings never write signals (D16).
 - Values are f64 for now; booleans are 0 and 1.
+- Panel and action templates use the binding placeholders plus `{family}`; `{n}` counts within the part's family, which equals a family binding's `{n}`.
+- Values that actions write stay in the local store; they are not signal writes to the runtime (D16).

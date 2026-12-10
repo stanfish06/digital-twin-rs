@@ -81,14 +81,15 @@ g1-web-bevy: web-bevy ## G1 Bevy baseline in Chromium (PARTS=..., ARGS=..., e.g.
 # Live data: dt-runtime serves the API; scripts write signals and print UI events.
 API := 127.0.0.1:8320
 STREAM := ws://$(API)/v1/stream
-BINDINGS ?= crates/dt-runtime/bindings/factory.json
+DOCUMENT ?= crates/dt-runtime/documents/factory.json
 DENO := $(RUN) deno run --allow-net
+CHECK_PANELS := $(RUN) deno run --allow-read scripts/check-panels.ts
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
 
 .PHONY: runtime
-runtime: ## API server with the example bindings (BINDINGS=...); viewers join with ARGS="--connect ws://127.0.0.1:8320/v1/stream"
-	$(CARGO) run --release -p dt-runtime -- --listen $(API) --bindings $(BINDINGS)
+runtime: ## API server with the example document (DOCUMENT=...); viewers join with ARGS="--connect ws://127.0.0.1:8320/v1/stream"
+	$(CARGO) run --release -p dt-runtime -- --listen $(API) --document $(DOCUMENT)
 
 .PHONY: signal-gen
 signal-gen: ## Stream synthetic motor temperatures and cabinet alarms to the runtime (ARGS=..., e.g. ARGS="--hz 30")
@@ -99,30 +100,32 @@ events: ## Print UI events from the runtime (ARGS=..., e.g. ARGS="--types dt.par
 	$(DENO) scripts/events.ts --url $(STREAM) $(ARGS)
 
 .PHONY: live-check
-live-check: ## Scripted run: runtime, signals, a native viewer shot with a click; passes when the click event arrives
+live-check: ## Scripted run: runtime, signals, a native viewer shot with a click; passes when the click event arrives and the motor panel opens and follows the camera
 	$(CARGO) build --release -p dt-runtime -p dt-viewer
 	@mkdir -p shots/live-native
 	@set -e; \
-	$(RUN) ./target/release/dt-runtime --listen $(API) --bindings $(BINDINGS) & rt=$$!; \
+	$(RUN) ./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) & rt=$$!; \
 	trap 'kill $$rt $$gen $$ev 2>/dev/null || true' EXIT; sleep 1; \
 	$(DENO) scripts/signal-gen.ts --url $(STREAM) --seconds 30 > /dev/null & gen=$$!; \
 	$(DENO) scripts/events.ts --url $(STREAM) --types dt.part.click --count 1 --seconds 25 > shots/live-native/events.jsonl & ev=$$!; \
 	sleep 2; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --connect $(STREAM) --pick $(PICK) --shots shots/live-native $(ARGS); \
-	wait $$ev; echo "click event:"; cat shots/live-native/events.jsonl
+	wait $$ev; echo "click event:"; cat shots/live-native/events.jsonl; \
+	$(CHECK_PANELS) shots/live-native
 
 .PHONY: live-check-web
 live-check-web: web-viewer ## live-check with the viewer in Chromium; shots and events in shots/live-web
 	$(CARGO) build --release -p dt-runtime
 	@mkdir -p shots/live-web
 	@set -e; \
-	$(RUN) ./target/release/dt-runtime --listen $(API) --bindings $(BINDINGS) & rt=$$!; \
+	$(RUN) ./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) & rt=$$!; \
 	trap 'kill $$rt $$gen $$ev 2>/dev/null || true' EXIT; sleep 1; \
 	$(DENO) scripts/signal-gen.ts --url $(STREAM) --seconds 40 > /dev/null & gen=$$!; \
 	$(DENO) scripts/events.ts --url $(STREAM) --types dt.part.click --count 1 --seconds 35 > shots/live-web/events.jsonl & ev=$$!; \
 	sleep 2; \
 	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --connect $(STREAM) --pick $(PICK) --shots live-web $(ARGS)"; \
-	wait $$ev; echo "click event:"; cat shots/live-web/events.jsonl
+	wait $$ev; echo "click event:"; cat shots/live-web/events.jsonl; \
+	$(CHECK_PANELS) shots/live-web
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000

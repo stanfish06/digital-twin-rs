@@ -21,6 +21,7 @@ const SHADE: &str = include_str!("shaders/shade.wgsl");
 const AO: &str = include_str!("shaders/ao.wgsl");
 const POST: &str = include_str!("shaders/post.wgsl");
 const PICK: &str = include_str!("shaders/pick.wgsl");
+const OVERLAY: &str = include_str!("shaders/overlay.wgsl");
 
 /// WGSL source of each renderer module, composed from the shared files.
 fn source(name: &str) -> String {
@@ -32,13 +33,16 @@ fn source(name: &str) -> String {
         "tonemap" => vec![COMMON.into(), wgsl_section(POST, name)],
         "fxaa" => vec![wgsl_section(POST, name)],
         "pick" => vec![COMMON.into(), PICK.into()],
+        "overlay" => vec![OVERLAY.into()],
         _ => panic!("no shader module {name}"),
     };
     parts.join("\n")
 }
 
 #[cfg(test)]
-const MODULES: [&str; 8] = ["cull", "raster", "shade", "gtao", "blur", "tonemap", "fxaa", "pick"];
+const MODULES: [&str; 9] = [
+    "cull", "raster", "shade", "gtao", "blur", "tonemap", "fxaa", "pick", "overlay",
+];
 
 const VIS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -211,6 +215,7 @@ struct Layouts {
     tonemap: wgpu::BindGroupLayout,
     fxaa: wgpu::BindGroupLayout,
     pick: wgpu::BindGroupLayout,
+    overlay: wgpu::BindGroupLayout,
 }
 
 struct SceneBuffers {
@@ -278,12 +283,42 @@ pub struct Renderer {
     pick_state: PickState,
     pick_slot: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
     last_inv_view_proj: glam::Mat4,
+    last_view_proj: glam::Mat4,
     /// Mesh index of each instance, to rewrite `GpuInstance::mesh` with the hidden bit.
     instance_mesh: Vec<u32>,
     hidden: Vec<bool>,
+    overlay: wgpu::RenderPipeline,
+    /// One `OverlayQuad` per overlay at `OVERLAY_STRIDE`.
+    overlay_quads: wgpu::Buffer,
 }
 
 const PICK_BYTES: u64 = 32;
+const OVERLAY_QUAD_SIZE: u64 = 32;
+/// Uniform offsets must be multiples of 256 bytes.
+const OVERLAY_STRIDE: u64 = 256;
+/// Overlays drawn per frame; more are dropped.
+pub const MAX_OVERLAYS: usize = 64;
+
+/// A textured rectangle drawn over the finished frame, such as a UI panel.
+pub struct Overlay<'a> {
+    /// Straight-alpha, sRGB-encoded texture, sampled with linear filtering.
+    pub view: &'a wgpu::TextureView,
+    /// x, y, width, height in target pixels, from the top left.
+    pub rect: [f32; 4],
+    /// Reverse-Z clip depth for the occlusion test (`Renderer::clip_depth`); `None` draws on top.
+    pub depth: Option<f32>,
+    /// Alpha factor where scene geometry is in front of the quad.
+    pub occluded_alpha: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OverlayQuad {
+    rect: [f32; 4],
+    viewport: [f32; 2],
+    depth: f32,
+    occluded_alpha: f32,
+}
 /// `GpuInstance` size and the offset of its `mesh` field.
 const INSTANCE_BYTES: u64 = 64;
 const INSTANCE_MESH_OFFSET: u64 = 48;
@@ -565,6 +600,16 @@ impl Renderer {
                     sampler(1, fs, wgpu::SamplerBindingType::Filtering),
                 ],
             ),
+            overlay: layout(
+                device,
+                "overlay",
+                &[
+                    uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT, false, OVERLAY_QUAD_SIZE),
+                    texture(1, fs, T::Float { filterable: true }, D::D2),
+                    sampler(2, fs, wgpu::SamplerBindingType::Filtering),
+                    texture(3, fs, T::Depth, D::D2),
+                ],
+            ),
         };
         let st = wgpu::BufferUsages::STORAGE;
         let buffers = SceneBuffers {
@@ -811,7 +856,44 @@ impl Renderer {
             PICK_BYTES,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
+        let overlay_module = m("overlay");
+        let overlay = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("overlay"),
+            layout: Some(&pipeline_layout(device, "overlay", &[Some(&layouts.overlay)])),
+            vertex: wgpu::VertexState {
+                module: &overlay_module,
+                entry_point: Some("vs_overlay"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_module,
+                entry_point: Some("fs_overlay"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let overlay_quads = empty_buffer(
+            device,
+            "overlay quads",
+            OVERLAY_STRIDE * MAX_OVERLAYS as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
         Self {
+            overlay,
+            overlay_quads,
             pick: compute_with_layout(
                 device,
                 &pick_module,
@@ -822,6 +904,7 @@ impl Renderer {
             pick_state: PickState::Idle,
             pick_slot: Default::default(),
             last_inv_view_proj: glam::Mat4::IDENTITY,
+            last_view_proj: glam::Mat4::IDENTITY,
             instance_mesh: scene.instances.iter().map(|i| i.mesh).collect(),
             hidden: vec![false; scene.instances.len()],
             cull_instances: compute_with_layout(device, &cull_module, "cull_instances", &cull_args),
@@ -981,6 +1064,11 @@ impl Renderer {
         self.size
     }
 
+    /// World to clip transform of the last `prepare` (reverse-Z, clip depth in [0, 1]).
+    pub fn view_proj(&self) -> glam::Mat4 {
+        self.last_view_proj
+    }
+
     /// Writes this frame's camera, cascade and lighting uniforms.
     pub fn prepare(&mut self, queue: &wgpu::Queue, cam: &Camera, light: &Lighting) {
         self.frame = self.frame.wrapping_add(1);
@@ -993,6 +1081,7 @@ impl Renderer {
         let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(fov, aspect, NEAR);
         let vp = proj * view;
         self.last_inv_view_proj = vp.inverse();
+        self.last_view_proj = vp;
         let s = &self.settings;
         let mut bytes = vec![0u8; (CAMERA_STRIDE * (1 + CASCADES as u64)) as usize];
         let mut put = |k: usize, u: CameraUniform| {
@@ -1243,6 +1332,86 @@ impl Renderer {
                 pass.dispatch_workgroups(1, 1, 1);
             }
             encoder.copy_buffer_to_buffer(&self.buffers.pick_out, 0, &self.pick_read, 0, PICK_BYTES);
+        }
+    }
+
+    /// Draws `overlays` in order over `target_view`, after `encode` wrote the frame into it.
+    pub fn encode_overlays(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        overlays: &[Overlay],
+    ) {
+        let overlays = &overlays[..overlays.len().min(MAX_OVERLAYS)];
+        if overlays.is_empty() {
+            return;
+        }
+        let mut data = vec![0u8; overlays.len() * OVERLAY_STRIDE as usize];
+        for (i, o) in overlays.iter().enumerate() {
+            let q = OverlayQuad {
+                rect: o.rect,
+                viewport: [self.size.0 as f32, self.size.1 as f32],
+                depth: o.depth.unwrap_or(0.0),
+                occluded_alpha: o.occluded_alpha,
+            };
+            let at = i * OVERLAY_STRIDE as usize;
+            data[at..at + OVERLAY_QUAD_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&q));
+        }
+        queue.write_buffer(&self.overlay_quads, 0, &data);
+        let groups: Vec<wgpu::BindGroup> = overlays
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("overlay"),
+                    layout: &self.layouts.overlay,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.overlay_quads,
+                                offset: i as u64 * OVERLAY_STRIDE,
+                                size: wgpu::BufferSize::new(OVERLAY_QUAD_SIZE),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(o.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.lin),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&self.targets.depth),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("overlay"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.overlay);
+        for g in &groups {
+            pass.set_bind_group(0, g, &[]);
+            pass.draw(0..4, 0..1);
         }
     }
 

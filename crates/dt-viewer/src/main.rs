@@ -12,11 +12,11 @@
 //! Natively the viewer generates and prepares the scene itself. The browser build (wasm32) loads
 //! a scene file written by `--export-scene` and takes its arguments from the page URL.
 
-mod live;
 #[cfg(not(target_arch = "wasm32"))]
 mod materials;
+mod twin;
 
-use live::Live;
+use twin::Twin;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -82,10 +82,11 @@ struct Args {
     /// Runtime stream to join, e.g. ws://127.0.0.1:8320/v1/stream.
     #[arg(long)]
     connect: Option<String>,
-    /// With --shots: click pixel X,Y in the first view and send the event.
+    /// With --shots: click pixel X,Y in the first view, then also write <view>-picked.png and
+    /// <view>-moved.png (the camera turned 25 degrees) with their UI trees.
     #[arg(long)]
     pick: Option<String>,
-    /// With --shots and --connect: how long to wait for bindings and signals before rendering.
+    /// With --shots and --connect: how long to wait for the document and signals before rendering.
     #[arg(long, default_value_t = 3000)]
     wait_ms: u64,
     /// Write the prepared scene for the browser build into this directory and exit.
@@ -347,22 +348,22 @@ async fn render_shots(
     env: &EnvImage,
     light: &Lighting,
     args: &Args,
-    mut live: Option<&mut Live>,
+    twin: &mut Twin,
 ) -> Result<Vec<(String, Vec<u8>)>> {
-    // Wait until the runtime has sent bindings and signals, so the shots show live state.
-    if let Some(l) = live.as_deref_mut() {
+    // Wait until the runtime has sent the document and signals, so the shots show live state.
+    if twin.connected() {
         let start = web_time::Instant::now();
-        while !(l.got_bindings && l.got_samples)
-            && l.closed.is_none()
+        while !(twin.got_document && twin.got_samples)
+            && twin.closed.is_none()
             && (start.elapsed().as_millis() as u64) < args.wait_ms
         {
-            l.poll();
+            twin.update();
             sleep_ms(20).await;
         }
-        if let Some(why) = &l.closed {
+        if let Some(why) = &twin.closed {
             anyhow::bail!("runtime connection: {why}");
         }
-        log::info!("live: bindings {}, samples {}", l.got_bindings, l.got_samples);
+        log::info!("live: document {}, samples {}", twin.got_document, twin.got_samples);
     }
     let pick_at: Option<(u32, u32)> = match &args.pick {
         Some(p) => {
@@ -377,6 +378,7 @@ async fn render_shots(
     // writing blank images.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
+    let mut ui = dt_ui::Ui::new(device).map_err(anyhow::Error::msg)?;
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shot"),
         size: wgpu::Extent3d {
@@ -395,26 +397,30 @@ async fn render_shots(
     let row_pitch = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let wanted: Option<Vec<&str>> = args.views.as_deref().map(|v| v.split(',').collect());
     let mut out = Vec::new();
-    let mut jobs: Vec<(String, &View, bool)> = Vec::new();
+    // (file name, view, yaw in degrees, pick first)
+    let mut jobs: Vec<(String, &View, f32, bool)> = Vec::new();
     for v in &meta.views {
         if wanted.as_ref().is_none_or(|w| w.contains(&v.name.as_str())) {
-            jobs.push((v.name.clone(), v, false));
+            jobs.push((v.name.clone(), v, 0.0, false));
         }
     }
-    // The pick renders the first view twice more: once to pick, once to show the selection.
+    // The pick renders the first view twice more: picked (selection and opened panels), and moved
+    // (the camera turned, to show world panels follow their anchor).
     if pick_at.is_some()
-        && let Some(&(ref name, v, _)) = jobs.first()
+        && let Some((name, v)) = jobs.first().map(|(n, v, ..)| (n.clone(), *v))
     {
-        jobs.insert(1, (format!("{name}-picked"), v, true));
+        jobs.insert(1, (format!("{name}-picked"), v, 0.0, true));
+        jobs.insert(2, (format!("{name}-moved"), v, 25.0, false));
     }
-    for (name, v, picked) in jobs {
+    for (name, v, yaw, picked) in jobs {
         let (eye, target) = v.pose(0.0);
+        let eye = target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target);
         let cam = Camera {
             eye,
             target,
             fov_y_deg: v.fov_y_deg,
         };
-        if picked && let (Some((x, y)), Some(l)) = (pick_at, live.as_deref_mut()) {
+        if picked && let Some((x, y)) = pick_at {
             renderer.prepare(queue, &cam, light);
             renderer.request_pick(queue, x, y);
             let mut enc = device.create_command_encoder(&Default::default());
@@ -430,13 +436,14 @@ async fn render_shots(
                 sleep_ms(5).await;
             };
             log::info!("pick at ({x}, {y}): {:?}", pick.hit);
-            l.on_pick(pick, true);
+            twin.on_pick(pick, true);
         }
-        if let Some(l) = live.as_deref_mut() {
-            l.poll();
-            l.upload(&mut renderer, queue);
-        }
+        twin.update();
+        twin.upload(&mut renderer, queue);
+        twin.sync_panels(&mut ui);
+        ui.paint(device, queue);
         renderer.prepare(queue, &cam, light);
+        ui.place(renderer.view_proj(), cam.eye, (w, h));
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shot readback"),
             size: row_pitch as u64 * h as u64,
@@ -445,6 +452,7 @@ async fn render_shots(
         });
         let mut enc = device.create_command_encoder(&Default::default());
         renderer.encode(&mut enc, &view);
+        renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(&ui));
         enc.copy_texture_to_buffer(
             tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -474,10 +482,14 @@ async fn render_shots(
             e.write_header()?.write_image_data(&rgba)?;
         }
         log::info!("shot {name}");
-        out.push((name, png_bytes));
+        let tree = ui.tree();
+        if tree.as_array().is_some_and(|t| !t.is_empty()) {
+            out.push((format!("{name}-ui.json"), serde_json::to_vec_pretty(&tree)?));
+        }
+        out.push((format!("{name}.png"), png_bytes));
     }
     // Let the socket send the events before the caller exits.
-    if live.is_some() {
+    if twin.connected() {
         sleep_ms(300).await;
     }
     if let Some(e) = scope.pop().await {
@@ -486,12 +498,26 @@ async fn render_shots(
     Ok(out)
 }
 
+/// The UI panels as renderer overlays.
+fn overlays(ui: &dt_ui::Ui) -> Vec<dt_renderer::Overlay<'_>> {
+    ui.drawn()
+        .into_iter()
+        .map(|d| dt_renderer::Overlay {
+            view: d.view,
+            rect: d.placed.rect,
+            depth: d.placed.depth,
+            occluded_alpha: dt_ui::OCCLUDED_ALPHA,
+        })
+        .collect()
+}
+
 struct Gpu {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    ui: dt_ui::Ui,
 }
 
 async fn init_gpu(
@@ -532,12 +558,14 @@ async fn init_gpu(
     };
     surface.configure(&device, &config);
     let renderer = Renderer::new(&device, &queue, &scene, &env, view_format, size, Settings::default());
+    let ui = dt_ui::Ui::new(&device).map_err(anyhow::Error::msg)?;
     Ok(Gpu {
         surface,
         config,
         device,
         queue,
         renderer,
+        ui,
     })
 }
 
@@ -557,17 +585,19 @@ struct App {
     drag: Option<MouseButton>,
     cursor: Option<(f64, f64)>,
     error: Option<anyhow::Error>,
-    live: Option<Live>,
+    twin: Twin,
     /// Left-button press position, to tell a click from an orbit drag.
     press_at: Option<(f64, f64)>,
     click_at: Option<(u32, u32)>,
     hover_moved: bool,
     /// The pick in flight is a click (else a hover).
     picking_click: bool,
+    /// A pick was requested and its result has not been taken yet.
+    awaiting_pick: bool,
 }
 
 impl App {
-    fn new(args: Args, scene: RenderScene, env: EnvImage, lighting: Lighting, meta: Meta, live: Option<Live>) -> Self {
+    fn new(args: Args, scene: RenderScene, env: EnvImage, lighting: Lighting, meta: Meta, twin: Twin) -> Self {
         let start = meta
             .views
             .iter()
@@ -594,11 +624,12 @@ impl App {
             drag: None,
             cursor: None,
             error: None,
-            live,
+            twin,
             press_at: None,
             click_at: None,
             hover_moved: false,
             picking_click: false,
+            awaiting_pick: false,
         }
     }
 
@@ -616,37 +647,50 @@ impl App {
             ..Default::default()
         });
         let cam = self.orbit.camera();
-        if let Some(live) = &mut self.live {
-            live.poll();
-            live.upload(&mut gpu.renderer, &gpu.queue);
-            live.camera(&cam);
-            // A click takes the pick slot before a hover; a busy slot keeps the click for later.
-            if let Some((x, y)) = self.click_at {
-                if gpu.renderer.request_pick(&gpu.queue, x, y) {
-                    self.click_at = None;
-                    self.picking_click = true;
-                }
-            } else if self.hover_moved
-                && self.drag.is_none()
-                && let Some((x, y)) = self.cursor
-                && gpu.renderer.request_pick(&gpu.queue, x as u32, y as u32)
-            {
-                self.hover_moved = false;
-                self.picking_click = false;
+        let twin = &mut self.twin;
+        twin.camera(&cam);
+        twin.update();
+        twin.upload(&mut gpu.renderer, &gpu.queue);
+        // A click takes the pick slot before a hover; a busy slot keeps the click for later.
+        // The pointer over a panel hovers no part.
+        let over_panel = self
+            .cursor
+            .is_some_and(|(x, y)| gpu.ui.hit(x as f32, y as f32).is_some());
+        if let Some((x, y)) = self.click_at {
+            if gpu.renderer.request_pick(&gpu.queue, x, y) {
+                self.click_at = None;
+                self.picking_click = true;
+                self.awaiting_pick = true;
             }
+        } else if self.hover_moved
+            && self.drag.is_none()
+            && !over_panel
+            && let Some((x, y)) = self.cursor
+            && gpu.renderer.request_pick(&gpu.queue, x as u32, y as u32)
+        {
+            self.hover_moved = false;
+            self.picking_click = false;
+            self.awaiting_pick = true;
         }
+        if let Some(w) = &self.window {
+            gpu.ui.set_scale(w.scale_factor() as f32);
+        }
+        twin.sync_panels(&mut gpu.ui);
+        gpu.ui.paint(&gpu.device, &gpu.queue);
         gpu.renderer.prepare(&gpu.queue, &cam, &self.lighting);
+        gpu.ui.place(gpu.renderer.view_proj(), cam.eye, gpu.renderer.size());
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         gpu.renderer.encode(&mut enc, &view);
+        gpu.renderer
+            .encode_overlays(&gpu.device, &gpu.queue, &mut enc, &view, &overlays(&gpu.ui));
         gpu.queue.submit([enc.finish()]);
         gpu.queue.present(frame);
         gpu.renderer.after_submit();
         #[cfg(not(target_arch = "wasm32"))]
         let _ = gpu.device.poll(wgpu::PollType::Poll);
-        if let Some(p) = gpu.renderer.take_pick()
-            && let Some(live) = &mut self.live
-        {
-            live.on_pick(p, self.picking_click);
+        if let Some(p) = gpu.renderer.take_pick() {
+            self.awaiting_pick = false;
+            twin.on_pick(p, self.picking_click);
         }
     }
 
@@ -665,7 +709,10 @@ impl App {
                 "]" => self.lighting.exposure *= 1.25,
                 _ => {}
             },
-            Key::Named(NamedKey::Escape) => self.lighting.debug_view = 0,
+            Key::Named(NamedKey::Escape) => {
+                self.lighting.debug_view = 0;
+                self.twin.key("Escape");
+            }
             _ => {}
         }
     }
@@ -760,7 +807,15 @@ impl ApplicationHandler for App {
                             if let (Some((x0, y0)), Some((x, y))) = (self.press_at.take(), self.cursor)
                                 && (x - x0).hypot(y - y0) < 4.0
                             {
-                                self.click_at = Some((x as u32, y as u32));
+                                // Panels take clicks before the scene.
+                                match self.gpu.as_ref().and_then(|g| g.ui.hit(x as f32, y as f32)) {
+                                    Some(hit) => {
+                                        if let Some(row) = hit.button {
+                                            self.twin.press(&hit.key, row);
+                                        }
+                                    }
+                                    None => self.click_at = Some((x as u32, y as u32)),
+                                }
                                 redraw = true;
                             }
                         }
@@ -809,9 +864,9 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// Live data needs a frame loop even without input.
+    /// Live data needs a frame loop even without input; so does a pick waiting for its result.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if self.live.is_some()
+        if (self.twin.connected() || self.awaiting_pick || self.click_at.is_some())
             && let Some(w) = &self.window
         {
             w.request_redraw();
@@ -837,32 +892,22 @@ fn main() -> Result<()> {
         None => None,
     };
     let (env, light) = environment(&args, hdr)?;
-    let mut live = args
-        .connect
-        .as_deref()
-        .map(|url| Live::connect(url, "viewer-native", &scene, &meta.families));
+    let mut twin = Twin::new("viewer-native", &scene, &meta.families, args.connect.as_deref());
     if let Some(dir) = &args.shots {
         let instance = new_instance(None);
         let (device, queue) = pollster::block_on(request_device(&instance, None))?;
         let shots = pollster::block_on(render_shots(
-            &device,
-            &queue,
-            &scene,
-            &meta,
-            &env,
-            &light,
-            &args,
-            live.as_mut(),
+            &device, &queue, &scene, &meta, &env, &light, &args, &mut twin,
         ))?;
         std::fs::create_dir_all(dir)?;
-        for (name, png) in shots {
-            let path = std::path::Path::new(dir).join(format!("{name}.png"));
-            std::fs::write(&path, png)?;
+        for (name, bytes) in shots {
+            let path = std::path::Path::new(dir).join(name);
+            std::fs::write(&path, bytes)?;
             println!("{}", path.display());
         }
         return Ok(());
     }
-    let mut app = App::new(args, scene, env, light, meta, live);
+    let mut app = App::new(args, scene, env, light, meta, twin);
     EventLoop::new()?.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }
@@ -891,22 +936,19 @@ fn main() {
                 None => None,
             };
             let (env, light) = environment(&args, hdr)?;
-            let mut live = args
-                .connect
-                .as_deref()
-                .map(|url| Live::connect(url, "viewer-web", &scene, &meta.families));
+            let mut twin = Twin::new("viewer-web", &scene, &meta.families, args.connect.as_deref());
             if let Some(dir) = &args.shots {
                 let instance = new_instance(None);
                 let (device, queue) = request_device(&instance, None).await?;
-                for (name, png) in
-                    render_shots(&device, &queue, &scene, &meta, &env, &light, &args, live.as_mut()).await?
+                for (name, bytes) in
+                    render_shots(&device, &queue, &scene, &meta, &env, &light, &args, &mut twin).await?
                 {
-                    g1_common::web::send(format!("/results/{dir}/{name}.png"), png);
+                    g1_common::web::send(format!("/results/{dir}/{name}"), bytes);
                 }
                 g1_common::web::done("ok");
                 return anyhow::Ok(());
             }
-            let app = App::new(args, scene, env, light, meta, live);
+            let app = App::new(args, scene, env, light, meta, twin);
             EventLoop::new()?.spawn_app(app);
             anyhow::Ok(())
         };

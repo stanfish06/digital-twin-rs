@@ -20,7 +20,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | Format and lint | rustfmt, clippy with `-D warnings` | Every crate | `make lint` |
 | Unit | `cargo test` | Mesh winding and volume, part count and determinism, instance bounds (`dt-scenegen`); cluster coverage of LOD triangles (`bench-cluster`); view schedule and percentiles (`g1-common`); WGSL validation of every shader module with naga, normal packing, vertex welding, scene file round trip, cascade coverage, RGBE parsing, irradiance, sun extraction (`dt-renderer`) | `make test` |
-| Integration | `cargo test` over a real socket | Producer writes, viewer receives bindings, catalog and batches and sends a click, monitor receives it (`dt-api` `tests/stream.rs`); binding resolution, thresholds, store, event sinks (`dt-data`) | `make test` |
+| Integration | `cargo test` over a real socket | Producer writes, viewer receives the document, catalog and batches and sends a click, monitor receives it (`dt-api` `tests/stream.rs`); binding resolution, thresholds, store, event sinks, bus hook order and dispatch cap, rule matching, panel resolution with named states, counts and button-written signals (`dt-data`); world panel placement, edge flip and distance scale (`dt-ui`) | `make test` |
 | Visual | `dt-viewer` | Every named view rendered offscreen to PNG, natively and in Chromium | `make viewer-shots`, `make viewer-web-shots` |
 | Benchmarks | `bench-cluster`, `bench-bevy`, `g1-serve` | GPU and frame time per view, screenshots, native and Chromium | `make g1-cluster`, `make g1-looped`, `make g1-bevy`, `make g1-web-cluster`, `make g1-web-bevy`, `make g1-summary` |
 | Docs | agentdoc | Links, section and decision references, module routes | `make docs` |
@@ -42,16 +42,17 @@ naga, which `make test` uses, accepts some WGSL that Chromium's compiler rejects
 
 The agreed end-to-end check for data in and UI events out:
 
-1. `make runtime` serves the API with `crates/dt-runtime/bindings/factory.json`.
-2. `make signal-gen` streams motor temperatures (25 to 95 degC) and cabinet alarms over the WebSocket.
+1. `make runtime` serves the API with `crates/dt-runtime/documents/factory.json` (bindings, panels, rules).
+2. `make signal-gen` streams motor temperatures (25 to 95 degC), cabinet alarms and cabinet door states over the WebSocket.
 3. A viewer joins with `ARGS="--connect ws://127.0.0.1:8320/v1/stream"` (`make viewer` natively, `make viewer-web` in Chromium). Motors recolor green, amber or red at the 60 and 80 degC thresholds, and cabinets in alarm turn amber.
-4. `make events` prints the `dt.part.click`, `dt.part.hover` and `dt.camera.move` events the viewer sends. A click selects the part (blue).
+4. `make events` prints the `dt.part.click`, `dt.part.hover`, `dt.camera.move` and `dt.ui.button` events the viewer sends. A click selects the part (blue).
+5. A click on a motor opens its panel with the live temperature; a click on a cabinet opens a panel with door and alarm state and an Acknowledge button. The button sets `local/cabinet/{n}/ack`: the panel shows "Yes", the Line 1 HUD count goes up, and the cabinet is tinted light blue by the `cabinet-ack` binding. A click on empty space or Escape closes the panel. The panel stays next to its part as the camera moves and shows through at 25% where geometry is in front.
 
-Every step has to work natively and in Chromium. `make live-check` and `make live-check-web` script it: they start the runtime, the generator and an event monitor, render the closeup view with `--pick` and pass when the click event arrives.
+Every step has to work natively and in Chromium. `make live-check` and `make live-check-web` script it: they start the runtime, the generator and an event monitor, render the closeup view with `--pick` and pass when the click event arrives and `scripts/check-panels.ts` finds the motor panel in `closeup-picked-ui.json` with a temperature, at a different place in `closeup-moved-ui.json`. `dt-viewer --shots` writes a `<shot>-ui.json` UI tree (panel keys, rects, row text) next to each shot that has panels.
 
 | Run | Passes when |
 | --- | --- |
-| `make live-check` | `shots/live-native` holds `closeup.png` with recolored motors, `closeup-picked.png` with the picked motor in blue, and `events.jsonl` holds the `dt.part.click` event |
+| `make live-check` | `shots/live-native` holds `closeup.png` with recolored motors and the HUD panels, `closeup-picked.png` with the picked motor in blue and its panel, `closeup-moved.png` with the panel still next to the motor, and `events.jsonl` holds the `dt.part.click` event; `check-panels` prints the panel's title, temperature and rects |
 | `make live-check-web` | The same in `shots/live-web` from Chromium |
 
 ## Benchmark runs
@@ -85,7 +86,7 @@ Gate G1 method and results: `bench-g1.md`.
 - The flake dev shell (`nix develop`, or direnv through `.envrc`) provides the Rust toolchain, the `wasm-bindgen` CLI and Chromium. `make doctor` prints their versions and the Vulkan device.
 - Gates count only on the reference GPU (RTX 3060 Laptop, 6 GB). Runs on the development machine's Radeon 780M compare draw schemes but do not test the 4K target.
 - No CI runs yet. lefthook's pre-commit hook runs `cargo fmt --check` and clippy when a commit touches `.rs` files.
-- The flake provides deno for `scripts/` (signal generator, event monitor).
+- The flake provides deno for `scripts/` (signal generator, event monitor, panel check).
 - `make docs` needs `agentdoc` on `PATH`. The flake does not provide it, so `make check` does not run it.
 
 ## Rules

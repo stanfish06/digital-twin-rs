@@ -1,6 +1,6 @@
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, UInt8Array, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
-use dt_data::{Binding, Event, Quality, Sample};
+use dt_data::{Document, Event, Quality, Sample};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ pub const BATCH_OPCODE: u8 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// Renders the scene: receives bindings and signals, sends UI events.
+    /// Renders the scene: receives the document and signals, sends UI events.
     Viewer,
     /// Writes signals.
     Producer,
@@ -66,9 +66,9 @@ pub enum ServerMsg {
     Catalog {
         signals: Vec<(u32, String)>,
     },
-    /// The current binding document; replaces any earlier one.
-    Bindings {
-        bindings: Vec<Binding>,
+    /// The current document (bindings, panels, rules); replaces any earlier one.
+    Document {
+        document: Document,
     },
     Event {
         event: Event,

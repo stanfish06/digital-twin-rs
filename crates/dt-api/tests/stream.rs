@@ -1,10 +1,10 @@
-//! End to end over a real socket: a producer writes, a viewer receives bindings, catalog and
+//! End to end over a real socket: a producer writes, a viewer receives the document, catalog and
 //! batches and sends an event, a monitor receives the event.
 #![cfg(feature = "server")]
 
 use dt_api::server::Hub;
 use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg, WriteSample};
-use dt_data::{Binding, Event};
+use dt_data::{Document, Event};
 use std::time::{Duration, Instant};
 
 /// A connection plus the frames received but not yet consumed by a `wait_for`.
@@ -43,12 +43,15 @@ impl Client {
 #[test]
 fn producer_to_viewer_to_monitor() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bindings: Vec<Binding> = serde_json::from_str(
-        r##"[{"select": {"family": "motor"}, "source": "motors/{n}/temp",
-              "map": {"thresholds": [[60, "#00FF00"]], "else": "#FF0000"}, "target": "color"}]"##,
+    let document: Document = serde_json::from_str(
+        r##"{"bindings": [{"select": {"family": "motor"}, "source": "motors/{n}/temp",
+              "map": {"thresholds": [[60, "#00FF00"]], "else": "#FF0000"}, "target": "color"}],
+             "panels": [{"id": "motor", "title": "Motor {n}",
+              "rows": [{"label": "Temp", "signal": "motors/{n}/temp"}]}],
+             "rules": [{"on": "dt.part.click", "select": {"family": "motor"}, "do": [{"open": "motor"}]}]}"##,
     )
     .unwrap();
-    let hub = Hub::new(bindings.clone());
+    let hub = Hub::new(document.clone());
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
     let router = hub.clone().router();
@@ -63,10 +66,10 @@ fn producer_to_viewer_to_monitor() {
         max_rate_hz: 100.0,
     });
     let got = viewer.wait_for(|i| match i {
-        Incoming::Control(ServerMsg::Bindings { bindings }) => Some(bindings.clone()),
+        Incoming::Control(ServerMsg::Document { document }) => Some(document.clone()),
         _ => None,
     });
-    assert_eq!(got, bindings, "viewer receives the binding document first");
+    assert_eq!(got, document, "viewer receives the document first");
 
     let mut monitor = Client::connect(&url);
     monitor.conn.send(&ClientMsg::Hello {
@@ -128,10 +131,10 @@ fn producer_to_viewer_to_monitor() {
         got, ev,
         "monitor gets the click, not the camera move it did not subscribe to"
     );
-    rt.block_on(async { hub.set_bindings(vec![]) });
+    rt.block_on(async { hub.set_document(Document::default()) });
     let got = viewer.wait_for(|i| match i {
-        Incoming::Control(ServerMsg::Bindings { bindings }) => Some(bindings.clone()),
+        Incoming::Control(ServerMsg::Document { document }) => Some(document.clone()),
         _ => None,
     });
-    assert!(got.is_empty(), "a binding update reaches the viewer");
+    assert!(got.panels.is_empty(), "a document update reaches the viewer");
 }

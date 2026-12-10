@@ -6,14 +6,21 @@
 //!   [`Bindings::resolve`] turns a binding document into per-signal lists of instances, and
 //!   [`Bindings::apply`] writes the dirty signals into an [`InstanceStates`] table.
 //! - [`Event`] and [`Sink`]: UI events in CloudEvents attribute names, and the bounded queue
-//!   each event consumer reads from.
+//!   each event consumer reads from. [`Bus`]: the viewer's event queue with hooks.
+//! - [`Document`]: bindings, panels and rules; [`Resolver`] fills panel templates from the
+//!   store.
 
 mod binding;
 mod event;
 mod signal;
 mod state;
+mod ui;
 
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, parse_color};
-pub use event::{Event, Sink, rfc3339};
+pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
 pub use signal::{Catalog, Quality, Sample, SignalId, Store};
 pub use state::{InstanceState, InstanceStates};
+pub use ui::{
+    Action, Corner, Document, MISSING, PanelSpec, PanelView, Place, Resolver, RowSpec, RowView, Rule, Subject,
+    SubjectFrom, action_sample, expand, format_value, glob,
+};

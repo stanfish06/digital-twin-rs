@@ -31,6 +31,10 @@
     {
       "path": "crates/dt-runtime",
       "stack": "Rust, tokio"
+    },
+    {
+      "path": "crates/dt-ui",
+      "stack": "Rust, vello, parley, wgpu, wasm32"
     }
   ]
 }

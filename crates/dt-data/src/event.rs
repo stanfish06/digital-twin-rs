@@ -112,9 +112,139 @@ impl Sink {
     }
 }
 
+/// Events a hook emits while it runs; `Bus::dispatch` queues them after the hook returns.
+#[derive(Debug, Default)]
+pub struct Emitter {
+    pending: Vec<(String, serde_json::Value)>,
+}
+
+impl Emitter {
+    pub fn emit(&mut self, kind: &str, data: serde_json::Value) {
+        self.pending.push((kind.to_owned(), data));
+    }
+}
+
+/// Identifies a hook for `Bus::off`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookId(u64);
+
+type Hook<C> = Box<dyn FnMut(&Event, &mut C, &mut Emitter)>;
+
+/// The viewer's event queue and its hooks. Input and components `emit` events; `dispatch`
+/// runs the hooks of each queued event in order against a context `C` and hands the events on
+/// to the outside sinks. Events emitted inside a hook join the queue and run in the same
+/// `dispatch`, after the events already queued (gpui flushes effects the same way).
+pub struct Bus<C> {
+    source: String,
+    seq: u64,
+    queue: Sink,
+    hooks: Vec<(u64, String, Hook<C>)>,
+    next_hook: u64,
+}
+
+/// Events one `dispatch` runs at most; the rest wait for the next call, so hooks that keep
+/// emitting cannot stall a frame.
+pub const MAX_DISPATCH: usize = 1024;
+
+impl<C> Bus<C> {
+    /// `source` names this viewer in event ids; `capacity` bounds the queue (`Sink` policy).
+    pub fn new(source: &str, capacity: usize) -> Self {
+        Self {
+            source: source.to_owned(),
+            seq: 0,
+            queue: Sink::new(capacity),
+            hooks: Vec::new(),
+            next_hook: 0,
+        }
+    }
+
+    /// Runs `hook` for every event whose type matches `pattern` (exact, or a prefix ending in
+    /// `*`). Hooks run in the order they were added.
+    pub fn on(&mut self, pattern: &str, hook: impl FnMut(&Event, &mut C, &mut Emitter) + 'static) -> HookId {
+        self.next_hook += 1;
+        self.hooks.push((self.next_hook, pattern.to_owned(), Box::new(hook)));
+        HookId(self.next_hook)
+    }
+
+    pub fn off(&mut self, id: HookId) {
+        self.hooks.retain(|(h, ..)| *h != id.0);
+    }
+
+    pub fn emit(&mut self, kind: &str, data: serde_json::Value) {
+        self.seq += 1;
+        self.queue.push(Event::now(&self.source, self.seq, kind, data));
+    }
+
+    /// Events lost to a full queue.
+    pub fn dropped(&self) -> u64 {
+        self.queue.dropped
+    }
+
+    /// Runs the hooks of queued events, including those the hooks emit, and returns the events
+    /// that ran, in order.
+    pub fn dispatch(&mut self, ctx: &mut C) -> Vec<Event> {
+        let mut done = Vec::new();
+        let mut emitter = Emitter::default();
+        while done.len() < MAX_DISPATCH {
+            let Some(event) = self.queue.pop() else { break };
+            for (_, pattern, hook) in &mut self.hooks {
+                if event.matches(pattern) {
+                    hook(&event, ctx, &mut emitter);
+                }
+            }
+            for (kind, data) in emitter.pending.drain(..) {
+                self.seq += 1;
+                self.queue.push(Event::now(&self.source, self.seq, &kind, data));
+            }
+            done.push(event);
+        }
+        done
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hooks_run_in_order_and_emitted_events_follow_the_queue() {
+        let mut bus: Bus<Vec<String>> = Bus::new("t", 16);
+        bus.on("dt.part.click", |e, log, emit| {
+            log.push(format!("select {}", e.data));
+            emit.emit("dt.panel.open", e.data.clone());
+        });
+        bus.on("dt.*", |e, log, _| log.push(format!("all {}", e.kind)));
+        bus.emit("dt.part.click", serde_json::json!(7));
+        bus.emit("dt.camera.move", serde_json::json!(0));
+        let mut log = Vec::new();
+        let ran: Vec<String> = bus.dispatch(&mut log).into_iter().map(|e| e.kind).collect();
+        assert_eq!(ran, ["dt.part.click", "dt.camera.move", "dt.panel.open"]);
+        assert_eq!(
+            log,
+            [
+                "select 7",
+                "all dt.part.click",
+                "all dt.camera.move",
+                "all dt.panel.open"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hook_that_always_emits_is_cut_off_per_dispatch_and_off_removes_it() {
+        let mut bus: Bus<u32> = Bus::new("t", 4);
+        let id = bus.on("loop", |_, n, emit| {
+            *n += 1;
+            emit.emit("loop", serde_json::Value::Null);
+        });
+        bus.emit("loop", serde_json::Value::Null);
+        let mut n = 0;
+        assert_eq!(bus.dispatch(&mut n).len(), MAX_DISPATCH);
+        assert_eq!(n, MAX_DISPATCH as u32);
+        bus.off(id);
+        bus.dispatch(&mut n);
+        assert_eq!(n, MAX_DISPATCH as u32, "no hook after off");
+    }
 
     fn ev(kind: &str, n: i64) -> Event {
         Event {

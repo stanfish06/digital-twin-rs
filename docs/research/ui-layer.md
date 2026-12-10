@@ -79,6 +79,20 @@ taffy 0.16.1 (2026-11-30, MIT) implements CSS Block, Flexbox and Grid, keeps a p
 - AccessKit 0.25.2 (2026-10-25): adapters for Windows UIA, macOS, Unix AT-SPI, Android and iOS; no web adapter listed; push model that needs only stable node ids V[33]. accesskit_winit 0.34.3 targets winit ^0.30.5.
 - WebGPU: Chromium 113+ on Windows, macOS, ChromeOS and 121+ on Android; on Linux only Intel Gen12+ (144) and NVIDIA on Wayland (147). Firefox 141 on Windows, 145/147 on Apple-silicon macOS, Nightly only on Linux. Safari 26 V[34]. vello_gpu's WebGL2 backend covers the gap for 2D V[8].
 
+## 8. Reference frameworks: gpui and rune
+
+The owner named two Rust UI frameworks as references for the `dt-ui` and event work: gpui (Zed's UI framework) and rune (Anomaly). Both draw their own UI on the GPU. Neither is a dependency. This section lists what each does for events, state and testing, and what this project takes. It comes from reading their source at gpui `fatal: not a git repository (or any of the parent directories): .git` and rune `fatal: not a git repository (or any of the parent directories): .git` [36, 37].
+
+| Concern | gpui | rune | Taken here |
+| --- | --- | --- | --- |
+| Events between components | `cx.emit(event)` on an entity that implements `EventEmitter<E>`; `cx.subscribe(&entity, ...)` registers a callback (gpui app/context.rs). | Handlers such as `.on_press(\|s: &mut S\| ..)` mutate app state; the view function runs again on the next commit. | One event bus per viewer (`dt_data::Bus`) with Rust hooks by event-type pattern, plus declarative rules from the document (D23). |
+| When emitted events run | Emits inside a handler become `Effect::Emit` entries in `pending_effects`; `App::flush_effects` drains them in a loop after the handler returns (gpui app.rs). | Handlers are queued and applied between frames. | `Bus::dispatch` runs hooks for queued events; events a hook emits join the same queue and run in the same call, up to a cap per call so a hook loop cannot freeze a frame. |
+| Unsubscribing | `Subscription` cancels its callback when dropped (gpui subscription.rs). | Not applicable: handlers belong to elements and go away with them. | `Bus::on` returns a `HookId` and `Bus::off` removes it. No drop guard: hooks usually live as long as the viewer. |
+| Values that change every frame | Not separated: `cx.notify()` re-renders the view. | `Live<T>` binds scroll, zoom and meters straight to element properties with no view re-run; `Tracked<T>` and `Selector<T>` cache derived values by read versions. | Panels and bindings read the signal store. A panel's resolved rows are compared with the previous frame's and the panel is repainted only when they differ. Values that components write go into the same store, so other panels and bindings read them like external signals. |
+| Headless checks | Test mode with a fake platform. | Every app runs headless: `--snap` writes a PNG and `--tree` writes the element tree with laid-out rects as JSON, for agents and tests. | `dt-viewer --shots` writes `<shot>-ui.json` next to each PNG (`dt_ui::Ui::tree`): each panel's key, rect and row text, so `live-check` checks panel contents and placement without reading pixels. |
+
+Not taken: gpui's entity and context model with typed events (the twin's events are data that also leave the process, so they stay JSON with CloudEvents names), and rune's Taffy layout and spring animation (panels are a title and a list of rows for now, laid out by hand).
+
 ## Recommendation
 
 Own a thin retained layer; do not adopt a toolkit as the core.
@@ -154,3 +168,5 @@ graph TD
 33. https://github.com/AccessKit/accesskit/blob/main/README.md
 34. https://github.com/gpuweb/gpuweb/wiki/Implementation-Status
 35. https://github.com/xeokit/xeokit-sdk/blob/master/src/plugins/AnnotationsPlugin/AnnotationsPlugin.js
+36. https://github.com/zed-industries/gpui/blob/main/crates/gpui/src/app.rs , https://github.com/zed-industries/gpui/blob/main/crates/gpui/src/app/context.rs , https://github.com/zed-industries/gpui/blob/main/crates/gpui/src/subscription.rs
+37. https://github.com/anomalyco/rune/blob/dev/ARCHITECTURE.md , https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md

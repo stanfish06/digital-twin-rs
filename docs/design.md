@@ -28,6 +28,8 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D20 | Cascaded shadow maps from the cluster cull path | No shadows in the first version |
 | D21 | Image-based lighting with the sun extracted from the environment | A fixed analytic sky and ambient term |
 | D22 | Khronos PBR Neutral tone mapping | ACES filmic |
+| D23 | One event bus with Rust hooks and document rules | Callbacks owned by each widget |
+| D24 | World panels as camera-facing textures that fade behind geometry | Panels as fixed planes in the scene |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -416,3 +418,31 @@ Alternatives:
 Consequences: colors match their legends under normal exposure. Highlights desaturate towards white, which a film look would handle with more contrast.
 
 Sources: [research/renderer-shading.md](research/renderer-shading.md).
+
+## D23. One event bus with Rust hooks and document rules
+
+Context: the twin mixes realistic parts with virtual panels and HUDs. A click on a part has to do something local (select it, open a panel) and something remote (tell external systems). Panels show external signals and also values other components produce, such as an operator's acknowledgement. The behavior has to be set by Rust code in an app and by the runtime's document, natively and in the browser alike.
+
+Decision: each viewer has one event queue, `dt_data::Bus`. Input and components emit events with CloudEvents names (`dt.part.click`, `dt.ui.button`, `dt.key.down`). `Bus::dispatch` runs the hooks whose type pattern matches each queued event, in the order they were added. Events a hook emits join the queue and run in the same dispatch, as gpui flushes its effect queue; at most `MAX_DISPATCH` events run per call. Every dispatched event then goes to the runtime connection. Rust code adds hooks with `Bus::on`. The document adds `rules` (`on`, `select`, `do`), and the viewer runs them from a built-in hook. Actions are `open`, `close`, `set` and `toggle`. `set` and `toggle` write to the viewer's signal store, so panels, counts and bindings read component-written values exactly like external signals.
+
+Alternatives:
+
+- Callbacks owned by each widget: behavior would live in code only, the runtime could not change it, and a value one widget produces would have no path to another widget or to a binding.
+
+Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events.
+
+Sources: [research/ui-layer.md](research/ui-layer.md) (section 8).
+
+## D24. World panels as camera-facing textures that fade behind geometry
+
+Context: a panel opened on a part has to stay readable from any camera angle, stay attached to the part when the camera moves, and still show that the part is behind something.
+
+Decision: `dt-ui` paints each panel with vello into its own texture, only when its content changed. `dt_renderer::Renderer::encode_overlays` draws the textures after FXAA as screen rectangles. A world panel faces the camera, sits above and right of its anchor point (flipped to stay on screen) and keeps its pixel size up to `FULL_SIZE_DISTANCE` (12 m), shrinking beyond to half size. Its depth is the anchor's, moved up to 0.5 m towards the camera; where the scene depth buffer is closer, the panel is drawn at `OCCLUDED_ALPHA` (25%). HUD panels sit at a screen corner with no depth test. Input tests HUD panels, then world panels nearest first, then the scene pick.
+
+Alternatives:
+
+- Panels as fixed planes in the scene: readable only from the front and unreadable at a distance.
+- Always on top: hides which part is in front of which.
+
+Consequences: panels stay readable and attached; text is sampled from a texture painted at device pixel scale, so it stays sharp while the panel is at full size. A panel behind a pillar shows through at 25%. Panels are not lit and cast no shadows.
+

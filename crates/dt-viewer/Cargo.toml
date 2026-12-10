@@ -12,6 +12,7 @@ bytemuck.workspace = true
 clap.workspace = true
 dt-api.workspace = true
 dt-data.workspace = true
+dt-ui.workspace = true
 dt-renderer.workspace = true
 dt-scenegen.workspace = true
 glam.workspace = true

@@ -1,9 +1,10 @@
-//! REST and WebSocket server holding the signal catalog and store, the binding document and the
+//! REST and WebSocket server holding the signal catalog and store, the document and the
 //! event bus.
 //!
 //! - `GET /v1/signals`: catalog with latest values.
 //! - `POST /v1/signals:write`: `{"samples": [{"path", "value", "time_ns"?, "quality"?}]}`.
-//! - `GET /v1/bindings`, `PUT /v1/bindings`: the binding document; a PUT reaches every viewer.
+//! - `GET /v1/document`, `PUT /v1/document`: the document (bindings, panels, rules); a PUT reaches
+//!   every viewer.
 //! - `GET /v1/stream`: the WebSocket data plane (`ClientMsg`, `ServerMsg`, signal batches).
 //!
 //! Each connection sends signals conflated to its `max_rate_hz`: on every tick it sends the
@@ -17,7 +18,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use dt_data::{Binding, Catalog, Event, Quality, Sample, Sink, Store};
+use dt_data::{Catalog, Document, Event, Quality, Sample, Sink, Store};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast, watch};
@@ -33,7 +34,7 @@ struct Signals {
 #[derive(Clone)]
 pub struct Hub {
     signals: Arc<Mutex<Signals>>,
-    bindings: watch::Sender<Vec<Binding>>,
+    document: watch::Sender<Document>,
     events: broadcast::Sender<Event>,
     written: Arc<Notify>,
 }
@@ -45,10 +46,10 @@ fn now_ns() -> i64 {
 }
 
 impl Hub {
-    pub fn new(bindings: Vec<Binding>) -> Self {
+    pub fn new(document: Document) -> Self {
         Self {
             signals: Default::default(),
-            bindings: watch::channel(bindings).0,
+            document: watch::channel(document).0,
             events: broadcast::channel(4 * EVENT_QUEUE).0,
             written: Arc::new(Notify::new()),
         }
@@ -87,15 +88,15 @@ impl Hub {
         let _ = self.events.send(e);
     }
 
-    pub fn set_bindings(&self, b: Vec<Binding>) {
-        self.bindings.send_replace(b);
+    pub fn set_document(&self, d: Document) {
+        self.document.send_replace(d);
     }
 
     pub fn router(self) -> Router {
         Router::new()
             .route("/v1/signals", get(list_signals))
             .route("/v1/signals:write", axum::routing::post(write_signals))
-            .route("/v1/bindings", get(get_bindings).put(put_bindings))
+            .route("/v1/document", get(get_document).put(put_document))
             .route("/v1/stream", get(stream))
             .with_state(self)
     }
@@ -138,12 +139,12 @@ async fn write_signals(State(hub): State<Hub>, Json(body): Json<WriteBody>) -> S
     StatusCode::NO_CONTENT
 }
 
-async fn get_bindings(State(hub): State<Hub>) -> impl IntoResponse {
-    Json(hub.bindings.borrow().clone())
+async fn get_document(State(hub): State<Hub>) -> impl IntoResponse {
+    Json(hub.document.borrow().clone())
 }
 
-async fn put_bindings(State(hub): State<Hub>, Json(b): Json<Vec<Binding>>) -> StatusCode {
-    hub.set_bindings(b);
+async fn put_document(State(hub): State<Hub>, Json(d): Json<Document>) -> StatusCode {
+    hub.set_document(d);
     StatusCode::NO_CONTENT
 }
 
@@ -192,14 +193,14 @@ async fn connection(hub: Hub, mut socket: WebSocket) -> Result<(), String> {
         .await?;
         return Err("no hello".into());
     };
-    let mut bindings = hub.bindings.subscribe();
+    let mut document = hub.document.subscribe();
     let mut events = hub.events.subscribe();
     let mut sink = Sink::new(EVENT_QUEUE);
     let mut catalog_sent = 0usize;
     let mut epoch_sent = 0u64;
     if role == Role::Viewer {
-        let b = bindings.borrow_and_update().clone();
-        send_msg(&mut socket, &ServerMsg::Bindings { bindings: b }).await?;
+        let d = document.borrow_and_update().clone();
+        send_msg(&mut socket, &ServerMsg::Document { document: d }).await?;
     }
     let period = Duration::from_secs_f32(1.0 / max_rate_hz.clamp(0.1, 1000.0));
     let mut tick = tokio::time::interval(period);
@@ -228,10 +229,10 @@ async fn connection(hub: Hub, mut socket: WebSocket) -> Result<(), String> {
                 Err(broadcast::error::RecvError::Lagged(n)) => sink.dropped += n,
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
-            r = bindings.changed(), if role == Role::Viewer => {
+            r = document.changed(), if role == Role::Viewer => {
                 if r.is_err() { return Ok(()) }
-                let b = bindings.borrow_and_update().clone();
-                send_msg(&mut socket, &ServerMsg::Bindings { bindings: b }).await?;
+                let d = document.borrow_and_update().clone();
+                send_msg(&mut socket, &ServerMsg::Document { document: d }).await?;
             }
             _ = tick.tick() => {
                 while let Some(e) = sink.pop() {

@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Selector {
     All,
+    /// No part: in a rule, an event without a part (a click on empty space); selects nothing
+    /// in a binding.
+    None,
     /// Parts whose mesh family (the mesh name up to the first `_`) matches, e.g. "motor".
     Family(String),
     Parts(Vec<u64>),
@@ -86,14 +89,14 @@ pub fn parse_color(s: &str) -> Option<[u8; 4]> {
     }
 }
 
-enum ColorMap {
+pub(crate) enum ColorMap {
     None,
     Thresholds(Vec<(f64, [u8; 4])>, [u8; 4]),
     Scale(f64, f64, Vec<[u8; 4]>),
 }
 
 impl ColorMap {
-    fn new(m: &Option<Mapping>) -> Result<Self, String> {
+    pub(crate) fn new(m: &Option<Mapping>) -> Result<Self, String> {
         let c = |s: &String| parse_color(s).ok_or_else(|| format!("bad color {s:?}"));
         Ok(match m {
             None => ColorMap::None,
@@ -117,7 +120,7 @@ impl ColorMap {
         })
     }
 
-    fn eval(&self, v: f64) -> Option<[u8; 4]> {
+    pub(crate) fn eval(&self, v: f64) -> Option<[u8; 4]> {
         if v.is_nan() {
             return None;
         }
@@ -140,6 +143,7 @@ impl ColorMap {
 }
 
 struct Resolved {
+    id: String,
     target: Target,
     colors: ColorMap,
     opacity: u8,
@@ -150,6 +154,8 @@ struct Resolved {
 pub struct Bindings {
     resolved: Vec<Resolved>,
     by_signal: Vec<Vec<(u16, u32)>>,
+    /// (binding, signal) pairs of each bound instance, for panels that list them.
+    by_instance: std::collections::HashMap<u32, Vec<(u16, SignalId)>>,
     bound: usize,
 }
 
@@ -158,6 +164,7 @@ impl Bindings {
     pub fn resolve(doc: &[Binding], parts: &[PartInfo], catalog: &mut Catalog) -> Result<Self, String> {
         let mut resolved = Vec::new();
         let mut by_signal: Vec<Vec<(u16, u32)>> = Vec::new();
+        let mut by_instance: std::collections::HashMap<u32, Vec<(u16, SignalId)>> = Default::default();
         let mut bound = 0;
         for (bi, b) in doc.iter().enumerate() {
             let colors = ColorMap::new(&b.map).map_err(|e| format!("binding {:?}: {e}", b.id))?;
@@ -165,6 +172,7 @@ impl Bindings {
                 return Err(format!("binding {:?}: target color needs a map", b.id));
             }
             resolved.push(Resolved {
+                id: b.id.clone(),
                 target: b.target,
                 colors,
                 opacity: (b.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -173,6 +181,7 @@ impl Bindings {
             for (i, p) in parts.iter().enumerate() {
                 let hit = match &b.select {
                     Selector::All => true,
+                    Selector::None => false,
                     Selector::Family(f) => p.family == f,
                     Selector::Parts(ids) => ids.contains(&p.part_id),
                 };
@@ -189,14 +198,28 @@ impl Bindings {
                     by_signal.resize_with(id + 1, Vec::new);
                 }
                 by_signal[id].push((bi as u16, i as u32));
+                by_instance
+                    .entry(i as u32)
+                    .or_default()
+                    .push((bi as u16, id as SignalId));
                 bound += 1;
             }
         }
         Ok(Self {
             resolved,
             by_signal,
+            by_instance,
             bound,
         })
+    }
+
+    /// The (binding id, signal) pairs that drive `instance`.
+    pub fn signals_for(&self, instance: usize) -> impl Iterator<Item = (&str, SignalId)> {
+        self.by_instance
+            .get(&(instance as u32))
+            .into_iter()
+            .flatten()
+            .map(|&(bi, sid)| (self.resolved[bi as usize].id.as_str(), sid))
     }
 
     /// Number of (binding, instance) pairs.

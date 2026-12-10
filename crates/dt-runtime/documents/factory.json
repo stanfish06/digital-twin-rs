@@ -1,0 +1,258 @@
+{
+  "bindings": [
+    {
+      "id": "motor-temp",
+      "select": {
+        "family": "motor"
+      },
+      "source": "line/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [
+            60,
+            "#77AC30"
+          ],
+          [
+            80,
+            "#EDB120"
+          ]
+        ],
+        "else": "#A2142F"
+      },
+      "target": "color",
+      "opacity": 0.85
+    },
+    {
+      "id": "cabinet-alarm",
+      "select": {
+        "family": "cabinet"
+      },
+      "source": "line/cabinet/{n}/alarm",
+      "target": "highlight"
+    },
+    {
+      "id": "cabinet-ack",
+      "select": {
+        "family": "cabinet"
+      },
+      "source": "local/cabinet/{n}/ack",
+      "map": {
+        "thresholds": [
+          [
+            0.5,
+            "#00000000"
+          ]
+        ],
+        "else": "#4DBEEE"
+      },
+      "target": "color",
+      "opacity": 0.6
+    }
+  ],
+  "panels": [
+    {
+      "id": "motor-info",
+      "title": "Motor {n}",
+      "rows": [
+        {
+          "label": "Temperature",
+          "signal": "line/motor/{n}/temp",
+          "unit": "°C",
+          "digits": 1,
+          "colors": {
+            "thresholds": [
+              [
+                60,
+                "#77AC30"
+              ],
+              [
+                80,
+                "#EDB120"
+              ]
+            ],
+            "else": "#FF453A"
+          }
+        },
+        {
+          "label": "Part",
+          "text": "{part}"
+        }
+      ]
+    },
+    {
+      "id": "cabinet-info",
+      "title": "Cabinet {n}",
+      "rows": [
+        {
+          "label": "Door",
+          "signal": "line/cabinet/{n}/door",
+          "states": [
+            [
+              0,
+              "Closed"
+            ],
+            [
+              1,
+              "Open"
+            ]
+          ],
+          "colors": {
+            "thresholds": [
+              [
+                0.5,
+                "#77AC30"
+              ]
+            ],
+            "else": "#EDB120"
+          }
+        },
+        {
+          "label": "Alarm",
+          "signal": "line/cabinet/{n}/alarm",
+          "states": [
+            [
+              0,
+              "OK"
+            ],
+            [
+              1,
+              "Alarm"
+            ]
+          ],
+          "colors": {
+            "thresholds": [
+              [
+                0.5,
+                "#77AC30"
+              ]
+            ],
+            "else": "#FF453A"
+          }
+        },
+        {
+          "label": "Acknowledged",
+          "signal": "local/cabinet/{n}/ack",
+          "states": [
+            [
+              0,
+              "No"
+            ],
+            [
+              1,
+              "Yes"
+            ]
+          ]
+        },
+        {
+          "button": "Acknowledge",
+          "do": [
+            {
+              "toggle": "local/cabinet/{n}/ack"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "line",
+      "place": {
+        "hud": "top-right"
+      },
+      "title": "Line 1",
+      "rows": [
+        {
+          "label": "Motors above 80 °C",
+          "count": "line/motor/*/temp",
+          "above": 80,
+          "colors": {
+            "thresholds": [
+              [
+                0.5,
+                "#77AC30"
+              ]
+            ],
+            "else": "#FF453A"
+          }
+        },
+        {
+          "label": "Cabinets in alarm",
+          "count": "line/cabinet/*/alarm",
+          "above": 0.5,
+          "colors": {
+            "thresholds": [
+              [
+                0.5,
+                "#77AC30"
+              ]
+            ],
+            "else": "#FF453A"
+          }
+        },
+        {
+          "label": "Doors open",
+          "count": "line/cabinet/*/door",
+          "above": 0.5
+        },
+        {
+          "label": "Acknowledged",
+          "count": "local/cabinet/*/ack",
+          "above": 0.5
+        }
+      ]
+    },
+    {
+      "id": "selection",
+      "place": {
+        "hud": "bottom-left"
+      },
+      "subject": "selection",
+      "title": "Selected",
+      "rows": [
+        {
+          "label": "Family",
+          "text": "{family}"
+        },
+        {
+          "label": "Part",
+          "text": "{part}"
+        },
+        {
+          "bound": true
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "motor"
+      },
+      "do": [
+        {
+          "open": "motor-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "cabinet"
+      },
+      "do": [
+        {
+          "open": "cabinet-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D22 in `design.md` give the reason for each choice. `research/` holds the sources. Names with the `dt-` prefix and the `.dtpack` extension are placeholders.
+Records D1 to D24 in `design.md` give the reason for each choice. `research/` holds the sources. Names with the `dt-` prefix and the `.dtpack` extension are placeholders.
 
 ## Scope
 
@@ -258,10 +258,11 @@ flowchart TD
   T --> AK["Accessibility tree"]
 ```
 
-- **Layout and paint.** A bound value that keeps a node the same size triggers a repaint of that node and no layout. The painter draws rectangles, paths, glyph runs and images through `vello_gpu` into any texture view, so one tree targets the screen or a world-space panel. A panel texture is redrawn only when its subtree is dirty.
+- **Layout and paint.** A bound value that keeps a node the same size triggers a repaint of that node and no layout. The painter draws rectangles, paths, glyph runs and images through vello into any texture view, so one tree targets the screen or a world-space panel. A panel texture is redrawn only when its subtree is dirty.
+- **Built so far.** Panels are a title and rows (signal value, count, bound signals, button, text), declared in the document's `panels` and resolved from the signal store by `dt_data::Resolver`. `dt-ui` lays out text with parley (Geist), paints each changed panel with vello into its own texture, and places world panels next to an anchor point and HUD panels at screen corners (D24). The renderer draws them in `encode_overlays`. Layout is a single column, so taffy is not used yet.
 - **Widgets.** Container (flex, grid), scroll, text, value readout, gauge, bar, time-series chart, table, image, button, toggle, slider, select. Charts reduce history to one min and max per pixel column.
 - **Labels.** Labels are a renderer pass: instanced glyph quads from a coverage atlas at device pixel size, anchored to nodes, depth-tested or always on top. A screen-space grid drops overlapping labels by priority.
-- **Input.** Hit order is screen UI, then world-space panels (ray hit mapped to panel coordinates), then the scene pick.
+- **Input.** Hit order is screen UI, then world-space panels (pointer mapped to panel coordinates), then the scene pick. A click on a panel button emits `dt.ui.button`.
 - **Inspector.** A developer overlay (scene tree, properties, frame timings) uses egui behind a feature flag.
 
 ## Data
@@ -299,6 +300,30 @@ Bindings resolve to (signal id, instance or UI node) pairs at load. They are sto
 
 UI and scene interactions (click, hover, selection, widget action, camera move, alarm acknowledge) enter an event bus. Each sink has a bounded queue with a policy per event type: keep the latest for hover and camera, drop the oldest and count for the rest. Sinks are WebSocket subscriptions, webhooks and MQTT publishes. Event bodies use CloudEvents 1.0 attribute names.
 
+In the viewer the bus runs hooks before the events leave (D23): Rust hooks added with `Bus::on`, and the document's `rules`, which open and close panels and set or toggle signals in the viewer's store.
+
+```mermaid
+flowchart LR
+  IN["Pointer and keys"] --> PK["Pick or panel hit"]
+  PK --> BUS["Bus queue"]
+  BUS --> HK["Hooks: select, rules, buttons, app hooks"]
+  HK -->|"emit"| BUS
+  HK --> ST["Signal store"]
+  HK --> OP["Open panels"]
+  ST --> BD["Bindings to instance styles"]
+  ST --> PN["Panel rows"]
+  OP --> PN
+  BUS --> WS["Runtime connection and sinks"]
+```
+
+| Event | Data |
+| --- | --- |
+| `dt.part.click` | `part_id` (null on empty space), `instance`, `position`, `pixel` |
+| `dt.part.hover` | `part_id`; sent when the hovered part changes |
+| `dt.camera.move` | `eye`, `target`; at most 10 per second |
+| `dt.ui.button` | `panel`, `row`, `label`, `part_id`, `instance` |
+| `dt.key.down` | `key`; Escape closes world panels |
+
 ### API
 
 The control plane is REST with JSON, described by an OpenAPI document. The scene file is the same document model saved to disk.
@@ -310,6 +335,7 @@ The control plane is REST with JSON, described by an OpenAPI document. The scene
 | `/v1/nodes/{path}` | Transform, visibility, tags |
 | `/v1/signals` | Catalog. `POST /v1/signals:write` accepts low-rate JSON samples |
 | `/v1/bindings/{id}`, `/v1/ui/{id}`, `/v1/sim/{id}` | Bindings, panels and widgets, solver instances |
+| `/v1/document` | Built so far: the whole document (bindings, panels, rules) as one resource; a `PUT` reaches every viewer |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
 | `/v1/stream` | WebSocket upgrade for the data plane |

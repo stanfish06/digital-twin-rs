@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dt-api", "crates/dt-data", "crates/dt-runtime", "crates/dt-renderer", "crates/dt-scenegen", "crates/dt-viewer", "bench/g1-common", "bench/bench-cluster", "bench/bench-bevy"]
+members = ["crates/dt-api", "crates/dt-data", "crates/dt-runtime", "crates/dt-renderer", "crates/dt-scenegen", "crates/dt-ui", "crates/dt-viewer", "bench/g1-common", "bench/bench-cluster", "bench/bench-bevy"]
 
 [workspace.package]
 edition = "2024"
@@ -10,6 +10,7 @@ publish = false
 [workspace.dependencies]
 dt-api = { path = "crates/dt-api" }
 dt-data = { path = "crates/dt-data" }
+dt-ui = { path = "crates/dt-ui" }
 dt-runtime = { path = "crates/dt-runtime" }
 dt-renderer = { path = "crates/dt-renderer" }
 dt-scenegen = { path = "crates/dt-scenegen" }
