@@ -6,7 +6,7 @@ How to set up the toolchain, run the viewer, the runtime and the web embedding, 
 
 Linux x86_64 with a Vulkan GPU. The Nix flake provides Rust (version in `rust-toolchain.toml`, with the wasm32 target), wasm-bindgen, Deno, Chromium with WebGPU flags (`dt-browser`), lefthook and the Vulkan loader. Make targets enter the flake shell themselves; `nix develop` (or direnv) gives the same shell for running commands by hand.
 
-The flake also has a shell for macOS on Apple silicon (`aarch64-darwin`) with Rust, wasm-bindgen, Deno and lefthook. Chromium and the Vulkan tools are Linux-only, so the browser and GPU checks are set up for Linux; on macOS `make check` and the runtime checks without a viewer, such as `make model-check`, run.
+The flake also has a shell for macOS on Apple silicon (`aarch64-darwin`) with Rust, wasm-bindgen, Deno and lefthook. wgpu renders through Metal there, so the native viewer, its checks and `make snapshot-check` run. Chromium, `dt-browser` and the Vulkan tools are Linux-only, so the `-web` checks and `make embed-test` need Linux.
 
 The TypeScript packages and example need Node and pnpm on `PATH` (outside the flake); `make web-embed` runs `pnpm install`.
 
@@ -61,6 +61,15 @@ curl -so closeup.png -X POST -d '{"view": "closeup", "overlays": true}' http://1
 curl -so robot.png -D - -X POST -d '{"root": "line/0/robot/0", "others": "hide", "fit": {"yaw": 150, "pitch": 20}}' http://127.0.0.1:8320/v1/snapshots
 curl -so line.png -X POST -d '{"root": "line/0", "others": "fade", "width": 1920, "height": 1080}' http://127.0.0.1:8320/v1/snapshots
 make snapshot-check                                                           # scripted check and shot times
+```
+
+## Particle simulation
+
+`documents/particles.json` runs the `dt-sim` airflow and thermal plume solver over the factory (D17): 65,536 particles deflected around equipment, with probes feeding HUD gauges and charts.
+
+```sh
+make particles-viewer     # runtime, signal-gen --mode particles and the native viewer
+make particles-check      # four views with timed frames to shots/particles-native
 ```
 
 ## Web embedding

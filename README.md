@@ -1,6 +1,6 @@
 # digital-twin-rs
 
-A Rust framework for digital twin UIs: a GPU-driven WebGPU renderer, live signals bound to part colors and outlines, declarative HUD and in-scene panels, and part events, running natively and in the browser. Web apps embed it as a `<digital-twin>` element or a React component and feed it signals or connect it to a runtime.
+A Rust framework for digital twin UIs: a GPU-driven WebGPU renderer, live signals bound to part colors and outlines, declarative HUD and in-scene panels, part events and GPU particle simulation, running natively and in the browser. Web apps embed it as a `<digital-twin>` element or a React component, and external programs read the part model and take PNG snapshots of the twin or one subsystem from the runtime's REST API.
 
 <table width="100%">
   <tr>
@@ -19,19 +19,28 @@ A Rust framework for digital twin UIs: a GPU-driven WebGPU renderer, live signal
     <td width="50%"><img src="./docs/images/launch-hud.jpg" width="100%" /></td>
     <td width="50%"><img src="./docs/images/web-embed.jpg" width="100%" /></td>
   </tr>
+  <tr>
+    <th>GPU airflow and thermal plumes</th>
+    <th>Subsystem snapshot from the API</th>
+  </tr>
+  <tr>
+    <td width="50%"><img src="./docs/images/particles-airflow.jpg" width="100%" /></td>
+    <td width="50%"><img src="./docs/images/snapshot-line.jpg" width="100%" /></td>
+  </tr>
 </table>
 
 ---
 
 ### Installation
 
-There are no published packages yet; build from source on Linux x86_64 with Nix, a Vulkan GPU, and Node with pnpm for the web packages. macOS and Windows are not set up.
+There are no published packages yet. Build from source with Nix on Linux x86_64 (Vulkan) or macOS on Apple silicon (Metal), plus Node and pnpm for the web packages. `dt-browser` and the Chromium checks are Linux-only, and Windows is not set up.
 
 ```sh
 git clone git@github.com:stanfish06/digital-twin-rs.git
 cd digital-twin-rs
-make viewer        # native viewer on the generated factory scene
-make embed-dev     # web example on http://127.0.0.1:5173 (open with dt-browser)
+make viewer            # native viewer on the generated factory scene
+make particles-viewer  # GPU airflow and thermal plume simulation over the factory
+make embed-dev         # web example on http://127.0.0.1:5173 (open with dt-browser)
 ```
 
 In a web app, after `make web-embed`:
@@ -45,6 +54,14 @@ In a web app, after `make web-embed`:
   twin.write({ "line/motor/0/temp": 71.5 });   // signal values
   twin.on("dt.part.click", (e) => console.log(e.data));
 </script>
+```
+
+From another program, walk the part model and take a PNG of a subsystem with the rest of the hall faded:
+
+```sh
+make runtime RENDER=1
+curl -s 'http://127.0.0.1:8320/v1/model/nodes?root=line/3&depth=1'
+curl -so line.png -d '{"root": "line/3", "others": "fade"}' http://127.0.0.1:8320/v1/snapshots
 ```
 
 ### Development
