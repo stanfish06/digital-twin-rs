@@ -131,7 +131,7 @@ fn producer_to_viewer_to_monitor() {
         got, ev,
         "monitor gets the click, not the camera move it did not subscribe to"
     );
-    rt.block_on(async { hub.set_document(Document::default()) });
+    rt.block_on(async { hub.set_document(Document::default()).unwrap() });
     let got = viewer.wait_for(|i| match i {
         Incoming::Control(ServerMsg::Document { document }) => Some(*document.clone()),
         _ => None,

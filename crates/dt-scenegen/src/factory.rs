@@ -3,8 +3,9 @@
 //! fence and storage racks. Fasteners make up most of the part count, as in real CAD assemblies.
 
 use crate::geom::{MeshData, bend, block, cuboid, prism, tube};
-use crate::{Instance, Scene, Surface, View, color};
+use crate::{Group, Instance, Properties, Scene, Surface, View, color, palette_hex, role};
 use glam::{Affine3A, Quat, Vec3};
+use serde_json::json;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -12,6 +13,8 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 const LINE_LEN: f32 = 60.0;
 const PITCH_X: f32 = 72.0;
 const PITCH_Y: f32 = 16.0;
+/// Column grid pitch of the hall (meters); each bay between columns is a zone.
+const BAY: f32 = 24.0;
 
 #[derive(Clone, Debug)]
 pub struct FactoryParams {
@@ -38,12 +41,38 @@ impl Default for FactoryParams {
 struct Builder {
     meshes: Vec<MeshData>,
     by_name: HashMap<String, u32>,
+    /// Part type of each mesh ("robot link"), as an index into `role_names`.
+    mesh_role: Vec<u32>,
+    role_names: Vec<String>,
+    role_ids: HashMap<String, u32>,
     instances: Vec<Instance>,
     rng: fastrand::Rng,
     detail: f32,
     variety: u32,
     /// Parent of the instances `put` adds, set by `under`.
     parent: Option<u32>,
+    /// Group of the instances and groups added, set by `group`.
+    group: Option<u32>,
+    groups: Vec<Group>,
+    /// Parts named so far per role, in each group and outside any group, for "... bolt 12".
+    counts: Vec<HashMap<u32, u32>>,
+    loose: HashMap<u32, u32>,
+    names: Vec<String>,
+    part_properties: Vec<u32>,
+    property_sets: Vec<Properties>,
+    /// Property set of each (mesh, color) pair.
+    property_index: HashMap<(u32, u8), u32>,
+    /// The hall group; stations also join the zone of the bay they stand in.
+    hall: Option<u32>,
+    zones: HashMap<(i32, i32), u32>,
+}
+
+/// A JSON object literal as `Properties`.
+fn props(v: serde_json::Value) -> Properties {
+    match v {
+        serde_json::Value::Object(m) => m,
+        _ => Properties::new(),
+    }
 }
 
 fn at(p: Vec3) -> Affine3A {
@@ -65,6 +94,31 @@ fn z_to_y() -> Quat {
 }
 
 impl Builder {
+    fn new(params: &FactoryParams) -> Self {
+        Self {
+            meshes: Vec::new(),
+            by_name: HashMap::new(),
+            mesh_role: Vec::new(),
+            role_names: Vec::new(),
+            role_ids: HashMap::new(),
+            instances: Vec::new(),
+            rng: fastrand::Rng::with_seed(params.seed),
+            detail: params.detail,
+            variety: params.variety,
+            parent: None,
+            group: None,
+            groups: Vec::new(),
+            counts: Vec::new(),
+            loose: HashMap::new(),
+            names: Vec::new(),
+            part_properties: Vec::new(),
+            property_sets: Vec::new(),
+            property_index: HashMap::new(),
+            hall: None,
+            zones: HashMap::new(),
+        }
+    }
+
     fn seg(&self, base: u32) -> u32 {
         ((base as f32 * self.detail).round() as u32).max(3)
     }
@@ -77,12 +131,24 @@ impl Builder {
         let mut m = build(self);
         m.name.clone_from(&name);
         let id = self.meshes.len() as u32;
+        let r = role(&name);
+        let r = match self.role_ids.get(&r) {
+            Some(&k) => k,
+            None => {
+                let k = self.role_names.len() as u32;
+                self.role_names.push(r.clone());
+                self.role_ids.insert(r, k);
+                k
+            }
+        };
+        self.mesh_role.push(r);
         self.meshes.push(m);
         self.by_name.insert(name, id);
         id
     }
 
-    /// Adds an instance and returns its index.
+    /// Adds an instance and returns its index. The part is named after its group and role
+    /// ("Line 3 robot 1 bolt 12") and joins its group unless it hangs on a parent.
     fn put(&mut self, mesh: u32, transform: Affine3A, color: u8) -> u32 {
         let part_id = self.instances.len() as u64;
         let surface = Surface::of(&self.meshes[mesh as usize].name, color);
@@ -94,6 +160,38 @@ impl Builder {
             part_id,
             parent: self.parent,
         });
+        let r = self.mesh_role[mesh as usize];
+        let counts = match self.group {
+            Some(g) => &mut self.counts[g as usize],
+            None => &mut self.loose,
+        };
+        let k = counts.entry(r).or_default();
+        *k += 1;
+        let k = *k;
+        let role_name = &self.role_names[r as usize];
+        self.names.push(match self.group {
+            Some(g) => format!("{} {role_name} {k}", self.groups[g as usize].name),
+            None => format!("{role_name} {k}"),
+        });
+        let set = match self.property_index.get(&(mesh, color)) {
+            Some(&p) => p,
+            None => {
+                let p = self.property_sets.len() as u32;
+                self.property_sets.push(props(json!({
+                    "type": role_name,
+                    "surface": surface.label(),
+                    "color": palette_hex(color),
+                })));
+                self.property_index.insert((mesh, color), p);
+                p
+            }
+        };
+        self.part_properties.push(set);
+        if self.parent.is_none()
+            && let Some(g) = self.group
+        {
+            self.groups[g as usize].parts.push(part_id as u32);
+        }
         part_id as u32
     }
 
@@ -103,6 +201,68 @@ impl Builder {
         let r = f(self);
         self.parent = outer;
         r
+    }
+
+    /// Adds an empty group, a member of no group yet, and returns its index.
+    fn add_group(&mut self, key: String, name: String, properties: Properties) -> u32 {
+        self.groups.push(Group {
+            key,
+            name,
+            properties,
+            groups: Vec::new(),
+            parts: Vec::new(),
+        });
+        self.counts.push(HashMap::new());
+        self.groups.len() as u32 - 1
+    }
+
+    /// Runs `f` inside a new group that is a member of the current one.
+    fn group<R>(&mut self, key: String, name: String, properties: Properties, f: impl FnOnce(&mut Self) -> R) -> R {
+        let g = self.add_group(key, name, properties);
+        if let Some(outer) = self.group {
+            self.groups[outer as usize].groups.push(g);
+        }
+        let outer = self.group.replace(g);
+        let r = f(self);
+        self.group = outer;
+        r
+    }
+
+    /// `group` for a station of a line standing at `o`: the station also joins the zone of the
+    /// bay that holds `o`, so the line and the zone share it.
+    fn station<R>(
+        &mut self,
+        key: String,
+        name: String,
+        properties: Properties,
+        o: Affine3A,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let g = self.groups.len() as u32;
+        let r = self.group(key, name, properties, f);
+        if let Some(z) = self.zone(o.translation.into()) {
+            self.groups[z as usize].groups.push(g);
+        }
+        r
+    }
+
+    /// The zone of the column bay holding `p`, added to the hall on first use; none without a
+    /// hall (the probe that measures one line).
+    fn zone(&mut self, p: Vec3) -> Option<u32> {
+        let hall = self.hall?;
+        let bay = ((p.x / BAY).floor() as i32, (p.y / BAY).floor() as i32);
+        if let Some(&z) = self.zones.get(&bay) {
+            return Some(z);
+        }
+        let (x, y) = bay;
+        let z = self.add_group(
+            format!("zone/{x}-{y}"),
+            format!("Bay {x}-{y}"),
+            props(json!({"type": "zone", "bay": [x, y], "size_m": [BAY, BAY]})),
+        );
+        self.groups[hall as usize].groups.push(z);
+        self.zones.insert(bay, z);
+        Some(z)
     }
 
     // ---- library parts -------------------------------------------------------------------
@@ -687,26 +847,53 @@ impl Builder {
         }
     }
 
-    /// One production line with its origin at the conveyor start, X along the line.
-    fn line(&mut self, o: Affine3A) {
+    /// The `index`th production line with its origin at the conveyor start, X along the line.
+    /// Each conveyor segment, machine and robot, and the line-long rack, tray, fence and storage,
+    /// is a station: a group of the line that also joins the zone it stands in.
+    fn line(&mut self, o: Affine3A, index: usize) {
         let v = self.rng.u32(0..self.variety.max(1));
-        let seg_len = 3.0;
-        for i in 0..(LINE_LEN / seg_len) as u32 {
-            self.conveyor_segment(o * at(Vec3::new(i as f32 * seg_len, 0.0, 0.0)), seg_len, v);
-        }
-        for m in 0..6 {
-            let variant = self.rng.u32(0..4);
-            self.machine(o * at(Vec3::new(5.0 + m as f32 * 9.5, 2.8, 0.0)), variant, v);
-        }
-        for r in 0..4 {
-            let variant = self.rng.u32(0..3);
-            let phase = self.rng.f32() * TAU;
-            self.robot(o * at(Vec3::new(9.0 + r as f32 * 13.0, -2.2, 0.0)), variant, phase);
-        }
-        self.pipe_rack(o * at(Vec3::new(0.0, 5.2, 0.0)), LINE_LEN, v);
-        self.cable_tray(o * at(Vec3::new(0.0, -1.2, 3.6)), LINE_LEN);
-        self.fence(o * at(Vec3::new(0.0, -4.4, 0.0)), LINE_LEN);
-        self.storage(o * at(Vec3::new(LINE_LEN + 1.5, -3.0, 0.0)));
+        let (key, name) = (format!("line/{index}"), format!("Line {index}"));
+        let p = props(json!({"type": "production line", "index": index, "length_m": LINE_LEN}));
+        self.group(key.clone(), name.clone(), p, |b| {
+            let seg_len = 3.0;
+            for i in 0..(LINE_LEN / seg_len) as u32 {
+                let so = o * at(Vec3::new(i as f32 * seg_len, 0.0, 0.0));
+                let p = props(json!({"type": "conveyor segment", "index": i, "length_m": seg_len}));
+                let (k, n) = (format!("{key}/conveyor/{i}"), format!("{name} conveyor segment {i}"));
+                b.station(k, n, p, so, |b| b.conveyor_segment(so, seg_len, v));
+            }
+            for m in 0..6 {
+                let variant = b.rng.u32(0..4);
+                let mo = o * at(Vec3::new(5.0 + m as f32 * 9.5, 2.8, 0.0));
+                let p = props(json!({"type": "machine", "index": m, "variant": variant}));
+                let (k, n) = (format!("{key}/machine/{m}"), format!("{name} machine {m}"));
+                b.station(k, n, p, mo, |b| b.machine(mo, variant, v));
+            }
+            for r in 0..4 {
+                let variant = b.rng.u32(0..3);
+                let phase = b.rng.f32() * TAU;
+                let ro = o * at(Vec3::new(9.0 + r as f32 * 13.0, -2.2, 0.0));
+                let p = props(json!({"type": "robot", "index": r, "variant": variant, "axes": 6}));
+                let (k, n) = (format!("{key}/robot/{r}"), format!("{name} robot {r}"));
+                b.station(k, n, p, ro, |b| b.robot(ro, variant, phase));
+            }
+            let po = o * at(Vec3::new(0.0, 5.2, 0.0));
+            let p = props(json!({"type": "pipe rack", "length_m": LINE_LEN}));
+            let (k, n) = (format!("{key}/pipe-rack"), format!("{name} pipe rack"));
+            b.station(k, n, p, po, |b| b.pipe_rack(po, LINE_LEN, v));
+            let to = o * at(Vec3::new(0.0, -1.2, 3.6));
+            let p = props(json!({"type": "cable tray", "length_m": LINE_LEN}));
+            let (k, n) = (format!("{key}/cable-tray"), format!("{name} cable tray"));
+            b.station(k, n, p, to, |b| b.cable_tray(to, LINE_LEN));
+            let fo = o * at(Vec3::new(0.0, -4.4, 0.0));
+            let p = props(json!({"type": "safety fence", "length_m": LINE_LEN}));
+            let (k, n) = (format!("{key}/fence"), format!("{name} safety fence"));
+            b.station(k, n, p, fo, |b| b.fence(fo, LINE_LEN));
+            let st = o * at(Vec3::new(LINE_LEN + 1.5, -3.0, 0.0));
+            let p = props(json!({"type": "storage rack", "bays": 3, "levels": 4}));
+            let (k, n) = (format!("{key}/storage"), format!("{name} storage"));
+            b.station(k, n, p, st, |b| b.storage(st));
+        });
     }
 
     fn hall(&mut self, size: Vec3) {
@@ -725,48 +912,76 @@ impl Builder {
         });
         // 10 m tiles; the last row and column overlap the previous one to end at the hall edge.
         let (nx, ny) = ((size.x / 10.0).ceil() as u32, (size.y / 10.0).ceil() as u32);
-        for i in 0..nx {
-            for j in 0..ny {
-                let x = (i as f32 * 10.0 + 5.0).min(size.x - 5.0);
-                let y = (j as f32 * 10.0 + 5.0).min(size.y - 5.0);
-                self.put(tile, at(Vec3::new(x, y, -0.2)), color::CONCRETE);
-            }
-        }
-        let (cx, cy) = ((size.x / 24.0).round() as u32, (size.y / 24.0).round() as u32);
-        for i in 0..=cx {
-            for j in 0..=cy {
-                self.put(
-                    column,
-                    at(Vec3::new(i as f32 * 24.0, j as f32 * 24.0, 0.0)),
-                    color::STEEL,
-                );
-                if j < cy {
-                    self.put(
-                        truss,
-                        at(Vec3::new(i as f32 * 24.0, j as f32 * 24.0, 12.0)),
-                        color::STEEL,
-                    );
+        let floor = props(json!({"type": "floor", "tile_m": 10.0}));
+        self.group("hall/floor".into(), "Hall floor".into(), floor, |b| {
+            for i in 0..nx {
+                for j in 0..ny {
+                    let x = (i as f32 * 10.0 + 5.0).min(size.x - 5.0);
+                    let y = (j as f32 * 10.0 + 5.0).min(size.y - 5.0);
+                    b.put(tile, at(Vec3::new(x, y, -0.2)), color::CONCRETE);
                 }
             }
+        });
+        let (cx, cy) = ((size.x / BAY).round() as u32, (size.y / BAY).round() as u32);
+        let structure = props(json!({"type": "structure", "column_pitch_m": BAY}));
+        self.group("hall/structure".into(), "Hall structure".into(), structure, |b| {
+            for i in 0..=cx {
+                for j in 0..=cy {
+                    b.put(column, at(Vec3::new(i as f32 * BAY, j as f32 * BAY, 0.0)), color::STEEL);
+                    if j < cy {
+                        b.put(truss, at(Vec3::new(i as f32 * BAY, j as f32 * BAY, 12.0)), color::STEEL);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Drops group members cut off by the part count, then the groups with no part below them,
+/// and renumbers the rest.
+fn prune(mut groups: Vec<Group>, parts: usize) -> Vec<Group> {
+    for g in &mut groups {
+        g.parts.retain(|&p| (p as usize) < parts);
+    }
+    // Members can come before or after their group (zones are added late), so memoize.
+    fn full(i: usize, groups: &[Group], memo: &mut [Option<bool>]) -> bool {
+        if let Some(k) = memo[i] {
+            return k;
+        }
+        let mut k = !groups[i].parts.is_empty();
+        for &c in &groups[i].groups {
+            k |= full(c as usize, groups, memo);
+        }
+        memo[i] = Some(k);
+        k
+    }
+    let mut memo = vec![None; groups.len()];
+    let keep: Vec<bool> = (0..groups.len()).map(|i| full(i, &groups, &mut memo)).collect();
+    let mut index = vec![None; groups.len()];
+    let mut n = 0u32;
+    for (i, &k) in keep.iter().enumerate() {
+        if k {
+            index[i] = Some(n);
+            n += 1;
         }
     }
+    groups
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(mut g, _)| {
+            g.groups = g.groups.iter().filter_map(|&c| index[c as usize]).collect();
+            g
+        })
+        .collect()
 }
 
 /// Builds a factory with exactly `params.parts` instances.
 pub fn factory(params: &FactoryParams) -> Scene {
-    let new_builder = || Builder {
-        meshes: Vec::new(),
-        by_name: HashMap::new(),
-        instances: Vec::new(),
-        rng: fastrand::Rng::with_seed(params.seed),
-        detail: params.detail,
-        variety: params.variety,
-        parent: None,
-    };
     // Measure one line to size the hall grid.
     let per_line = {
-        let mut probe = new_builder();
-        probe.line(Affine3A::IDENTITY);
+        let mut probe = Builder::new(params);
+        probe.line(Affine3A::IDENTITY, 0);
         probe.instances.len().max(1)
     };
     let lines = params.parts.div_ceil(per_line).max(1);
@@ -781,7 +996,11 @@ pub fn factory(params: &FactoryParams) -> Scene {
         12.0,
     );
 
-    let mut b = new_builder();
+    let mut b = Builder::new(params);
+    let hall = props(json!({"type": "hall", "size_m": [size.x, size.y, size.z]}));
+    let hall = b.add_group("hall".into(), "Hall".into(), hall);
+    b.hall = Some(hall);
+    b.group = Some(hall);
     b.hall(size);
     let mut placed = Vec::new();
     'grid: for r in 0..rows {
@@ -790,11 +1009,15 @@ pub fn factory(params: &FactoryParams) -> Scene {
                 break 'grid;
             }
             let origin = Vec3::new(c as f32 * PITCH_X + 4.0, r as f32 * PITCH_Y + 8.0, 0.0);
-            b.line(at(origin));
+            b.line(at(origin), placed.len());
             placed.push(origin);
         }
     }
+    b.group = None;
     b.instances.truncate(params.parts);
+    b.names.truncate(params.parts);
+    b.part_properties.truncate(params.parts);
+    let groups = prune(b.groups, params.parts);
 
     let bounds = (Vec3::new(0.0, 0.0, -0.2), size + Vec3::Z * 2.0);
     debug_assert!(
@@ -806,6 +1029,10 @@ pub fn factory(params: &FactoryParams) -> Scene {
     Scene {
         meshes: b.meshes,
         instances: b.instances,
+        names: b.names,
+        part_properties: b.part_properties,
+        property_sets: b.property_sets,
+        groups,
         bounds,
         views,
     }
@@ -870,7 +1097,56 @@ mod tests {
             assert_eq!(a.instanced_triangles(), b.instanced_triangles());
             let last = |s: &Scene| s.instances.last().map(|i| i.transform.translation);
             assert_eq!(last(&a), last(&b));
+            assert_eq!(a.names, b.names);
+            assert_eq!(a.groups, b.groups);
         }
+    }
+
+    #[test]
+    fn every_part_is_named_and_grouped_and_stations_are_shared() {
+        use std::collections::HashSet;
+        let s = factory(&FactoryParams {
+            parts: 20_000,
+            ..Default::default()
+        });
+        let n = s.instances.len();
+        assert_eq!((s.names.len(), s.part_properties.len()), (n, n));
+        assert_eq!(s.names.iter().collect::<HashSet<_>>().len(), n, "part names are unique");
+        assert!(s.names.iter().all(|x| x.starts_with("Hall ") || x.starts_with("Line ")));
+        assert_eq!(s.groups[0].key, "hall");
+        let keys: HashSet<&str> = s.groups.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(keys.len(), s.groups.len(), "group keys are unique");
+        // A part is a direct member of exactly one group unless it hangs on a parent.
+        let mut owners = vec![0u32; n];
+        let mut containers = vec![Vec::new(); s.groups.len()];
+        for g in &s.groups {
+            assert!(!g.parts.is_empty() || !g.groups.is_empty(), "{} is empty", g.key);
+            for &p in &g.parts {
+                owners[p as usize] += 1;
+            }
+            for &c in &g.groups {
+                containers[c as usize].push(g.key.as_str());
+            }
+        }
+        for (i, inst) in s.instances.iter().enumerate() {
+            assert_eq!(owners[i], u32::from(inst.parent.is_none()), "instance {i}");
+            assert!((s.part_properties[i] as usize) < s.property_sets.len());
+        }
+        // Every group but the hall has a container; every station is in its line and one zone.
+        let mut stations = 0;
+        for (i, g) in s.groups.iter().enumerate().skip(1) {
+            assert!(!containers[i].is_empty(), "{} has no container", g.key);
+            if g.key.starts_with("line/") && g.key.matches('/').count() >= 2 {
+                stations += 1;
+                let line = g.key.splitn(3, '/').take(2).collect::<Vec<_>>().join("/");
+                let mut c = containers[i].clone();
+                c.sort_unstable();
+                assert_eq!(c.len(), 2, "{}: {c:?}", g.key);
+                assert_eq!(c[0], line);
+                assert!(c[1].starts_with("zone/"), "{}: {c:?}", g.key);
+            }
+        }
+        assert!(stations > 0);
     }
 
     #[test]

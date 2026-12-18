@@ -1,6 +1,6 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Data) and records D14 to D16, D23, D25 to D27, D31 and D32 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events) and records D14 to D16, D23, D25 to D27 and D31 to D33 in `docs/design.md`.
 
 ## Layout
 
@@ -9,8 +9,9 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/state.rs`: `InstanceState` and `InstanceStates` with the written range for upload.
 - `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `Bus` (event queue with hooks, D23), `rfc3339`.
 - `src/motion.rs`: `MotionSpec` (the document's `motions` entries: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31.
-- `src/sim.rs`: `SimSpec`, `ParamValue` (constant or signal binding), `SimParamsSpec`, `EmitterSpec`, `ProbeSpec`, `ParticleStyleSpec` (the document's `sim` entries, D17).
-- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, theme), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26, D32), `PanelStyle` with `shape: Option<ShapeSpec>`, `SceneSpec` and `LineSpec` (D27), `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
+- `src/sim.rs`: `SimSpec`, `ParamValue` (constant or signal binding), `SimParamsSpec`, `EmitterSpec`, `ProbeSpec`, `ParticleStyleSpec` (the document's `sim` entries, which `dt-viewer`'s `SimManager` runs).
+- `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (the document's `groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).
+- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, theme, groups), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26, D32), `PanelStyle` with `shape: Option<ShapeSpec>`, `SceneSpec` and `LineSpec` (D27), `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
 
 ## Rules
 
@@ -21,4 +22,6 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - Motion templates: `{n}` counts within the part's family as in panels; `{parent.n}` and `{root.n}` are the parent's and the chain root's `{n}`, `{depth}` the number of parents above the part. `Motions` needs parents before children in the part list.
 - Panel and action templates use the binding placeholders plus `{family}`; `{n}` counts within the part's family, which equals a family binding's `{n}`.
 - Values that actions write stay in the local store; they are not signal writes to the runtime (D16).
+- A `Graph` never changes after `build`; a change to the document's groups builds a new one. Node indices are parts first, then the model's groups, then the document's; keys are `part/<PartId>` for parts. The generation hashes everything a walk reports at rest, so add any new static record field to the hash in `Model::new` or `Graph::build`.
+- `Member` is untagged like `Node`: each variant has one key (`node`, `family`, `mesh`, `parts`).
 - `Node` and `SceneSpec` are untagged: each variant is told apart by its one required key (`gauge`, `chart`, `path`, `marker`, ...). Give a new variant a key no other variant has, and keep the order in the enum, since serde tries variants in order.

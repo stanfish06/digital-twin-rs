@@ -30,4 +30,5 @@ wasm-bindgen.workspace = true
 web-sys = { workspace = true, features = ["WebSocket", "MessageEvent", "BinaryType", "CloseEvent", "ErrorEvent"] }
 
 [dev-dependencies]
+glam.workspace = true
 tokio = { workspace = true }

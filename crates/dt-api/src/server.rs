@@ -6,19 +6,23 @@
 //! - `GET /v1/document`, `PUT /v1/document`: the document (bindings, panels, rules); a PUT reaches
 //!   every viewer.
 //! - `GET /v1/stream`: the WebSocket data plane (`ClientMsg`, `ServerMsg`, signal batches).
+//! - `GET /v1/model`, `/v1/model/nodes`, `/v1/model/meshes`, `/v1/model/meshes/{name}`: the part
+//!   model and its containment graph, when the hub has a model (`crate::model_api`).
 //!
 //! Each connection sends signals conflated to its `max_rate_hz`: on every tick it sends the
 //! latest value of each signal written since its previous tick. Events fan out through a
 //! broadcast channel into one bounded `Sink` per connection, flushed on the same tick.
 
+use crate::model_api::{self, ApiError, Models};
 use crate::wire::{ClientMsg, Role, ServerMsg, WriteSample, decode_batch, encode_batch};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use dt_data::{Catalog, Document, Event, Quality, Sample, Sink, Store};
+use dt_data::{Catalog, Document, Event, Model, Quality, Sample, Sink, Store};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast, watch};
@@ -26,17 +30,23 @@ use tokio::sync::{Notify, broadcast, watch};
 const EVENT_QUEUE: usize = 1024;
 
 #[derive(Default)]
-struct Signals {
-    catalog: Catalog,
-    store: Store,
+pub(crate) struct Signals {
+    pub(crate) catalog: Catalog,
+    pub(crate) store: Store,
 }
 
 #[derive(Clone)]
 pub struct Hub {
-    signals: Arc<Mutex<Signals>>,
+    pub(crate) signals: Arc<Mutex<Signals>>,
     document: watch::Sender<Document>,
     events: broadcast::Sender<Event>,
     written: Arc<Notify>,
+    pub(crate) models: Option<Arc<Models>>,
+    /// Sequence of the events the hub itself publishes.
+    seq: Arc<AtomicU64>,
+    /// Held through a whole document update, so the model, the document and the change event
+    /// of one PUT never interleave with another's.
+    updating: Arc<Mutex<()>>,
 }
 
 fn now_ns() -> i64 {
@@ -52,7 +62,19 @@ impl Hub {
             document: watch::channel(document).0,
             events: broadcast::channel(4 * EVENT_QUEUE).0,
             written: Arc::new(Notify::new()),
+            models: None,
+            seq: Arc::new(AtomicU64::new(0)),
+            updating: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// A hub that also serves `model` and its containment graph (record D33). Fails when the
+    /// document's groups do not fit the model.
+    pub fn with_model(document: Document, model: Model) -> Result<Self, String> {
+        let models = Models::new(model, &document)?;
+        let mut hub = Self::new(document);
+        hub.models = Some(Arc::new(models));
+        Ok(hub)
     }
 
     /// Writes samples by path, adding new paths to the catalog.
@@ -88,8 +110,24 @@ impl Hub {
         let _ = self.events.send(e);
     }
 
-    pub fn set_document(&self, d: Document) {
+    /// Replaces the document for every viewer. With a model, the document's groups must fit
+    /// it, or the document stays as it was; a change to the graph publishes
+    /// `dt.model.changed` with the previous and new generations. With a large model this
+    /// builds a graph; call it off the async workers.
+    pub fn set_document(&self, d: Document) -> Result<(), String> {
+        let _updating = self.updating.lock().expect("document update lock");
+        if let Some(m) = &self.models
+            && let Some((previous, generation)) = m.set_document(&d, true)?
+        {
+            let data = serde_json::json!({
+                "previous": format!("{previous:016x}"),
+                "generation": format!("{generation:016x}"),
+            });
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            self.publish(Event::now("runtime", seq, "dt.model.changed", data));
+        }
         self.document.send_replace(d);
+        Ok(())
     }
 
     pub fn router(self) -> Router {
@@ -98,6 +136,10 @@ impl Hub {
             .route("/v1/signals:write", axum::routing::post(write_signals))
             .route("/v1/document", get(get_document).put(put_document))
             .route("/v1/stream", get(stream))
+            .route("/v1/model", get(model_api::summary))
+            .route("/v1/model/nodes", get(model_api::nodes))
+            .route("/v1/model/meshes", get(model_api::meshes))
+            .route("/v1/model/meshes/{name}", get(model_api::mesh))
             .with_state(self)
     }
 }
@@ -143,9 +185,12 @@ async fn get_document(State(hub): State<Hub>) -> impl IntoResponse {
     Json(hub.document.borrow().clone())
 }
 
-async fn put_document(State(hub): State<Hub>, Json(d): Json<Document>) -> StatusCode {
-    hub.set_document(d);
-    StatusCode::NO_CONTENT
+async fn put_document(State(hub): State<Hub>, Json(d): Json<Document>) -> Response {
+    match tokio::task::spawn_blocking(move || hub.set_document(d)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "BAD_GROUPS", e).into_response(),
+        Err(e) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", e.to_string()).into_response(),
+    }
 }
 
 async fn stream(State(hub): State<Hub>, ws: WebSocketUpgrade) -> impl IntoResponse {

@@ -15,3 +15,5 @@ node_modules
 /examples/embed/playwright-report
 # Porting notes kept locally, not in the repo.
 /EVIDENCE.md
+# Deno writes this next to package.json on every script run; the scripts pin their jsr versions.
+/deno.lock

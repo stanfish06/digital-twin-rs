@@ -1,5 +1,8 @@
 //! Headless runtime: serves the API of `dt-api` with a document (bindings, panels, rules) loaded
 //! from a file. Rendering clients (`dt-viewer --connect`) and data clients connect to `/v1/stream`.
+//! With `--parts` it also generates the factory scene and serves its part model at `/v1/model`.
+
+mod factory;
 
 use anyhow::Context;
 use clap::Parser;
@@ -13,6 +16,15 @@ struct Args {
     /// Document: JSON object with `bindings`, `panels` and `rules`.
     #[arg(long)]
     document: Option<std::path::PathBuf>,
+    /// Parts in the generated factory whose model `/v1/model` serves; no model without it.
+    /// Use the viewers' `--parts`, `--seed` and `--variety` so part ids agree.
+    #[arg(long)]
+    parts: Option<usize>,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Unique mesh variants per part family.
+    #[arg(long, default_value_t = 8)]
+    variety: u32,
 }
 
 #[tokio::main]
@@ -30,7 +42,17 @@ async fn main() -> anyhow::Result<()> {
         document.panels.len(),
         document.rules.len()
     );
-    dt_api::server::serve(args.listen, dt_api::server::Hub::new(document)).await?;
+    let hub = match args.parts {
+        Some(parts) => {
+            let t = std::time::Instant::now();
+            let model = dt_data::Model::new(factory::model(parts, args.seed, args.variety))
+                .map_err(|e| anyhow::anyhow!("factory model: {e}"))?;
+            log::info!("factory model built in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            dt_api::server::Hub::with_model(document, model).map_err(|e| anyhow::anyhow!("document groups: {e}"))?
+        }
+        None => dt_api::server::Hub::new(document),
+    };
+    dt_api::server::serve(args.listen, hub).await?;
     Ok(())
 }
 

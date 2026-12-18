@@ -68,6 +68,12 @@ Motion (D31) has its own scripted check. `make motion-check` (and `motion-check-
 | `make motion-check` | `check-motion` prints all checks ok; `shots/motion-native/aisle.png` shows robots off their rest pose and `closeup.png` cabinets with open doors swung out on their hinges |
 | `make motion-check-web` | The same in `shots/motion-web` from Chromium |
 
+The part model API (D33) has a check without a viewer. `make model-check` starts the runtime on its own port (`MODEL_API`, default 127.0.0.1:8321, and it fails if something already answers there) with a `MODEL_PARTS` (default 100 000) factory and `factory.json`, runs `signal-gen` at 30 Hz, and runs `scripts/check-model.ts` against the API the way a catalog client would. It passes when a walk of the whole twin lists every node once with containers first and matches the summary; every part has a container, a name and a type; extents hold their members' extents; the `line/0` walk matches the nodes and shortest depths the containers lists give, and a depth cut keeps the root and its direct members; a shared station appears in the walks of both its containers; at least 90% of sampled robot joints are within 10 degrees of the signal the walk reports and parts without motion follow their mount; bound motors carry a color; the mesh list matches the walk and one GLB parses; and a document with a new group sends `dt.model.changed` while a walk started before it finishes on its old generation, a cycle gets 422, and the original document restores the original generation.
+
+| Run | Passes when |
+| --- | --- |
+| `make model-check` | `check-model` prints all checks ok and the walk speed; `shots/model/model.json` holds counts, timings and sizes, `shots/model/page.json` the first 50 records of a walk |
+
 ## Embedding checks
 
 `make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium (headed, WebGPU on Vulkan). `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`.

@@ -10,9 +10,12 @@
 //! - [`Motions`]: document motion entries resolved to parts; moves parts and their children.
 //! - [`Document`]: bindings, panels and rules; [`Resolver`] fills panel templates from the
 //!   store.
+//! - [`Model`] and [`Graph`]: parts and groups in a containment graph that external systems
+//!   walk (record D33); [`Live`] evaluates bindings and motions for what the walk reports.
 
 mod binding;
 mod event;
+mod model;
 mod motion;
 mod signal;
 mod sim;
@@ -21,6 +24,10 @@ mod ui;
 
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
+pub use model::{
+    Aabb, Fields, Graph, GroupSpec, Key, KeyList, Live, Member, Model, ModelGroup, ModelInput, ModelMesh, ModelPart,
+    NodeRecord, PartRecord, Properties, SignalRecord, StateRecord, Subgraph, Totals, rows,
+};
 pub use motion::{Axis, Drive, DriveSpec, MotionPart, MotionSelect, MotionSpec, Motions, StepSpec, Wave};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use sim::{

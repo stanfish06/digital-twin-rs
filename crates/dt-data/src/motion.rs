@@ -212,11 +212,15 @@ struct Mover {
     instance: usize,
     steps: Vec<Step>,
     smooth: f64,
+    /// (motion entry, signal) pairs its steps read.
+    signals: Vec<(usize, SignalId)>,
 }
 
 /// Motion entries resolved against the scene's parts.
 #[derive(Clone, Debug, Default)]
 pub struct Motions {
+    /// Id of each motion entry.
+    ids: Vec<String>,
     movers: Vec<Mover>,
     /// Moving parts and their descendants, ascending (parents first).
     affected: Vec<usize>,
@@ -339,7 +343,7 @@ impl Motions {
     /// several entries select runs their steps in document order.
     pub fn resolve(specs: &[MotionSpec], parts: &[MotionPart], catalog: &mut Catalog) -> Result<Self, String> {
         let mut by_part: HashMap<usize, Mover> = HashMap::new();
-        for spec in specs {
+        for (si, spec) in specs.iter().enumerate() {
             if spec.motion.is_empty() {
                 return Err(format!("motion {:?} has no steps", spec.id));
             }
@@ -351,11 +355,16 @@ impl Motions {
                     instance: i,
                     steps: Vec::new(),
                     smooth: spec.smooth as f64,
+                    signals: Vec::new(),
                 });
                 for s in &spec.motion {
-                    mover
-                        .steps
-                        .push(step(s, parts, i, catalog).map_err(|e| format!("motion {:?}: {e}", spec.id))?);
+                    let st = step(s, parts, i, catalog).map_err(|e| format!("motion {:?}: {e}", spec.id))?;
+                    for id in step_signals(&st) {
+                        if !mover.signals.contains(&(si, id)) {
+                            mover.signals.push((si, id));
+                        }
+                    }
+                    mover.steps.push(st);
                 }
             }
         }
@@ -379,6 +388,7 @@ impl Motions {
         let mut movers: Vec<Mover> = by_part.into_values().collect();
         movers.sort_by_key(|m| m.instance);
         Ok(Self {
+            ids: specs.iter().map(|s| s.id.clone()).collect(),
             movers,
             affected,
             parents,
@@ -401,19 +411,20 @@ impl Motions {
             .movers
             .iter()
             .flat_map(|m| &m.steps)
-            .flat_map(|s| match s {
-                Step::Rotate { angle, .. } => vec![angle],
-                Step::Translate { distance, .. } => vec![distance],
-                Step::Place { position, heading } => position.iter().chain([heading]).flatten().collect(),
-            })
-            .filter_map(|v| match v.source {
-                Source::Signal { id, .. } => Some(id),
-                _ => None,
-            })
+            .flat_map(step_signals)
             .collect();
         ids.sort_unstable();
         ids.dedup();
         ids
+    }
+
+    /// (part, motion id, signal) for every signal a part's own steps read.
+    pub fn signals_by_part(&self) -> impl Iterator<Item = (usize, &str, SignalId)> {
+        self.movers.iter().flat_map(|m| {
+            m.signals
+                .iter()
+                .map(|&(si, id)| (m.instance, self.ids[si].as_str(), id))
+        })
     }
 
     /// Parts whose transform `evaluate` writes: the moving parts and their descendants.
@@ -445,6 +456,22 @@ impl Motions {
             };
         }
     }
+}
+
+/// Signals a step's amounts read.
+fn step_signals(s: &Step) -> Vec<SignalId> {
+    let values: Vec<&Value> = match s {
+        Step::Rotate { angle, .. } => vec![angle],
+        Step::Translate { distance, .. } => vec![distance],
+        Step::Place { position, heading } => position.iter().chain([heading]).flatten().collect(),
+    };
+    values
+        .into_iter()
+        .filter_map(|v| match v.source {
+            Source::Signal { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect()
 }
 
 fn apply(x: Affine3A, s: &mut Step, t: f64, dt: f64, smooth: f64, store: &Store) -> Affine3A {
