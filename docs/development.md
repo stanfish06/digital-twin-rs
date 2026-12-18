@@ -6,6 +6,8 @@ How to set up the toolchain, run the viewer, the runtime and the web embedding, 
 
 Linux x86_64 with a Vulkan GPU. The Nix flake provides Rust (version in `rust-toolchain.toml`, with the wasm32 target), wasm-bindgen, Deno, Chromium with WebGPU flags (`dt-browser`), lefthook and the Vulkan loader. Make targets enter the flake shell themselves; `nix develop` (or direnv) gives the same shell for running commands by hand.
 
+The flake also has a shell for macOS on Apple silicon (`aarch64-darwin`) with Rust, wasm-bindgen, Deno and lefthook. Chromium and the Vulkan tools are Linux-only, so the browser and GPU checks are set up for Linux; on macOS `make check` and the runtime checks without a viewer, such as `make model-check`, run.
+
 The TypeScript packages and example need Node and pnpm on `PATH` (outside the flake); `make web-embed` runs `pnpm install`.
 
 ```sh
@@ -38,6 +40,18 @@ make events                                      # UI events the viewer sends
 ```
 
 `DOCUMENT=crates/dt-runtime/documents/launch.json` with `ARGS="--mode launch"` on `signal-gen` runs the launch HUD instead.
+
+`make runtime` also serves the part model of the `VIEW_PARTS` factory, the scene the viewers draw by default (D33):
+
+```sh
+curl -s http://127.0.0.1:8320/v1/model                                       # totals, root groups, generation
+curl -s 'http://127.0.0.1:8320/v1/model/nodes?limit=1000'                    # first page of a walk of the whole twin
+curl -s 'http://127.0.0.1:8320/v1/model/nodes?root=line/0&depth=1'           # a line and its stations
+curl -s 'http://127.0.0.1:8320/v1/model/nodes?root=line/0/robot/0&fields=pose,signals'
+curl -s http://127.0.0.1:8320/v1/model/meshes                                # meshes with counts; one as GLB:
+curl -so mesh.glb http://127.0.0.1:8320/v1/model/meshes/bolt_m10x30
+make model-check                                                              # scripted check and walk speed
+```
 
 ## Web embedding
 

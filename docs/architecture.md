@@ -126,6 +126,7 @@ A scene is a node tree plus one dense table per renderable kind: mesh instances,
 - **PartId (u64).** Stable across loads and re-imports. The converter derives it from the source identifier when the format has one (IFC GlobalId, AP242 edition 4 UUID, USD prim path) and otherwise from the occurrence path of product names plus sibling index.
 - **InstanceIndex (u32).** A dense row index assigned at load. It addresses CPU tables and GPU buffers and never leaves the process.
 - **Per-instance state.** Visibility, color override, ghost flag, highlight, transform override. Bindings and API calls write it. The CPU keeps it as struct-of-arrays and uploads dirty ranges to a GPU storage buffer.
+- **Group.** A key such as `line/3` or `zone/2-1`, a name and properties. Groups come from the scene (the generator's hall, lines, stations and zones) and from the document's `groups`, and contain parts and other groups. Together with mounts (a part contains what is mounted on it), these `contains` edges form the part model's directed acyclic graph (D33). A node can sit in several groups, such as a station in its line and in its floor zone.
 
 Scene files, bindings, API calls and events refer to nodes by path or PartId, never by InstanceIndex.
 
@@ -353,6 +354,8 @@ The control plane is REST with JSON, described by an OpenAPI document. The scene
 | `/v1/signals` | Catalog. `POST /v1/signals:write` accepts low-rate JSON samples |
 | `/v1/bindings/{id}`, `/v1/ui/{id}`, `/v1/sim/{id}` | Bindings, panels and widgets, solver instances |
 | `/v1/document` | Built so far: the whole document (bindings, panels, rules) as one resource; a `PUT` reaches every viewer |
+| `/v1/model`, `/v1/model/nodes` | Built: the part model's summary, and paged walks of its containment graph, of the whole twin or of one subsystem by `root` and `depth`, with optional live fields (D33) |
+| `/v1/model/meshes`, `/v1/model/meshes/{name}` | Built: the mesh list with counts and boxes, and one mesh as binary glTF |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
 | `/v1/stream` | WebSocket upgrade for the data plane |
@@ -366,6 +369,21 @@ The data plane is one WebSocket per client.
 | Event | Text, JSON | `id`, `source`, `type`, `time`, `data` |
 
 Signals reach the store three ways, by rising rate: an MQTT topic rule, `POST /v1/signals:write`, and WebSocket batches. The sender conflates samples to the subscription rate.
+
+External catalogs page through the part model (D33). A walk lists every node once in one topological order, containers before members, and its cursor pins the graph generation it started on. A document that changes the groups makes a new generation and sends `dt.model.changed`, and walks already running finish on their old one. Errors are `{"error": {"code", "message"}}` with a 4xx status.
+
+```mermaid
+sequenceDiagram
+  participant C as Catalog client
+  participant R as dt-runtime
+  C->>R: GET /v1/model/nodes?limit=5000
+  R-->>C: nodes 0 to 4999 and a next cursor (generation, offset, limit, fields)
+  Note over R: PUT /v1/document adds a group: new generation, dt.model.changed
+  C->>R: GET /v1/model/nodes?cursor=next
+  R-->>C: nodes 5000 to 9999 from the same generation
+  C->>R: GET /v1/model/nodes?root=line/3&depth=2&fields=pose,signals
+  R-->>C: line/3 and the nodes within 2 edges, with poses and signal values
+```
 
 ### Adapters and commands
 

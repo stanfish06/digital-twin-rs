@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub use factory::{FactoryParams, factory};
 pub use geom::MeshData;
 
+/// Named properties of a part or group (JSON object), for catalogs and semantic search.
+pub type Properties = serde_json::Map<String, serde_json::Value>;
+
 /// Linear RGB colors that instances index with `Instance::color`: the gem12 palette, then four greys.
 pub const PALETTE_SRGB: [[u8; 3]; 16] = [
     [0x00, 0x72, 0xBD],
@@ -29,6 +32,12 @@ pub const PALETTE_SRGB: [[u8; 3]; 16] = [
     [0x4A, 0x4E, 0x54], // dark steel
     [0x6E, 0x6A, 0x63], // concrete
 ];
+
+/// Palette color as `#RRGGBB` sRGB.
+pub fn palette_hex(index: u8) -> String {
+    let [r, g, b] = PALETTE_SRGB[index as usize % PALETTE_SRGB.len()];
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
 
 /// Palette color in linear RGB.
 pub fn palette_linear(index: u8) -> [f32; 3] {
@@ -88,7 +97,39 @@ pub fn family(mesh_name: &str) -> &str {
     mesh_name.split('_').next().unwrap_or(mesh_name)
 }
 
+/// Readable part type of a library mesh: the words of its name without the size tokens
+/// ("robot_link_800_140" -> "robot link", "bolt_m12x40" -> "bolt").
+pub fn role(mesh_name: &str) -> String {
+    let words: Vec<&str> = mesh_name
+        .split('_')
+        .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic()))
+        .collect();
+    match words.join(" ").as_str() {
+        "robotbase" => "robot base".into(),
+        "ibeam" => "I-beam".into(),
+        "" => mesh_name.into(),
+        w => w.into(),
+    }
+}
+
 impl Surface {
+    /// Lower-case name for properties ("zinc plated").
+    pub fn label(self) -> &'static str {
+        match self {
+            Surface::Paint => "paint",
+            Surface::CastPaint => "cast paint",
+            Surface::Galvanized => "galvanized",
+            Surface::Stainless => "stainless",
+            Surface::Aluminum => "aluminum",
+            Surface::ZincPlated => "zinc plated",
+            Surface::BlackOxide => "black oxide",
+            Surface::Concrete => "concrete",
+            Surface::Rubber => "rubber",
+            Surface::Wood => "wood",
+            Surface::Plastic => "plastic",
+        }
+    }
+
     /// Surface of a library mesh drawn in `color`: what the part is in a real plant.
     pub fn of(mesh_name: &str, color: u8) -> Self {
         let kind = family(mesh_name);
@@ -149,9 +190,32 @@ impl View {
     }
 }
 
+/// A named group of parts and groups: the hall, a line, a station on a line, a zone. A group
+/// can be a member of several groups (a station is in its line and in the zone it stands in),
+/// so groups form a directed acyclic graph rather than a tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    /// Unique path-like key, e.g. "line/3/robot/1".
+    pub key: String,
+    pub name: String,
+    pub properties: Properties,
+    /// Member groups, as indices into `Scene::groups`.
+    pub groups: Vec<u32>,
+    /// Member parts as instance indices: the parts with no parent. A mounted part belongs
+    /// through the part it hangs on.
+    pub parts: Vec<u32>,
+}
+
 pub struct Scene {
     pub meshes: Vec<MeshData>,
     pub instances: Vec<Instance>,
+    /// Name of each instance, e.g. "Line 3 robot 1 robot link 2".
+    pub names: Vec<String>,
+    /// Property set of each instance, as an index into `property_sets`.
+    pub part_properties: Vec<u32>,
+    pub property_sets: Vec<Properties>,
+    /// Groups; the first is the hall, which holds every other group directly or through others.
+    pub groups: Vec<Group>,
     pub bounds: (Vec3, Vec3),
     pub views: Vec<View>,
 }

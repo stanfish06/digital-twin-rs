@@ -38,6 +38,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D30 | Embed the viewer as a custom element over a page-driven wasm Viewer | Run the dt-viewer winit app in the page |
 | D31 | Declarative part motion over the instance buffer | A scene graph with per-frame transforms from the app |
 | D32 | Complex panel geometry via silhouette SDFs, curved widgets and procedural 3D surface grids | Rounded rectangles with hardcoded shader shapes |
+| D33 | Part model as a containment graph walked in one topological order | A mount tree walked with per-client server state |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -562,3 +563,24 @@ Alternatives:
 - Tessellating custom 3D panel vertex buffers on the CPU: adds per-panel GPU buffer management when a procedural grid in `vs_overlay` handles flat (`1x1`, 6 vertices) and curved (`32x4`, 768 vertices) panels uniformly.
 
 Consequences: backdrop blur, liquid glass refraction/bevels/shadows and hit tests conform to any 2D silhouette, and `launch.json` runs at 13.1 ms frame p50 / 2.0 ms UI paint p50 natively (14.5 ms / 2.0 ms in Chromium). Very sharp concave corners on wide panels are slightly smoothed by the 128 px SDF cap. World-space 3D surfaces fade to `OCCLUDED_ALPHA` per pixel behind scene geometry rather than writing depth.
+
+## D33. Part model as a containment graph walked in one topological order
+
+Context: external catalogs and semantic databases need every part and group of the twin once, with names, properties and relations, and they need subsystem queries: an object and everything below it, cut at a depth when the twin is large (issue #2). The only stored relation was `Instance::parent`, the mount tree that motion uses (D31). A station belongs to its line and to a floor zone, and two subsystems can share a part, so one parent per node cannot express membership. How large twins get is open, so a page must cost about the same at any size, and the server should not hold memory per walking client.
+
+Decision: the runtime serves a part model whose nodes are parts (key `part/<PartId>`) and groups (string keys such as `line/3`), joined by `contains` edges into a directed acyclic graph.
+
+- **Edges.** Three sources: the scene's groups (the generator's hall, floor, structure, lines, stations and zones; the converter's assembly tree later), the document's `groups` (members by node key, mesh family, mesh glob or PartIds), and mounts, so a part contains what is mounted on it. A document whose groups form a cycle or name an unknown node is refused with 422, and the graph stays as it was.
+- **Graph.** `dt_data::Graph` stores members and containers as compressed sparse rows plus one topological order (Kahn's algorithm, groups first) and each node's rank in it. A walk of the whole twin is a slice of that order, so a page costs O(limit). A subsystem walk is a breadth-first search from the root with a visited bitset and an optional depth limit, sorted by rank; the hub keeps the last 8 subsystem walks so later pages skip the search. Every record lists the keys of its containers, so a client that stores incoming edges gets each edge once, and in walk order it has seen every container before its members.
+- **Cursors and generations.** A page's `next` cursor carries the generation, root, depth, offset, page size and fields, so it alone fetches the next page; `limit` or `fields` sent with it replace its own. The server keeps no walk state. A generation is an FNV-1a hash of the model and the document's groups. Each graph is immutable. A document that changes the groups makes a new graph current, publishes `dt.model.changed`, and keeps up to 8 earlier graphs while their walks fetch pages at least every 10 minutes; a cursor to a dropped graph gets 410.
+- **Fields.** Each record always carries what costs a lookup: key, kind, name, containers, member count, properties and the box around the node and everything below it at rest; for parts also PartId, family, `{n}`, mesh, mount and the part's own box. `fields=` adds `rest`, `pose`, `state` and `signals`, which need the bindings and motions evaluated. Meshes come separately: a list with counts, and one mesh as binary glTF.
+- **Live values.** The runtime resolves the document's bindings and motions against the model as a viewer does (`dt_data::Live`), on its own copy of the signals those read, and evaluates them when a request asks for live fields. Selection and `local/` values stay in each viewer and are not reported.
+- **Encoding.** JSON in snake_case. Arrow pages wait until a measurement shows JSON is the limit.
+
+Alternatives:
+
+- A mount tree walked with per-client server state: one parent per node cannot put a station in both a line and a zone, and a server-side iterator per client needs expiry and memory per client. An immutable graph per generation with an opaque cursor needs neither.
+- Depth-first preorder from each root: lists a shared node once per path, or needs a visited set carried across pages.
+- Offset paging over a mutable graph: a group change between pages shifts offsets, so nodes are skipped or repeated. Pinning the cursor to its generation keeps a walk consistent.
+
+Consequences: on the development machine (Apple M1 Pro, release build), `make model-check` on a 100 000-part factory (1482 groups, 102 836 edges) walks all 101 482 nodes in 224 ms at 5000 nodes a page: 21 pages, 10 ms median per page, 39.5 MB of JSON, about 390 bytes a node. The `line/0` subsystem (2532 nodes) takes 6 ms. Pages of one walk come from one graph, but live values are read when each page is served, not at one instant; each page reports the signal store's `epoch`. Integrated motions such as belt rollers run on the runtime's clock, so their angles differ from a viewer's. Image snapshots of a node or subsystem are left to a later record.

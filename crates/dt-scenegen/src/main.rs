@@ -39,6 +39,7 @@ fn main() {
         "triangles per part   {:.1}",
         s.instanced_triangles() as f64 / s.instances.len() as f64
     );
+    println!("groups               {}", s.groups.len());
     println!("footprint            {:.0} m x {:.0} m", size.x, size.y);
     println!(
         "views                {}",

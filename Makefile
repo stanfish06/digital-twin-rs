@@ -106,6 +106,11 @@ LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
 # Motion checks: two views rendered about a second apart, 60 timed frames each.
 MOTION_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views aisle,closeup --frames 60 --connect $(STREAM)
 CHECK_MOTION := $(RUN) deno run --allow-read scripts/check-motion.ts
+# Model checks: the runtime generates this many parts and serves their model (D33) on its own
+# port, so a running `make runtime` is left alone and never answers for it.
+MODEL_PARTS ?= 100000
+MODEL_API ?= 127.0.0.1:8321
+CHECK_MODEL := $(RUN) deno run --allow-net --allow-write scripts/check-model.ts --url http://$(MODEL_API)
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
 HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 240 --connect $(STREAM)
@@ -121,8 +126,8 @@ PARTICLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views $(PARTI
 PICK ?= 770,335
 
 .PHONY: runtime
-runtime: ## API server with the example document (DOCUMENT=...); viewers join with ARGS="--connect ws://127.0.0.1:8320/v1/stream"
-	$(CARGO) run --release -p dt-runtime -- --listen $(API) --document $(DOCUMENT)
+runtime: ## API server with the example document (DOCUMENT=...) and the model of the VIEW_PARTS factory at /v1/model; viewers join with ARGS="--connect ws://127.0.0.1:8320/v1/stream"
+	$(CARGO) run --release -p dt-runtime -- --listen $(API) --document $(DOCUMENT) --parts $(VIEW_PARTS)
 
 .PHONY: signal-gen
 signal-gen: ## Stream synthetic factory signals (or ARGS="--mode launch" for the launch HUD) to the runtime (ARGS=..., e.g. ARGS="--hz 30")
@@ -157,6 +162,19 @@ motion-check: ## Scripted run: runtime, signals, native viewer shots of moving p
 	sleep 2; \
 	$(RUN) ./target/release/dt-viewer $(MOTION_ARGS) --shots shots/motion-native $(ARGS); \
 	$(CHECK_MOTION) shots/motion-native
+
+.PHONY: model-check
+model-check: ## Model API run: runtime with a MODEL_PARTS factory, signals at 30 Hz; passes when walks list every node once with containers first, subsystems and depth cuts match, live poses follow joint signals, meshes export, and a document change keeps old cursors and refuses cycles (shots/model)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/model
+	@set -e; \
+	$(CHECK_MODEL) --free; \
+	./target/release/dt-runtime --listen $(MODEL_API) --document $(DOCUMENT) --parts $(MODEL_PARTS) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; \
+	$(CHECK_MODEL) --wait; \
+	kill -0 $$rt; \
+	$(DENO) scripts/signal-gen.ts --url ws://$(MODEL_API)/v1/stream --hz 30 --seconds 120 > /dev/null & gen=$$!; \
+	$(CHECK_MODEL) --parts $(MODEL_PARTS) --out shots/model $(ARGS)
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)

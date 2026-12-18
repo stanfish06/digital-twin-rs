@@ -33,6 +33,10 @@ pub struct Document {
     /// Style every panel starts from; a panel's `style` overrides it field by field.
     #[serde(default)]
     pub theme: PanelStyle,
+    /// Groups over the model's parts and groups (record D33). A runtime with a model checks them
+    /// when the document loads; viewers ignore them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::model::GroupSpec>,
 }
 
 /// A panel template. Titles, labels, texts and signal paths are templates: `{part}` is the
