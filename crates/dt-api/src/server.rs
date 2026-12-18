@@ -8,12 +8,14 @@
 //! - `GET /v1/stream`: the WebSocket data plane (`ClientMsg`, `ServerMsg`, signal batches).
 //! - `GET /v1/model`, `/v1/model/nodes`, `/v1/model/meshes`, `/v1/model/meshes/{name}`: the part
 //!   model and its containment graph, when the hub has a model (`crate::model_api`).
+//! - `GET` and `POST /v1/snapshots`: PNG snapshots, when the runtime renders (`crate::snapshot`).
 //!
 //! Each connection sends signals conflated to its `max_rate_hz`: on every tick it sends the
 //! latest value of each signal written since its previous tick. Events fan out through a
 //! broadcast channel into one bounded `Sink` per connection, flushed on the same tick.
 
 use crate::model_api::{self, ApiError, Models};
+use crate::snapshot::{self, Snapshots};
 use crate::wire::{ClientMsg, Role, ServerMsg, WriteSample, decode_batch, encode_batch};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -21,7 +23,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use dt_data::{Catalog, Document, Event, Model, Quality, Sample, Sink, Store};
+use dt_data::{Catalog, Document, Event, Model, Quality, Sample, SignalId, Sink, Store};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +44,7 @@ pub struct Hub {
     events: broadcast::Sender<Event>,
     written: Arc<Notify>,
     pub(crate) models: Option<Arc<Models>>,
+    pub(crate) snapshots: Option<Arc<Snapshots>>,
     /// Sequence of the events the hub itself publishes.
     seq: Arc<AtomicU64>,
     /// Held through a whole document update, so the model, the document and the change event
@@ -63,6 +66,7 @@ impl Hub {
             events: broadcast::channel(4 * EVENT_QUEUE).0,
             written: Arc::new(Notify::new()),
             models: None,
+            snapshots: None,
             seq: Arc::new(AtomicU64::new(0)),
             updating: Arc::new(Mutex::new(())),
         }
@@ -75,6 +79,34 @@ impl Hub {
         let mut hub = Self::new(document);
         hub.models = Some(Arc::new(models));
         Ok(hub)
+    }
+
+    /// Serves `POST /v1/snapshots` with the renderer at the other end of `snapshots` (record D34).
+    pub fn with_snapshots(mut self, snapshots: Snapshots) -> Self {
+        self.snapshots = Some(Arc::new(snapshots));
+        self
+    }
+
+    /// The document now and its later replacements.
+    pub fn subscribe_document(&self) -> watch::Receiver<Document> {
+        self.document.subscribe()
+    }
+
+    /// Catalog entries from index `catalog_from` on and the samples written after `epoch`: what a
+    /// stream connection sends, for a reader in the same process (the runtime's renderer). Pass
+    /// the returned `catalog_len` and `epoch` to the next call.
+    pub fn changes(&self, catalog_from: usize, epoch: u64) -> Changes {
+        let s = self.signals.lock().expect("signal lock");
+        Changes {
+            added: s
+                .catalog
+                .entries_from(catalog_from)
+                .map(|(i, p)| (i, p.to_owned()))
+                .collect(),
+            samples: s.store.changed_since(epoch, |_| true),
+            catalog_len: s.catalog.len(),
+            epoch: s.store.epoch_now(),
+        }
     }
 
     /// Writes samples by path, adding new paths to the catalog.
@@ -140,8 +172,17 @@ impl Hub {
             .route("/v1/model/nodes", get(model_api::nodes))
             .route("/v1/model/meshes", get(model_api::meshes))
             .route("/v1/model/meshes/{name}", get(model_api::mesh))
+            .route("/v1/snapshots", get(snapshot::status).post(snapshot::shoot))
             .with_state(self)
     }
+}
+
+/// What `Hub::changes` returns.
+pub struct Changes {
+    pub added: Vec<(SignalId, String)>,
+    pub samples: Vec<Sample>,
+    pub catalog_len: usize,
+    pub epoch: u64,
 }
 
 /// Serves the API on `addr` until the process ends.

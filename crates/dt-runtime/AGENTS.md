@@ -1,11 +1,12 @@
 # crates/dt-runtime
 
-The runtime binary. For now it is headless: it serves the `dt-api` server with a document from a file and, with `--parts`, the part model of the generated factory; viewers join with `dt-viewer --connect`. Read `docs/architecture.md` (Processes, API), record D33 in `docs/design.md` and `docs/testing.md` (Live data checks).
+The runtime binary. It serves the `dt-api` server with a document from a file and, with `--parts`, the part model of the generated factory; with `--render` it also renders PNG snapshots of that factory on a GPU thread. Viewers join with `dt-viewer --connect`. Read `docs/architecture.md` (Processes, API), records D33 and D34 in `docs/design.md` and `docs/testing.md` (Live data checks).
 
 ## Layout
 
-- `src/main.rs`: arguments (`--listen`, `--document`, `--parts`, `--seed`, `--variety`) and the server start.
-- `src/factory.rs`: the generated factory converted to a `dt_data::ModelInput`.
+- `src/main.rs`: arguments (`--listen`, `--document`, `--parts`, `--seed`, `--variety`, `--render`) and the server start.
+- `src/factory.rs`: the generated factory scene, and the scene converted to a `dt_data::ModelInput`.
+- `src/render.rs`: the render thread (D34): `Prepared` (render scene, views, mesh boxes), a `Twin` fed from `Hub::changes`, per-shot styles (highlight, fade, hide), the fit camera, the subject rectangle, readback and PNG encoding.
 - `documents/factory.json`: example document for the generated factory: motor temperature colors, cabinet alarm highlights, a cabinet tint from a button-written local signal; motor and cabinet panels, two HUD panels; click rules; AGV label panels pinned to signal coordinates, part outlines, and scene paths, trails and rings; motions (D31) for rollers at belt speed, robot bases and joints from `robot/{n}/j0..j5`, and cabinet doors from their door signal. `scripts/signal-gen.ts` (default `--mode factory`) writes the signals it uses.
 - `documents/launch.json`: launch telemetry HUD with no bindings: a webcast bar (gauges, mission clock, timeline), trajectory charts against mission time, and a vehicle panel (engine status, propellant bars, altitude tape). `signal-gen.ts --mode launch` writes its signals; `--met` sets the start time and `--rate` speeds up the clock.
 - `documents/scifi.json`: futuristic factory command deck for the generated factory: arched curved bottom command console (`Stack` + `Vector` framing + `Arc` + `time_of_day` clock + curved `Timeline` + precision gauges + beveled mode buttons), angled chamfered top telemetry/operations wings, depth-occluded 3D curved holographic boards (`World3d`) above Machine 2 and the Line 04 aisle, glowing floor corner brackets, 3D leader lines, animated conveyor flow, dock-avoiding AGV tags, and full factory bindings and motions. `signal-gen.ts --mode scifi` writes its signals; `make scifi-check`, `make scifi-check-web`, and `make scifi-viewer` run it with `--cosmic-background`.
@@ -14,5 +15,6 @@ The runtime binary. For now it is headless: it serves the `dt-api` server with a
 ## Rules
 
 - `make runtime` starts it on 127.0.0.1:8320 with `documents/factory.json` (`DOCUMENT=...` for another) and the model of the `VIEW_PARTS` factory. `--parts`, `--seed` and `--variety` must match the viewers' so part ids and `{n}` agree.
-- `make model-check` runs `scripts/check-model.ts` against a `MODEL_PARTS` factory.
-- Rendering in this process (a window, or headless frames) comes later; until then the viewer is the rendering client on both targets.
+- `make model-check` runs `scripts/check-model.ts` against a `MODEL_PARTS` factory; `make snapshot-check` runs `scripts/check-snapshot.ts` against a `--render` runtime with a `SNAPSHOT_PARTS` factory. `make runtime RENDER=1` adds `--render`.
+- The render thread is the only GPU user in this process and renders one shot at a time; the API handlers never block on it, they await its reply. It reads the scene once at start, before the scene's meshes move into the model.
+- A window in this process comes later; the viewer stays the interactive client on both targets.

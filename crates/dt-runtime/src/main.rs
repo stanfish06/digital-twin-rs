@@ -1,8 +1,10 @@
 //! Headless runtime: serves the API of `dt-api` with a document (bindings, panels, rules) loaded
 //! from a file. Rendering clients (`dt-viewer --connect`) and data clients connect to `/v1/stream`.
-//! With `--parts` it also generates the factory scene and serves its part model at `/v1/model`.
+//! With `--parts` it also generates the factory scene and serves its part model at `/v1/model`,
+//! and with `--render` it renders PNG snapshots of that scene at `/v1/snapshots` on the GPU.
 
 mod factory;
+mod render;
 
 use anyhow::Context;
 use clap::Parser;
@@ -25,6 +27,9 @@ struct Args {
     /// Unique mesh variants per part family.
     #[arg(long, default_value_t = 8)]
     variety: u32,
+    /// Render snapshots of the factory at `POST /v1/snapshots` (needs `--parts` and a GPU).
+    #[arg(long)]
+    render: bool,
 }
 
 #[tokio::main]
@@ -42,13 +47,29 @@ async fn main() -> anyhow::Result<()> {
         document.panels.len(),
         document.rules.len()
     );
+    if args.render && args.parts.is_none() {
+        anyhow::bail!("--render draws the generated factory; give --parts");
+    }
     let hub = match args.parts {
         Some(parts) => {
             let t = std::time::Instant::now();
-            let model = dt_data::Model::new(factory::model(parts, args.seed, args.variety))
-                .map_err(|e| anyhow::anyhow!("factory model: {e}"))?;
+            let scene = factory::scene(parts, args.seed, args.variety);
+            // The renderer reads the scene before its meshes move into the model.
+            let prepared = args.render.then(|| render::Prepared::new(&scene));
+            let model =
+                dt_data::Model::new(factory::model(scene)).map_err(|e| anyhow::anyhow!("factory model: {e}"))?;
             log::info!("factory model built in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-            dt_api::server::Hub::with_model(document, model).map_err(|e| anyhow::anyhow!("document groups: {e}"))?
+            let hub = dt_api::server::Hub::with_model(document, model)
+                .map_err(|e| anyhow::anyhow!("document groups: {e}"))?;
+            match prepared {
+                Some(p) => {
+                    let (snapshots, queue) = dt_api::snapshot::queue(p.views());
+                    let hub = hub.with_snapshots(snapshots);
+                    render::spawn(hub.clone(), p, queue);
+                    hub
+                }
+                None => hub,
+            }
         }
         None => dt_api::server::Hub::new(document),
     };

@@ -3,8 +3,8 @@
 //! ([`encode_batch`], [`decode_batch`]).
 //!
 //! [`Connection`] is the client on both targets: a socket thread natively, the browser's
-//! WebSocket in wasm32. The server, with the model endpoints of record D33, is behind the
-//! `server` feature.
+//! WebSocket in wasm32. The server, with the model endpoints of record D33 and the snapshot
+//! endpoints of record D34, is behind the `server` feature.
 
 mod client;
 mod wire;
@@ -13,6 +13,8 @@ mod wire;
 mod model_api;
 #[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "server")]
+pub mod snapshot;
 
 pub use client::{Connection, Incoming};
 pub use wire::{BATCH_OPCODE, ClientMsg, Role, ServerMsg, WriteSample, decode_batch, encode_batch};

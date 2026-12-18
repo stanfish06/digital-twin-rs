@@ -356,6 +356,7 @@ The control plane is REST with JSON, described by an OpenAPI document. The scene
 | `/v1/document` | Built so far: the whole document (bindings, panels, rules) as one resource; a `PUT` reaches every viewer |
 | `/v1/model`, `/v1/model/nodes` | Built: the part model's summary, and paged walks of its containment graph, of the whole twin or of one subsystem by `root` and `depth`, with optional live fields (D33) |
 | `/v1/model/meshes`, `/v1/model/meshes/{name}` | Built: the mesh list with counts and boxes, and one mesh as binary glTF |
+| `/v1/snapshots` | Built: `POST` renders a PNG of a named view, a fitted subsystem or a given camera with live state; `GET` lists the views and the renderer's status (D34, runtime started with `--render`) |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
 | `/v1/stream` | WebSocket upgrade for the data plane |
@@ -383,6 +384,21 @@ sequenceDiagram
   R-->>C: nodes 5000 to 9999 from the same generation
   C->>R: GET /v1/model/nodes?root=line/3&depth=2&fields=pose,signals
   R-->>C: line/3 and the nodes within 2 edges, with poses and signal values
+```
+
+External programs take images through `POST /v1/snapshots` (D34). The API server resolves the subject to part ids with the walk of D33 and queues the shot; the runtime's render thread copies the latest signals and document from the hub, applies bindings and motions, styles the subject and the other parts, places the camera and renders offscreen. The response headers name the camera, the subject's pixel rectangle, the generation and the signal epoch, so a caller can repeat a shot or compare two.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as API server
+  participant T as Render thread
+  C->>S: POST /v1/snapshots {root: line/0/robot/0, others: hide, fit: {yaw: 150}}
+  S->>S: walk the root to part ids (generation)
+  S->>T: shot (at most 8 waiting, else 503)
+  T->>T: copy signals, bindings and motions, styles, fit, render, read back
+  T-->>S: PNG, camera, subject rectangle, epoch
+  S-->>C: image/png with x-dt-camera, x-dt-subject, x-dt-epoch
 ```
 
 ### Adapters and commands

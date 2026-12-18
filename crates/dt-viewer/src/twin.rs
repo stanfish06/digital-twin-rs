@@ -572,48 +572,55 @@ impl Twin {
         self.conn.is_some() && self.closed.is_none()
     }
 
+    /// Takes in catalog additions of a runtime's store: `(runtime signal id, path)` pairs, as a
+    /// stream connection's `catalog` frame carries them. An in-process reader (the runtime's
+    /// renderer) calls this and `receive_batch` instead of connecting.
+    pub fn receive_catalog(&mut self, signals: Vec<(SignalId, String)>) {
+        for (sid, path) in signals {
+            let local = self.world.catalog.intern(&path);
+            if self.world.history_patterns.iter().any(|g| dt_data::glob(g, &path)) {
+                self.world.history.track(local, History::DEFAULT_CAPACITY);
+            }
+            if self.remap.len() <= sid as usize {
+                self.remap.resize(sid as usize + 1, None);
+            }
+            self.remap[sid as usize] = Some(local);
+        }
+    }
+
+    /// Takes in samples with runtime signal ids; ids not yet in a `receive_catalog` are dropped.
+    pub fn receive_batch(&mut self, mut samples: Vec<Sample>) {
+        samples.retain_mut(|s| match self.remap.get(s.id as usize).copied().flatten() {
+            Some(local) => {
+                s.id = local;
+                true
+            }
+            None => false,
+        });
+        self.world.store.write(&samples);
+        self.world.history.record(&samples);
+        self.got_samples |= !samples.is_empty();
+    }
+
     /// Takes in what the runtime sent, runs the hooks of queued events, sends the events out and
     /// applies changed signals to instance states.
     pub fn update(&mut self) {
-        if let Some(conn) = &self.conn {
-            for inc in conn.poll() {
-                match inc {
-                    Incoming::Opened => log::info!("connected"),
-                    Incoming::Closed(why) => {
-                        log::warn!("connection closed: {why}");
-                        self.closed = Some(why);
-                    }
-                    Incoming::Control(ServerMsg::Document { document }) => {
-                        self.world.load(*document);
-                        self.got_document = true;
-                    }
-                    Incoming::Control(ServerMsg::Catalog { signals }) => {
-                        for (sid, path) in signals {
-                            let local = self.world.catalog.intern(&path);
-                            if self.world.history_patterns.iter().any(|g| dt_data::glob(g, &path)) {
-                                self.world.history.track(local, History::DEFAULT_CAPACITY);
-                            }
-                            if self.remap.len() <= sid as usize {
-                                self.remap.resize(sid as usize + 1, None);
-                            }
-                            self.remap[sid as usize] = Some(local);
-                        }
-                    }
-                    Incoming::Batch(mut samples) => {
-                        samples.retain_mut(|s| match self.remap.get(s.id as usize).copied().flatten() {
-                            Some(local) => {
-                                s.id = local;
-                                true
-                            }
-                            None => false,
-                        });
-                        self.world.store.write(&samples);
-                        self.world.history.record(&samples);
-                        self.got_samples |= !samples.is_empty();
-                    }
-                    Incoming::Control(ServerMsg::Error { message }) => log::warn!("server: {message}"),
-                    Incoming::Control(ServerMsg::Event { .. }) => {}
+        let incoming = self.conn.as_ref().map(Connection::poll).unwrap_or_default();
+        for inc in incoming {
+            match inc {
+                Incoming::Opened => log::info!("connected"),
+                Incoming::Closed(why) => {
+                    log::warn!("connection closed: {why}");
+                    self.closed = Some(why);
                 }
+                Incoming::Control(ServerMsg::Document { document }) => {
+                    self.world.load(*document);
+                    self.got_document = true;
+                }
+                Incoming::Control(ServerMsg::Catalog { signals }) => self.receive_catalog(signals),
+                Incoming::Batch(samples) => self.receive_batch(samples),
+                Incoming::Control(ServerMsg::Error { message }) => log::warn!("server: {message}"),
+                Incoming::Control(ServerMsg::Event { .. }) => {}
             }
         }
         for event in self.bus.dispatch(&mut self.world) {
@@ -634,7 +641,8 @@ impl Twin {
         }
     }
 
-    fn style(&self, i: usize) -> InstanceStyle {
+    /// The style of instance `i` from its bindings and the selection, as `upload` writes it.
+    pub fn style(&self, i: usize) -> InstanceStyle {
         let s: InstanceState = self.world.states.get(i);
         let selected = if self.world.selected == Some(i) {
             STATE_SELECTED

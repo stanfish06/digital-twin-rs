@@ -12,9 +12,6 @@
 //! Natively the viewer generates and prepares the scene itself. The browser build (wasm32) loads
 //! a scene file written by `--export-scene` and takes its arguments from the page URL.
 
-#[cfg(not(target_arch = "wasm32"))]
-mod materials;
-
 use anyhow::{Context, Result};
 use clap::Parser;
 use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings};
@@ -133,8 +130,6 @@ fn meta_json(meta: &Meta, parts: usize) -> serde_json::Value {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn build_scene(args: &Args) -> (RenderScene, Meta) {
-    use dt_renderer::{InstanceInput, MeshInput, PrepOptions};
-    use std::collections::HashMap;
     let t = web_time::Instant::now();
     let scene = dt_scenegen::factory(&dt_scenegen::FactoryParams {
         parts: args.parts,
@@ -142,34 +137,7 @@ fn build_scene(args: &Args) -> (RenderScene, Meta) {
         variety: args.variety,
         ..Default::default()
     });
-    let mut index = HashMap::new();
-    let mut mats = Vec::new();
-    let instances: Vec<InstanceInput> = scene
-        .instances
-        .iter()
-        .map(|i| {
-            let m = *index.entry((i.surface, i.color)).or_insert_with(|| {
-                mats.push(materials::material(i.surface, i.color));
-                mats.len() as u32 - 1
-            });
-            InstanceInput {
-                transform: i.transform,
-                mesh: i.mesh,
-                material: m,
-                part_id: i.part_id,
-            }
-        })
-        .collect();
-    let meshes: Vec<MeshInput> = scene
-        .meshes
-        .iter()
-        .map(|m| MeshInput {
-            positions: &m.positions,
-            normals: &m.normals,
-            indices: &m.indices,
-        })
-        .collect();
-    let g = dt_renderer::build(&meshes, &instances, mats, &PrepOptions::default());
+    let (g, meta) = dt_viewer::prepare(&scene);
     log::info!(
         "scene: {} parts, {} meshes, {} clusters, {} materials ({:.0} ms)",
         scene.instances.len(),
@@ -178,20 +146,7 @@ fn build_scene(args: &Args) -> (RenderScene, Meta) {
         g.materials.len(),
         t.elapsed().as_secs_f64() * 1e3
     );
-    let families = scene
-        .meshes
-        .iter()
-        .map(|m| dt_scenegen::family(&m.name).to_owned())
-        .collect();
-    (
-        g,
-        Meta {
-            views: scene.views,
-            families,
-            meshes: scene.meshes.iter().map(|m| m.name.clone()).collect(),
-            parents: scene.instances.iter().map(|i| i.parent).collect(),
-        },
-    )
+    (g, meta)
 }
 
 /// `dt_viewer::environment` with the arguments' sky and debug view.

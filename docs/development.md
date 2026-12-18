@@ -53,6 +53,16 @@ curl -so mesh.glb http://127.0.0.1:8320/v1/model/meshes/bolt_m10x30
 make model-check                                                              # scripted check and walk speed
 ```
 
+`make runtime RENDER=1` also renders PNG snapshots of that factory on the GPU (D34). The response headers carry the camera used (`x-dt-camera`), the subject's pixel rectangle (`x-dt-subject`) and the signal epoch (`x-dt-epoch`):
+
+```sh
+curl -s http://127.0.0.1:8320/v1/snapshots                                   # status and named views
+curl -so closeup.png -X POST -d '{"view": "closeup", "overlays": true}' http://127.0.0.1:8320/v1/snapshots
+curl -so robot.png -D - -X POST -d '{"root": "line/0/robot/0", "others": "hide", "fit": {"yaw": 150, "pitch": 20}}' http://127.0.0.1:8320/v1/snapshots
+curl -so line.png -X POST -d '{"root": "line/0", "others": "fade", "width": 1920, "height": 1080}' http://127.0.0.1:8320/v1/snapshots
+make snapshot-check                                                           # scripted check and shot times
+```
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.

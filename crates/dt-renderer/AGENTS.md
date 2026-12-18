@@ -8,7 +8,7 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - `src/material.rs`: the 64-byte `Material` record, `Pattern` and presets (paint, galvanized, stainless, aluminum, zinc plated, black oxide, cast iron, concrete, rubber, wood, plastic).
 - `src/env.rs`: `EnvImage` (procedural sky or Radiance `.hdr`), sun extraction, SH9 irradiance, and `EnvGpu::bake` (cube map, GGX prefilter, DFG table).
 - `src/shadow.rs`: cascade splits and fitting, frustum planes.
-- `src/renderer.rs`: `Renderer`, `Settings`, `Camera`, `Lighting`; pipelines, bind groups and the frame graph in `encode`; `InstanceStyle` (color, flags, outline), `Path` ribbons (`set_paths`), `ParticleCloud` instanced GPU billboards (`set_particle_clouds`), `Overlay` panels with `Backdrop` blur, `Glass`, custom `R16Float` silhouette SDF, `OverlaySurface` 3D curved/perspective projection and glow (`encode_overlays`).
+- `src/renderer.rs`: `Renderer`, `Settings`, `Camera` (`up`: +Z, or +Y when looking along Z), `Lighting`; pipelines, bind groups and the frame graph in `encode`; `InstanceStyle` (color, flags, outline), `Path` ribbons (`set_paths`), `ParticleCloud` instanced GPU billboards (`set_particle_clouds`), `Overlay` panels with `Backdrop` blur, `Glass`, custom `R16Float` silhouette SDF, `OverlaySurface` 3D curved/perspective projection and glow (`encode_overlays`).
 - `src/gpu.rs`: wgpu helpers and `wgsl_section`.
 - `src/shaders/`: `common` (shared structs), `select` and `cull` (instance and cluster culling), `raster` (visibility and shadow depth), `pattern` (procedural surfaces), `brdf`, `shade` (material and lighting pass), `outline` (part outlines added to HDR), `path` (ribbons into HDR), `particle` (velocity-aligned particle billboards into HDR), `ao`, `post` (tone map, FXAA, backdrop downsample), `overlay` (UI panels, liquid glass ported from github.com/bilalgursen/liquid-glass), `pick`, `env` (bake passes).
 
@@ -20,4 +20,5 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - `CameraUniform` and `LightingUniform` in `renderer.rs` mirror `Camera` and `Lighting` in `src/shaders/common.wgsl` field for field. Change both together. Cameras sit at a 512-byte stride for dynamic offsets.
 - Materials are object-space procedural patterns with no UVs (D19). Pattern detail fades with the pixel footprint and its lost slope variance goes into roughness; keep that when adding a pattern.
 - Shadow cascades reuse the cluster cull path in orthographic mode (`camera.proj.x = 1`) with their own, smaller list set (D20).
+- `Renderer` keeps a CPU copy of the instance buffer for hidden-bit uploads. Write instance records only through `set_instances` and `set_styles`, which keep the copy in sync.
 - A rendering change is handed over with viewer screenshots of the affected views, native and Chromium (`docs/testing.md` (Rules)).
