@@ -5,17 +5,18 @@
 use dt_data::{ModelGroup, ModelInput, ModelMesh, ModelPart};
 use dt_scenegen::{FactoryParams, Scene, factory, family};
 
-/// Builds the factory and converts it. The scene's meshes move into the model.
-pub fn model(parts: usize, seed: u64, variety: u32) -> ModelInput {
-    convert(factory(&FactoryParams {
+/// The factory scene `dt-viewer` draws for the same arguments.
+pub fn scene(parts: usize, seed: u64, variety: u32) -> Scene {
+    factory(&FactoryParams {
         parts,
         seed,
         detail: 1.0,
         variety,
-    }))
+    })
 }
 
-fn convert(s: Scene) -> ModelInput {
+/// The scene as a part model. The scene's meshes move into the model.
+pub fn model(s: Scene) -> ModelInput {
     let Scene {
         meshes,
         instances,
@@ -71,7 +72,7 @@ mod tests {
 
     #[test]
     fn the_factory_model_is_a_graph_with_every_part_reachable_from_the_hall() {
-        let model = Arc::new(Model::new(super::model(5000, 1, 8)).unwrap());
+        let model = Arc::new(Model::new(super::model(super::scene(5000, 1, 8))).unwrap());
         assert_eq!(model.parts(), 5000);
         let g = Graph::build(model, &[]).unwrap();
         let roots: Vec<String> = g.root_groups().map(|i| g.key(i).to_string()).collect();

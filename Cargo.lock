@@ -2908,11 +2908,18 @@ dependencies = [
  "clap",
  "dt-api",
  "dt-data",
+ "dt-renderer",
  "dt-scenegen",
+ "dt-ui",
+ "dt-viewer",
  "env_logger",
+ "glam",
  "log",
+ "png",
+ "pollster",
  "serde_json",
  "tokio",
+ "wgpu",
 ]
 
 [[package]]

@@ -74,6 +74,12 @@ The part model API (D33) has a check without a viewer. `make model-check` starts
 | --- | --- |
 | `make model-check` | `check-model` prints all checks ok and the walk speed; `shots/model/model.json` holds counts, timings and sizes, `shots/model/page.json` the first 50 records of a walk |
 
+Snapshots (D34) are checked the same way. `make snapshot-check` starts the runtime with `--render` on its own port (`SNAPSHOT_API`, default 127.0.0.1:8322) with a `SNAPSHOT_PARTS` (default `VIEW_PARTS`) factory, runs `signal-gen` at 30 Hz, and runs `scripts/check-snapshot.ts`. Each subject shot is compared with the empty background from the same camera (`root: "hall", depth: 0, others: "hide"`), so the pixels that differ are the subject's. It passes when named views render at the asked size and are not blank; a fitted robot with the other parts hidden, from two directions, draws no pixel outside the reported subject rectangle, spans at least 60% of it on each axis, and fills at least 85% of the image on its longer axis within 3% of center; two shots from the same camera a second apart differ and carry a later epoch; highlight changes a static subject's pixels; fade leaves at most a quarter of the saturated pixels outside the line that `show` has; `x-dt-parts` equals the parts of the walk with the same root and depth; a camera looking straight down draws the line; a bound motor's hue is nearest the binding color the model API reports for it; and bad requests get their error codes.
+
+| Run | Passes when |
+| --- | --- |
+| `make snapshot-check` | `check-snapshot` prints all checks ok and the shot times; `shots/snapshot/robot-0.png` and `robot-1.png` show the robot alone, centered and filling the image, `line-fade.png` line 0 in color in a pale grey hall, `line-top.png` line 0 from above, `motor.png` a motor in its binding color, `closeup.png` the closeup view with panels; `shots/snapshot/snapshot.json` holds rectangles, coverage and times |
+
 ## Embedding checks
 
 `make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium (headed, WebGPU on Vulkan). `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`.

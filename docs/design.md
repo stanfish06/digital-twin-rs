@@ -39,6 +39,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D31 | Declarative part motion over the instance buffer | A scene graph with per-frame transforms from the app |
 | D32 | Complex panel geometry via silhouette SDFs, curved widgets and procedural 3D surface grids | Rounded rectangles with hardcoded shader shapes |
 | D33 | Part model as a containment graph walked in one topological order | A mount tree walked with per-client server state |
+| D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -583,4 +584,25 @@ Alternatives:
 - Depth-first preorder from each root: lists a shared node once per path, or needs a visited set carried across pages.
 - Offset paging over a mutable graph: a group change between pages shifts offsets, so nodes are skipped or repeated. Pinning the cursor to its generation keeps a walk consistent.
 
-Consequences: on the development machine (Apple M1 Pro, release build), `make model-check` on a 100 000-part factory (1482 groups, 102 836 edges) walks all 101 482 nodes in 224 ms at 5000 nodes a page: 21 pages, 10 ms median per page, 39.5 MB of JSON, about 390 bytes a node. The `line/0` subsystem (2532 nodes) takes 6 ms. Pages of one walk come from one graph, but live values are read when each page is served, not at one instant; each page reports the signal store's `epoch`. Integrated motions such as belt rollers run on the runtime's clock, so their angles differ from a viewer's. Image snapshots of a node or subsystem are left to a later record.
+Consequences: on the development machine (Apple M1 Pro, release build), `make model-check` on a 100 000-part factory (1482 groups, 102 836 edges) walks all 101 482 nodes in 224 ms at 5000 nodes a page: 21 pages, 10 ms median per page, 39.5 MB of JSON, about 390 bytes a node. The `line/0` subsystem (2532 nodes) takes 6 ms. Pages of one walk come from one graph, but live values are read when each page is served, not at one instant; each page reports the signal store's `epoch`. Integrated motions such as belt rollers run on the runtime's clock, so their angles differ from a viewer's. D34 renders image snapshots of a node or subsystem.
+
+## D34. Snapshots rendered by the runtime on a GPU thread
+
+Context: issue #2 also asks for images: an external program wants a picture of the twin, or of one subsystem in its current state, without a person keeping a viewer open. The runtime was headless; rendering lived in `dt-viewer` (window and offscreen `--shots`) and `dt-web`. A snapshot has to show what a viewer shows (binding colors, motion poses, panels) and say which state and which camera it shows, so a caller can repeat or compare shots.
+
+Decision: `dt-runtime --render` (with `--parts`) starts a render thread that owns a wgpu device, a `Renderer` over the factory scene the viewers draw (`dt_viewer::prepare`) and a `Twin`. The thread reads the hub in process: `Hub::changes` gives catalog additions and samples since the last copy, `Hub::subscribe_document` the document.
+
+- **API.** `GET /v1/snapshots` reports the renderer's status (`starting`, `ready`, `failed`) and the named views with their cameras. `POST /v1/snapshots` takes a JSON body and answers `image/png`. The subject is `root` and `depth`, resolved to the parts a walk with the same root and depth lists (D33), so a subsystem's image and its walk agree. The camera is a named `view`, an explicit `camera` (eye, target, field of view) or a `fit` (yaw, pitch, field of view, margin; the default with a root). Image up is +Z, or +Y for a camera looking straight down or up (`dt_renderer::Camera::up`). `others` shows, fades or hides the parts outside the subject; `highlight` tints the subject; `overlays` draws the document's panels and scene marks. Width and height run from 16 to 4096 (default 1280 x 720).
+- **Headers.** `x-dt-camera` (the camera used, to repeat the shot), `x-dt-subject` (pixel rectangle of the subject's posed mesh boxes), `x-dt-parts`, `x-dt-generation`, `x-dt-epoch` (the signal store epoch the values were copied at, as in walk pages) and `x-dt-render-ms`.
+- **Fit.** For the asked direction, the eye nearest the subject that keeps every corner of the subject's posed mesh boxes within 1 / margin of the image. In the camera's basis each image side is a constraint linear in the eye position, so the tightest corner per side gives the eye directly; on the axis that does not set the distance, bisection centers the projected corners.
+- **Queue.** One shot renders at a time and 8 may wait; more answer 503 `RENDER_BUSY`. Between shots the thread copies signals and advances motions every 100 ms, so chart history and integrated motions such as belt rollers step at that interval whatever the time between shots.
+- **Styles.** Each shot writes every instance's style: the bindings' style, with the subject highlighted and the other parts faded or hidden. `Renderer::set_styles` uploads hidden-bit changes as contiguous runs from a CPU copy of the instance buffer, so hiding most of a 100 000-part scene is a few buffer writes; one write per instance took about 110 ms at 20 000 parts.
+- **Fade.** Pale grey at 85% over the material, opaque. The renderer has no transparent pass.
+
+Alternatives:
+
+- A connected viewer renders snapshots on request: an external program cannot count on a viewer being open, browsers throttle hidden tabs, and the request would need a reply path through the event bus to one chosen viewer. The runtime already holds the signals and the part model.
+- A viewer process per request (`dt-viewer --shots`): a process start, device and scene upload per image, against 10 to 30 ms per shot in a warm thread.
+- Transparent ghosting of the other parts: needs a sorted transparent pass in the renderer; fade gives the subject contrast without one.
+
+Consequences: on the development machine (Apple M1 Pro, release build), `make snapshot-check` at 1280 x 720 renders at a median of 17 ms a shot (max 28 ms) on the 20 000-part factory and 27 ms (max 33 ms) on 100 000 parts; the renderer is ready 70 to 150 ms after the model. A runtime with `--render` needs a GPU and links `dt-viewer`, `dt-renderer`, `dt-ui` and wgpu; without the flag `/v1/snapshots` answers 503 `NO_RENDERER`. Shots show the runtime's state: selection and `local/` values stay in each viewer, and integrated motions run on the runtime's clock (D33). The subject rectangle bounds mesh boxes, not silhouettes; on a robot the drawn pixels span about 90% of it on each axis.

@@ -321,6 +321,29 @@ impl Models {
         Ok(Some((old, new)))
     }
 
+    /// The current generation and the part ids of the subsystem under `root` cut at `depth`: the
+    /// parts a walk with the same root and depth lists. Snapshots draw them as their subject.
+    pub(crate) fn parts_under(&self, root: &str, depth: Option<u32>) -> Result<(u64, Vec<u64>), ApiError> {
+        let mut inner = self.inner.lock().expect("model lock");
+        let graph = inner.current.clone();
+        let r = graph
+            .find(root)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "NO_NODE", format!("no node {root:?}")))?;
+        let walk = inner.walk(&graph, Some(r), depth);
+        drop(inner);
+        let parts = walk
+            .nodes
+            .iter()
+            .filter(|&&i| graph.is_part(i))
+            .map(|&i| self.model.part_id(i as usize))
+            .collect();
+        Ok((graph.generation(), parts))
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.lock().expect("model lock").current.generation()
+    }
+
     fn summary(&self) -> Summary {
         let g = self.inner.lock().expect("model lock").current.clone();
         Summary {

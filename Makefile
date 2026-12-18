@@ -111,6 +111,10 @@ CHECK_MOTION := $(RUN) deno run --allow-read scripts/check-motion.ts
 MODEL_PARTS ?= 100000
 MODEL_API ?= 127.0.0.1:8321
 CHECK_MODEL := $(RUN) deno run --allow-net --allow-write scripts/check-model.ts --url http://$(MODEL_API)
+# Snapshot checks: the runtime renders the SNAPSHOT_PARTS factory (D34) on its own port.
+SNAPSHOT_PARTS ?= $(VIEW_PARTS)
+SNAPSHOT_API ?= 127.0.0.1:8322
+CHECK_SNAPSHOT := $(RUN) deno run --allow-net --allow-write scripts/check-snapshot.ts --url http://$(SNAPSHOT_API)
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
 HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 240 --connect $(STREAM)
@@ -126,8 +130,8 @@ PARTICLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views $(PARTI
 PICK ?= 770,335
 
 .PHONY: runtime
-runtime: ## API server with the example document (DOCUMENT=...) and the model of the VIEW_PARTS factory at /v1/model; viewers join with ARGS="--connect ws://127.0.0.1:8320/v1/stream"
-	$(CARGO) run --release -p dt-runtime -- --listen $(API) --document $(DOCUMENT) --parts $(VIEW_PARTS)
+runtime: ## API server with the example document (DOCUMENT=...) and the model of the VIEW_PARTS factory at /v1/model; RENDER=1 adds PNG snapshots at /v1/snapshots; viewers join with ARGS="--connect ws://127.0.0.1:8320/v1/stream"
+	$(CARGO) run --release -p dt-runtime -- --listen $(API) --document $(DOCUMENT) --parts $(VIEW_PARTS) $(if $(filter 1,$(RENDER)),--render)
 
 .PHONY: signal-gen
 signal-gen: ## Stream synthetic factory signals (or ARGS="--mode launch" for the launch HUD) to the runtime (ARGS=..., e.g. ARGS="--hz 30")
@@ -175,6 +179,20 @@ model-check: ## Model API run: runtime with a MODEL_PARTS factory, signals at 30
 	kill -0 $$rt; \
 	$(DENO) scripts/signal-gen.ts --url ws://$(MODEL_API)/v1/stream --hz 30 --seconds 120 > /dev/null & gen=$$!; \
 	$(CHECK_MODEL) --parts $(MODEL_PARTS) --out shots/model $(ARGS)
+
+.PHONY: snapshot-check
+snapshot-check: ## Snapshot API run: runtime with --render and a SNAPSHOT_PARTS factory, signals at 30 Hz; passes when views render at size, a fitted robot alone fills and centers its reported box against the empty background, moves between shots, highlight and fade change the right pixels, subjects match walks, and a motor shows its binding color (shots/snapshot)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/snapshot
+	@set -e; \
+	$(CHECK_SNAPSHOT) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(SNAPSHOT_API) --document $(DOCUMENT) --parts $(SNAPSHOT_PARTS) --render & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; \
+	$(CHECK_SNAPSHOT) --wait; \
+	kill -0 $$rt; \
+	$(DENO) scripts/signal-gen.ts --url ws://$(SNAPSHOT_API)/v1/stream --hz 30 --seconds 120 > /dev/null & gen=$$!; \
+	sleep 2; \
+	$(CHECK_SNAPSHOT) --out shots/snapshot $(ARGS)
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)

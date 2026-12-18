@@ -7,7 +7,7 @@ use crate::gpu::{
     bind_group_entries, compute_with_layout, empty_buffer, init_buffer, layout, pipeline_layout, sampler, shader,
     storage, storage_texture, target, texture, uniform, wgsl_section,
 };
-use crate::scene::{CLASS_TRIS, RenderScene};
+use crate::scene::{CLASS_TRIS, GpuInstance, RenderScene};
 use crate::shadow::{self, CASCADES};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -155,6 +155,19 @@ pub struct Camera {
     pub eye: Vec3,
     pub target: Vec3,
     pub fov_y_deg: f32,
+}
+
+impl Camera {
+    /// World direction that points up in the image: +Z, or +Y for a camera looking along Z,
+    /// where +Z would leave the view basis undefined.
+    pub fn up(&self) -> Vec3 {
+        let f = self.target - self.eye;
+        if f.cross(Vec3::Z).length_squared() <= 1e-8 * f.length_squared() {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -324,8 +337,8 @@ pub struct Renderer {
     pick_slot: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
     last_inv_view_proj: glam::Mat4,
     last_view_proj: glam::Mat4,
-    /// Mesh index of each instance, to rewrite `GpuInstance::mesh` with the hidden bit.
-    instance_mesh: Vec<u32>,
+    /// CPU copy of the instance buffer, so hidden-bit changes upload as a few contiguous writes.
+    instances: Vec<GpuInstance>,
     hidden: Vec<bool>,
     overlay: wgpu::RenderPipeline,
     /// One `OverlayQuad` per overlay at `OVERLAY_STRIDE`.
@@ -688,9 +701,8 @@ fn path_geometry(paths: &[Path], max_vertices: usize) -> (Vec<PathVertex>, Vec<u
     }
     (verts, indices, false)
 }
-/// `GpuInstance` size and the offset of its `mesh` field.
+/// `GpuInstance` size.
 const INSTANCE_BYTES: u64 = 64;
-const INSTANCE_MESH_OFFSET: u64 = 48;
 const INSTANCE_HIDDEN: u32 = 0x8000_0000;
 
 /// Flags of `InstanceStyle`.
@@ -1479,7 +1491,7 @@ impl Renderer {
             pick_slot: Default::default(),
             last_inv_view_proj: glam::Mat4::IDENTITY,
             last_view_proj: glam::Mat4::IDENTITY,
-            instance_mesh: scene.instances.iter().map(|i| i.mesh).collect(),
+            instances: scene.instances.clone(),
             hidden: vec![false; scene.instances.len()],
             cull_instances: compute_with_layout(device, &cull_module, "cull_instances", &cull_args),
             prepare: compute_with_layout(device, &cull_module, "prepare_cluster_dispatch", &cull_args),
@@ -1699,7 +1711,8 @@ impl Renderer {
         let fov = cam.fov_y_deg.to_radians();
         let aspect = w / h;
         let forward = (cam.target - cam.eye).normalize();
-        let view = glam::camera::rh::view::look_at_mat4(cam.eye, cam.target, Vec3::Z);
+        let up = cam.up();
+        let view = glam::camera::rh::view::look_at_mat4(cam.eye, cam.target, up);
         // directx convention: clip depth in [0, 1], as in WebGPU.
         let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(fov, aspect, NEAR);
         let vp = proj * view;
@@ -1750,7 +1763,7 @@ impl Renderer {
         let cascades = shadow::cascades(
             cam.eye,
             forward,
-            Vec3::Z,
+            up,
             fov,
             aspect,
             shadow_near,
@@ -2231,17 +2244,18 @@ impl Renderer {
 
     /// Number of instances; `set_styles` takes indices below it.
     pub fn instance_count(&self) -> usize {
-        self.instance_mesh.len()
+        self.instances.len()
     }
 
     /// Rewrites instances `first..first + instances.len()`: transform, mesh, material and
     /// PartId. Culling reads transforms on the GPU each frame, so this moves parts, shadows
     /// included. Hidden instances stay hidden.
-    pub fn set_instances(&mut self, queue: &wgpu::Queue, first: usize, instances: &[crate::GpuInstance]) {
+    pub fn set_instances(&mut self, queue: &wgpu::Queue, first: usize, instances: &[GpuInstance]) {
         if instances.is_empty() {
             return;
         }
-        let mut v = instances.to_vec();
+        let v = &mut self.instances[first..first + instances.len()];
+        v.copy_from_slice(instances);
         for (k, inst) in v.iter_mut().enumerate() {
             if self.hidden[first + k] {
                 inst.mesh |= INSTANCE_HIDDEN;
@@ -2250,7 +2264,7 @@ impl Renderer {
         queue.write_buffer(
             &self.buffers.instances,
             first as u64 * INSTANCE_BYTES,
-            bytemuck::cast_slice(&v),
+            bytemuck::cast_slice(v),
         );
     }
 
@@ -2265,6 +2279,17 @@ impl Renderer {
             (first * size_of::<InstanceStyle>()) as u64,
             bytemuck::cast_slice(styles),
         );
+        // Instances whose hidden bit changed, uploaded as runs: changes closer than GAP
+        // instances share one write, so hiding most of a large scene is a few writes.
+        const GAP: usize = 64;
+        let mut run: Option<(usize, usize)> = None;
+        let flush = |run: (usize, usize), instances: &[GpuInstance]| {
+            queue.write_buffer(
+                &self.buffers.instances,
+                run.0 as u64 * INSTANCE_BYTES,
+                bytemuck::cast_slice(&instances[run.0..run.1]),
+            );
+        };
         for (k, s) in styles.iter().enumerate() {
             let i = first + k;
             let outlined = s.outline >> 24 != 0;
@@ -2279,13 +2304,20 @@ impl Renderer {
             let hide = s.flags & STATE_HIDDEN != 0;
             if self.hidden[i] != hide {
                 self.hidden[i] = hide;
-                let mesh = self.instance_mesh[i] | if hide { INSTANCE_HIDDEN } else { 0 };
-                queue.write_buffer(
-                    &self.buffers.instances,
-                    i as u64 * INSTANCE_BYTES + INSTANCE_MESH_OFFSET,
-                    bytemuck::bytes_of(&mesh),
-                );
+                let mesh = &mut self.instances[i].mesh;
+                *mesh = (*mesh & !INSTANCE_HIDDEN) | if hide { INSTANCE_HIDDEN } else { 0 };
+                run = match run {
+                    Some((a, b)) if i <= b + GAP => Some((a, i + 1)),
+                    Some(r) => {
+                        flush(r, &self.instances);
+                        Some((i, i + 1))
+                    }
+                    None => Some((i, i + 1)),
+                };
             }
+        }
+        if let Some(r) = run {
+            flush(r, &self.instances);
         }
     }
 
