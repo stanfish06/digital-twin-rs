@@ -1,8 +1,10 @@
 # Architecture
 
+English | [简体中文](architecture.zh.md)
+
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D24 in `design.md` give the reason for each choice. `research/` holds the sources. Names with the `dt-` prefix and the `.dtpack` extension are placeholders.
+Records D1 to D34 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, embedding, model walks and snapshots. The converter and CAD/point/splat loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
 
 ## Scope
 
@@ -35,12 +37,22 @@ Records D1 to D24 in `design.md` give the reason for each choice. `research/` ho
 
 ## Processes
 
-Three executables share one set of library crates. A Rust application can also link the crates directly and skip `dt-runtime`.
+```claim
+section "Processes"
+  depends D1
+  depends D30
+  depends D34
+  conclude frame_driver(native, stage)
+  conclude frame_driver(browser, stage)
+  conclude snapshot_owner(runtime)
+```
+
+The target processes share one set of library crates. Today `dt-viewer` owns the native window, `dt-runtime` is the API server with optional offscreen snapshots, and `dt-web` is the browser library; `dt-convert` is planned. A Rust application can also link the crates directly and skip `dt-runtime`.
 
 | Executable | Target | Role |
 |---|---|---|
 | `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
-| `dt-runtime` | native | Loads a scene file, renders in a window or runs headless, serves the API, runs protocol adapters. |
+| `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model and offscreen rendering. Protocol adapters are planned. |
 | `dt-web` | wasm32 + WebGPU | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
@@ -64,7 +76,7 @@ flowchart LR
 
 ## Workspace
 
-One Cargo workspace holds every crate.
+One Cargo workspace holds every Rust crate. The table and dependency diagram below describe the intended split; `dt-core`, `dt-io`, `dt-adapters` and `dt-app` are planned.
 
 | Crate | Responsibility | Builds for wasm32 |
 |---|---|---|
@@ -78,7 +90,7 @@ One Cargo workspace holds every crate.
 | `dt-adapters` | MQTT and Sparkplug B, OPC UA, Modbus | no |
 | `dt-app` | App builder, frame loop, window and input integration | yes |
 
-Two development crates sit outside this graph: `dt-scenegen` generates factory scenes for tests and benchmarks, and `dt-viewer` renders them with `dt-renderer` in a window or to screenshots, natively and in Chromium.
+In the current workspace, `dt-scenegen` generates factory scenes and carries their instance and group metadata. `dt-viewer` integrates `dt-data`, `dt-renderer`, `dt-ui`, `dt-sim` and the API client in the shared `Stage` used in native and browser views. `dt-runtime` also uses its scene preparation and renderer for snapshots.
 
 ```mermaid
 flowchart BT
@@ -106,7 +118,7 @@ flowchart BT
 
 ### Contracts
 
-These contracts carry every dependency between modules. A change to one is a versioned change.
+These are the intended contracts between modules; currently the `dt-data` document and scene-model types, `dt-renderer` scene buffers, and `dt-api` wire types carry the implemented interfaces. A change to one is a versioned change.
 
 | Contract | Defined in | Used by |
 |---|---|---|
@@ -120,19 +132,42 @@ These contracts carry every dependency between modules. A change to one is a ver
 
 ## Scene model and identity
 
+```claim
+section "Scene model and identity"
+  depends D5
+  depends D31
+  depends D33
+  conclude instance_storage(dense_table)
+  conclude model_relationship(containment_dag)
+  conclude pose_order(parent_first)
+  at crates/dt-runtime/src/factory.rs "pub fn model"
+```
+
 A scene is a node tree plus one dense table per renderable kind: mesh instances, point clouds, splat sets, labels, panels, fields. There is no ECS.
 
 - **Node.** A path such as `line1/robot3/axis2`, a parent, a local transform in f64, tags, and a link to a row of the property table. Nodes come from the CAD assembly tree, the scene file, or the API.
 - **PartId (u64).** Stable across loads and re-imports. The converter derives it from the source identifier when the format has one (IFC GlobalId, AP242 edition 4 UUID, USD prim path) and otherwise from the occurrence path of product names plus sibling index.
 - **InstanceIndex (u32).** A dense row index assigned at load. It addresses CPU tables and GPU buffers and never leaves the process.
-- **Per-instance state.** Visibility, color override, ghost flag, highlight, transform override. Bindings and API calls write it. The CPU keeps it as struct-of-arrays and uploads dirty ranges to a GPU storage buffer.
+- **Per-instance state.** Visibility, color override, ghost flag, highlight, transform override. Bindings and API calls write it. The CPU stores dense instance records and uploads dirty ranges to a GPU storage buffer.
 - **Group.** A key such as `line/3` or `zone/2-1`, a name and properties. Groups come from the scene (the generator's hall, lines, stations and zones) and from the document's `groups`, and contain parts and other groups. Together with mounts (a part contains what is mounted on it), these `contains` edges form the part model's directed acyclic graph (D33). A node can sit in several groups, such as a station in its line and in its floor zone.
 
-Scene files, bindings, API calls and events refer to nodes by path or PartId, never by InstanceIndex.
+Scene files, bindings and model API resources address persistent parts by key or PartId. Viewer event payloads also include the transient instance index (see Events).
 
-World space is right-handed, Z-up, in meters. Transforms are f64 on the CPU. The GPU receives f32 positions relative to a camera origin that moves with the camera.
+World space is right-handed, Z-up, in meters. The current factory uses f32 transforms on the CPU and GPU. f64 transforms and a moving camera origin are planned for larger coordinate ranges.
 
 ## Frame lifecycle
+
+```claim
+section "Frame lifecycle"
+  depends D14
+  depends D15
+  depends D17
+  depends D31
+  conclude binding_input(dirty_signals)
+  conclude solver_step(fixed_dt)
+  conclude motion_output(instance_transform)
+  at crates/dt-viewer/src/stage.rs "pub fn render"
+```
 
 ```mermaid
 flowchart TD
@@ -146,9 +181,28 @@ flowchart TD
   H --> A
 ```
 
-Steps 2 to 6 cost time in proportion to what changed since the last frame, not to scene size.
+The goal is to bound the work in steps 2 to 6 to changed data. Today the shared stage drains incoming data, applies dirty bindings, uploads styles, evaluates motion, syncs panels and scene marks, steps particle solvers, renders and polls readback. Motion and scene overlays are re-evaluated each frame while active.
 
 ## Renderer
+
+```claim
+section "Renderer"
+  depends D2
+  depends D3
+  depends D4
+  depends D19
+  depends D20
+  depends D21
+  depends D22
+  conclude device_limits(webgpu_default)
+  conclude mesh_draw_scheme(cluster_vertex_pulling)
+  conclude wgpu_major(30)
+  conclude material_coordinates(object_space)
+  conclude shadow_cull(cluster)
+  conclude lighting(analytic_sun)
+  conclude tone_mapper(pbr_neutral)
+  at crates/dt-renderer/src/renderer.rs "pub fn encode"
+```
 
 `dt-renderer` is a GPU-driven renderer on wgpu. Scene data lives in GPU storage buffers and compute passes decide what to draw.
 
@@ -156,7 +210,7 @@ Steps 2 to 6 cost time in proportion to what changed since the last frame, not t
 
 **GPU scene.** Storage buffers hold instances (transform, mesh, material, per-instance state), clusters (bounds, offsets, LOD error), quantized vertices, indices and materials. The pack builder cuts each mesh into clusters of at most 128 triangles and builds a chain of simplified LODs.
 
-**Draw scheme.** A compute pass tests each instance against the frustum, a minimum pixel size and the Hi-Z depth pyramid, selects a LOD, and appends the surviving (instance, cluster) pairs to one list per pipeline bucket. Each bucket takes one indirect draw whose instance count is the list length. The vertex shader pulls positions from the storage buffers by cluster and vertex index. The number of draw calls equals the number of buckets (opaque, double-sided, clipped, ghosted) and does not grow with the part count.
+**Draw scheme.** Compute passes test instances and clusters against the frustum, select LODs and append surviving (instance, cluster) pairs to one list per cluster size class (16, 32, 64 or 128 triangles). Each of the four classes takes one indirect draw whose instance count is the list length. The vertex shader pulls positions from the storage buffers by cluster and vertex index. The number of geometry draw calls is fixed per render pass. Hi-Z occlusion culling and additional material pipeline variants are planned.
 
 **Visibility buffer.** The geometry pass writes two u32 per pixel (instance index, triangle address) and reverse-Z f32 depth. A full-screen pass shades from that buffer. Picking, selection masks and edge lines read the same buffer.
 
@@ -178,8 +232,8 @@ flowchart LR
 ```
 
 - **Picking.** The renderer copies the ID and depth texel under the cursor into a buffer and maps it asynchronously. The result arrives one or more frames later as kind, PartId (or point or splat index) and world position.
-- **Ghosting and sections.** Ghosted parts draw with weighted blended order-independent transparency. Section planes discard fragments, and a stencil pass per plane draws the cap.
-- **Outlines.** A jump-flood pass grows the selection mask taken from the visibility buffer. Bound outlines (D27) use a separate pass: `InstanceStyle.outline` gives a color per part, and the pass adds a glowing silhouette into the HDR buffer, grouped by color.
+- **Ghosting and sections.** Weighted blended order-independent transparency and section caps are planned. Snapshot fade uses an opaque pale-grey style override (D34).
+- **Outlines.** The selection mask comes from the visibility buffer. Bound outlines (D27) use a separate pass: `InstanceStyle.outline` gives a color per part, and the pass adds a glowing silhouette into the HDR buffer, grouped by color.
 - **Paths (D27).** `set_paths` uploads ribbons (flat on the floor or camera-facing) with width, glow, dash and dash speed; the dash moves with `settings.time` on the GPU. Paths are depth-tested and drawn into HDR before bloom.
 - **Panel effects (D28, D29).** `Overlay` takes an optional backdrop (blurred scene from the bloom mip chain behind a rounded rect), optionally liquid glass in that rect (`Glass`: bend, colour split, saturation, tint, rim light, lines, drop shadow), and a glow around the panel.
 - **Anti-aliasing.** FXAA after tone mapping. The visibility buffer rules out MSAA.
@@ -245,6 +299,24 @@ GPU memory is a set of fixed pools with least-recently-used eviction. Uploads st
 
 ## UI
 
+```claim
+section "UI"
+  depends D10
+  depends D24
+  depends D26
+  depends D27
+  depends D28
+  depends D29
+  depends D32
+  conclude panel_content(widget_tree)
+  conclude ui_backend(paint, vello)
+  conclude world_panel_occlusion(fade)
+  conclude scene_marks(gpu_ribbons)
+  conclude panel_animation(springs_and_fade)
+  conclude glass_composition(renderer_overlay)
+  conclude curved_panel_hit(inverse_projection)
+```
+
 `dt-ui` keeps a retained tree of UI nodes. The scene file and the Rust builder both produce that tree.
 
 ```mermaid
@@ -272,7 +344,17 @@ flowchart TD
 
 ### Signal store
 
-A catalog gives each signal a dense u32 id and records path, type, unit, source and expected period. The store keeps the latest value of every signal as struct-of-arrays columns: value, time, quality, change epoch. Adapters and API connections write into single-producer queues. The frame loop drains them into the table and a dirty list. History is a ring buffer that exists only for signals a chart or recorder subscribes to. Derived signals form a dependency graph that re-evaluates when an input changes.
+```claim
+section "Signal store"
+  depends D14
+  depends D25
+  conclude signal_storage(latest_value)
+  conclude older_sample_policy(ignore)
+  conclude history_storage(tracked_rings)
+  at crates/dt-data/src/signal.rs "fn store_keeps_the_newest_sample_and_lists_each_change_once"
+```
+
+A catalog gives each signal path a dense u32 id. The store keeps the latest value of every signal as struct-of-arrays columns: value, time, quality, change epoch. It ignores samples older than the current one and records each dirty id once until drained. History keeps bounded rings for tracked signals used by charts and trails. Catalog metadata (type, unit, source and expected period), single-producer adapter queues and a derived-signal dependency graph are planned.
 
 ```mermaid
 stateDiagram-v2
@@ -288,6 +370,15 @@ stateDiagram-v2
 
 ### Bindings
 
+```claim
+section "Bindings"
+  depends D14
+  depends D15
+  conclude binding_input(dirty_signals)
+  conclude binding_output(instance_state)
+  at crates/dt-data/src/binding.rs "pub fn resolve"
+```
+
 A binding has four parts.
 
 | Part | Examples |
@@ -297,9 +388,18 @@ A binding has four parts.
 | Mapping | Thresholds, value map, color scale, linear scale, text format |
 | Target | Color, visibility, ghost, transform, label text, chart series, gauge value, alarm state |
 
-Bindings resolve to (signal id, instance or UI node) pairs at load. They are stored grouped by mapping kind and target kind. Each frame one kernel per group walks the dirty signals and writes instance-state ranges or UI node values. An expression (CEL) defines a derived signal, so it runs once per source change and not once per bound part.
+Bindings resolve to signal-to-instance pairs at document load, compiling color mappings once and indexing pairs by signal id. Each frame the bindings apply to dirty signals and write instance state. The UI resolver reads values and history separately. Grouping kernels by mapping and target kind and CEL-derived signals are planned.
 
 ### Motion
+
+```claim
+section "Motion"
+  depends D5
+  depends D31
+  conclude pose_order(parent_first)
+  conclude motion_output(instance_transform)
+  at crates/dt-data/src/motion.rs "fn children_follow_a_rotating_parent"
+```
 
 A document's `motions` entries move parts (D31). Each entry selects parts by family, mesh-name glob or part ids and lists steps in the part's frame: `rotate` (axis, pivot, angle in degrees), `translate` (axis, distance) or `position` and `heading` in world space. An amount is a number, or `offset + scale * source` with a signal (smoothed, or integrated for speeds), a `rate` or a `wave` as source. Scene instances may have a parent; a part's pose is its parent's motion applied to its rest pose, then its own steps.
 
@@ -315,6 +415,16 @@ flowchart LR
 `Twin::animate` runs once a frame after `update`. Culling reads transforms on the GPU, so the rewritten instances move with their shadows and picks.
 
 ### Events
+
+```claim
+section "Events"
+  depends D16
+  depends D23
+  conclude event_delivery(bounded_queue)
+  conclude action_write_scope(viewer)
+  conclude event_hooks(dispatch_before_send)
+  at crates/dt-data/src/event.rs "fn hooks_run_in_order_and_emitted_events_follow_the_queue"
+```
 
 UI and scene interactions (click, hover, selection, widget action, camera move, alarm acknowledge) enter an event bus. Each sink has a bounded queue with a policy per event type: keep the latest for hover and camera, drop the oldest and count for the rest. Sinks are WebSocket subscriptions, webhooks and MQTT publishes. Event bodies use CloudEvents 1.0 attribute names.
 
@@ -344,14 +454,30 @@ flowchart LR
 
 ### API
 
-The control plane is REST with JSON, described by an OpenAPI document. The scene file is the same document model saved to disk.
+```claim
+section "API"
+  depends D12
+  depends D33
+  depends D34
+  conclude transport(control, rest_json)
+  conclude batch_encoding(arrow_ipc)
+  conclude model_walk_order(topological)
+  conclude cursor_consistency(generation)
+  conclude retained_graph_pages(stable_membership)
+  conclude snapshot_membership(shared_model)
+  conclude snapshot_subject(model_walk)
+  conclude snapshot_queue_capacity(8)
+  at crates/dt-api/tests/snapshot.rs "fn snapshots_resolve_subjects_check_requests_and_report_headers"
+```
+
+The control plane is REST with JSON. The implemented routes are marked built in the table below. The full scene control API and an OpenAPI document are planned; the current binding document is shared by the API and JSON files.
 
 | Resource | Purpose |
 |---|---|
 | `/v1/scene` | Read or replace the whole scene document |
 | `/v1/assets/{id}` | Add, replace or remove models, point clouds, splats |
 | `/v1/nodes/{path}` | Transform, visibility, tags |
-| `/v1/signals` | Catalog. `POST /v1/signals:write` accepts low-rate JSON samples |
+| `/v1/signals` | Built: catalog. `POST /v1/signals:write` accepts low-rate JSON samples |
 | `/v1/bindings/{id}`, `/v1/ui/{id}`, `/v1/sim/{id}` | Bindings, panels and widgets, solver instances |
 | `/v1/document` | Built so far: the whole document (bindings, panels, rules) as one resource; a `PUT` reaches every viewer |
 | `/v1/model`, `/v1/model/nodes` | Built: the part model's summary, and paged walks of its containment graph, of the whole twin or of one subsystem by `root` and `depth`, with optional live fields (D33) |
@@ -359,19 +485,19 @@ The control plane is REST with JSON, described by an OpenAPI document. The scene
 | `/v1/snapshots` | Built: `POST` renders a PNG of a named view, a fitted subsystem or a given camera with live state; `GET` lists the views and the renderer's status (D34, runtime started with `--render`) |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
-| `/v1/stream` | WebSocket upgrade for the data plane |
+| `/v1/stream` | Built: WebSocket upgrade for the data plane |
 
 The data plane is one WebSocket per client.
 
 | Frame | Encoding | Content |
 |---|---|---|
-| Control | Text, JSON | `hello` with the auth token, `subscribe` with a signal filter and maximum rate, `catalog`, `credit`, `command`, `error` |
-| Signal batch | Binary: 1-byte opcode, u32 stream id, Arrow IPC message | Columns `signal_id: u32`, `time_ns: i64`, `quality: u8` and one value column per type |
+| Control | Text, JSON | `hello` with role, signal filter, event patterns and maximum rate; `write`, `catalog`, `document`, `error` |
+| Signal batch | Binary: 1-byte opcode, u32 stream id, Arrow IPC message | Columns `signal_id: u32`, `time_ns: i64`, `quality: u8` and `value: f64` |
 | Event | Text, JSON | `id`, `source`, `type`, `time`, `data` |
 
-Signals reach the store three ways, by rising rate: an MQTT topic rule, `POST /v1/signals:write`, and WebSocket batches. The sender conflates samples to the subscription rate.
+Signals currently reach the runtime store through `POST /v1/signals:write`, WebSocket JSON writes by path, and WebSocket Arrow batches by catalog id. The sender conflates samples to the requested rate. The MQTT route is planned.
 
-External catalogs page through the part model (D33). A walk lists every node once in one topological order, containers before members, and its cursor pins the graph generation it started on. A document that changes the groups makes a new generation and sends `dt.model.changed`, and walks already running finish on their old one. Errors are `{"error": {"code", "message"}}` with a 4xx status.
+External catalogs page through the part model (D33). A walk lists every node once in one topological order, containers before members, and its cursor pins the graph generation it started on. A document that changes the groups makes a new generation and sends `dt.model.changed`, and walks already running may finish on their old one while that generation is retained. Errors are `{"error": {"code", "message"}}` with a 4xx status.
 
 ```mermaid
 sequenceDiagram
@@ -424,6 +550,15 @@ stateDiagram-v2
 
 ## Simulation
 
+```claim
+section "Simulation"
+  depends D17
+  conclude solver_step(fixed_dt)
+  conclude solver_frame_steps(capped)
+  conclude particle_solver(gpu)
+  at crates/dt-viewer/src/sim.rs "pub fn step"
+```
+
 `dt-sim` is a set of fields and a scheduler that steps solvers at a fixed rate. It is not a general physics engine.
 
 ```mermaid
@@ -457,6 +592,17 @@ Three adapters implement the trait: GPU (compute passes in WGSL), CPU (rapier3d 
 
 ## Web embedding
 
+```claim
+section "Web embedding"
+  depends D2
+  depends D30
+  conclude common_frame_path(browser)
+  conclude frame_driver(browser, stage)
+  conclude browser_input(page_or_runtime)
+  conclude browser_idle_frame(skip)
+  at packages/web/src/element.ts "requestAnimationFrame(tick)"
+```
+
 Web applications embed the twin with the `<digital-twin>` element (`packages/web`) or the `<DigitalTwin>` React component (`packages/react`); record D30.
 
 | Piece | Role |
@@ -485,7 +631,7 @@ Calls made before the viewer is ready run in order once it is. With a runtime th
 | Memory | Host RAM | 4 GiB wasm32 limit, pools sized below it |
 | Asset access | Files and HTTP | HTTP range requests |
 | CAD sources | Converted through `dt-convert`, cached | Packs and glTF only |
-| Signals | Adapters and API server | WebSocket client of a runtime |
+| Signals | API server, planned adapters | Runtime WebSocket client or host page |
 | Field import | VTK, Zarr, OpenVDB, FMI co-simulation | VTK and Zarr; other sources as chunks served by the runtime |
 
 ## Extension points
@@ -562,7 +708,7 @@ GPU memory on the reference card is 6 GB. The pools for meshes, points, splats, 
 ## Risks
 
 1. **Scope.** The renderer, the UI layer, the data layer and the simulation module are each a project, and team size is not fixed. The build order in `plan.md` bounds what must be finished before something runs, and its parallel-work rules let more people shorten the schedule.
-2. **No measurements.** Every performance claim comes from other hardware, other APIs or vendor text.
+2. **Reference hardware.** The G1 measurements and scripted development checks cover specific development machines. The proposed reference GPU and 4K target still need separate measurements.
 3. **Unproven draw scheme.** D3 has no shipped wgpu precedent.
 4. **STEP identity.** Bindings on STEP models depend on synthesized IDs.
 5. **Young dependencies.** vello_gpu 0.5 (experimental glyph cache), copc-streaming 0.2, async-opcua 0.19 (no PubSub, OpenSSL), srad 0.7, rumqttc (last release 2025-11-21).
@@ -574,10 +720,9 @@ GPU memory on the reference card is 6 GB. The pools for meshes, points, splats, 
 Remove an item once a decision record answers it.
 
 1. Is the RTX 3060 Laptop the reference GPU, or should the gates use a faster card?
-2. Must the browser build work without a native runtime behind it?
-3. Is write-back to PLCs in the first version, or are UI events out enough?
-4. Is 1 kHz needed on screen, or only in recordings?
-5. Which PLC families and protocols does the first factory scene use?
-6. Which tools produce the simulation results to import (Fluent, OpenFOAM, STAR-CCM+)?
-7. Is right-to-left or bidirectional text required?
-8. Which CAD systems export the STEP files, and do they write AP242 edition 4 UUIDs?
+2. Is write-back to PLCs in the first version, or are UI events out enough?
+3. Is 1 kHz needed on screen, or only in recordings?
+4. Which PLC families and protocols does the first factory scene use?
+5. Which tools produce the simulation results to import (Fluent, OpenFOAM, STAR-CCM+)?
+6. Is right-to-left or bidirectional text required?
+7. Which CAD systems export the STEP files, and do they write AP242 edition 4 UUIDs?

@@ -1,5 +1,7 @@
 # Render core: wgpu, Bevy, or a custom renderer
 
+English | [简体中文](renderer-core.zh.md)
+
 Legend: [Vn] = VERIFIED, I read primary source n. "source-read" = derived from reading code, not running it. [Un] = UNVERIFIED, cited from memory; source n only checked to resolve. Versions and dates: GitHub releases and the crates.io API [V8].
 
 ## Answer
@@ -77,7 +79,7 @@ Two web searches found no published crate that provides meshlet or visibility-bu
 | Technique | Reference | Under WebGPU |
 |---|---|---|
 | GPU instance culling + Hi-Z | Haar and Aaltonen 2015 [U57]; niagara [V53]; Bevy `occlusion_culling` [V30] | Works: compute plus storage buffers. Per-instance and per-meshlet culling run in a browser in [V54]. Multi-draw is missing, see Recommendation |
-| Meshlets / cluster LOD | meshoptimizer 1.3 (2026-09-25) `demo/clusterlod.h`, MIT [V52]; Nanite [U56]; Bevy's 64-bit visbuffer notes [V65] | Hierarchy and culling work [V54]. Software raster needs 64-bit atomic min/max: native-only in wgpu [V4]; the spec lists `atomic-vec2u-min-max` [V10], browser status not checked |
+| Meshlets / cluster LOD | meshoptimizer 1.3 (2026-09-25) upstream [demo/clusterlod.h](https://github.com/zeux/meshoptimizer/blob/master/demo/clusterlod.h), MIT [V52]; Nanite [U56]; Bevy's 64-bit visbuffer notes [V65] | Hierarchy and culling work [V54]. Software raster needs 64-bit atomic min/max: native-only in wgpu [V4]; the spec lists `atomic-vec2u-min-max` [V10], browser status not checked |
 | Visibility buffer | Burns and Hunt 2013 [U58] | Works with integer targets; `primitive-index` is an optional feature [V10] |
 | Object-ID picking | re_renderer `picking_layer.rs` [V42] | Works, asynchronous readback |
 | Selection outlines | Jump flooding, re_renderer `outlines.rs` [V42] | Works |

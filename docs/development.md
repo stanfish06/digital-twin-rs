@@ -1,21 +1,154 @@
 # Development
 
+English | [简体中文](development.zh.md)
+
 How to set up the toolchain, run the viewer, the runtime and the web embedding, and run the checks. `make help` lists every target; `docs/testing.md` says what each check verifies.
 
 ## Toolchain
 
-Linux x86_64 with a Vulkan GPU. The Nix flake provides Rust (version in `rust-toolchain.toml`, with the wasm32 target), wasm-bindgen, Deno, Chromium with WebGPU flags (`dt-browser`), lefthook and the Vulkan loader. Make targets enter the flake shell themselves; `nix develop` (or direnv) gives the same shell for running commands by hand.
+The Nix flake pins Rust and its wasm32 target through `rust-toolchain.toml`, the matching wasm-bindgen CLI, Deno, GNU Make and lefthook. For the Nix setup, install [Nix](https://nixos.org/download/) with flakes enabled, Git, [Node.js](https://nodejs.org/) and [pnpm](https://pnpm.io/installation) on the host. Vite requires Node 20.19.x or newer within Node 20, or Node 22.12.0 or later; Node 26.5.0 and pnpm 12.28.0 were used for the current checks. A manual toolchain is also supported through the Makefile’s `RUN=` override (see [Without Nix](#without-nix)). The Make targets enter the flake shell automatically; enter it explicitly for individual commands or use direnv.
 
-The flake also has a shell for macOS on Apple silicon (`aarch64-darwin`) with Rust, wasm-bindgen, Deno and lefthook. wgpu renders through Metal there, so the native viewer, its checks and `make snapshot-check` run. Chromium, `dt-browser` and the Vulkan tools are Linux-only, so the `-web` checks and `make embed-test` need Linux.
+| Host | Native GPU backend | Browser workflow |
+| --- | --- | --- |
+| Linux x86_64 | Vulkan | Chromium via `dt-browser`; automated GPU and embedding checks |
+| macOS Apple silicon | Metal | Build the web packages and open the Vite example with a WebGPU-capable browser |
+| Windows | Native setup pending | WSL2 can be used to explore the Linux toolchain; GPU checks require separate validation |
 
-The TypeScript packages and example need Node and pnpm on `PATH` (outside the flake); `make web-embed` runs `pnpm install`.
+Clone the repository and enter the shell on either supported host:
 
 ```sh
 git clone git@github.com:stanfish06/digital-twin-rs.git
 cd digital-twin-rs
-make doctor        # tool versions and the Vulkan device
-lefthook install   # pre-commit format and lint hooks
+nix develop
+lefthook install
+make help
 ```
+
+### Linux (x86_64)
+
+Install a Vulkan-capable GPU driver on the host and use an X11 or Wayland desktop for the headed Chromium and viewer checks. The flake supplies the Vulkan loader, validation layers, `vulkaninfo`, windowing libraries and `dt-browser`. On NixOS the shell automatically selects RADV if the AMD ICD is installed at the configured path.
+
+```sh
+make doctor
+make check
+make viewer
+```
+
+Run `make viewer-web` for the wasm viewer, or start the embedding example with `make embed-dev` and open `dt-browser http://127.0.0.1:5173` in another shell inside the flake. Use the native and browser checks in [Testing](testing.md) for graphics changes.
+
+### macOS (Apple silicon)
+
+Install the Xcode Command Line Tools with `xcode-select --install` before entering the flake. The `aarch64-darwin` shell builds the native and wasm crates; wgpu uses Metal for native rendering. Use these commands to inspect the toolchain and verify the native build:
+
+```sh
+rustc --version
+cargo --version
+wasm-bindgen --version
+make check
+make viewer
+make viewer-shots
+make snapshot-check
+```
+
+`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. The project’s `dt-browser`, scripted browser shots, and `make embed-test` are configured for Linux Chromium/Vulkan.
+
+### Windows
+
+The flake exports only the Linux x86_64 and Apple silicon shells, and the Makefile uses POSIX commands and scripts. There is currently no native Windows build procedure or verified Windows GPU test environment.
+
+For development on an x86_64 Windows host, [install WSL2](https://learn.microsoft.com/windows/wsl/install) with a Linux distribution, then install Git, Node and pnpm inside that distribution. Choose the Nix or manual setup. Clone into its Linux filesystem and follow the Linux setup above for the Rust and TypeScript checks. WSL2 Vulkan and WebGPU behavior depends on the host driver and WSL graphics stack; the native and browser GPU checks have not been validated there. Use a supported Linux or macOS host for those checks.
+
+### Without Nix
+
+Use this path on a machine where Nix is unavailable. Install the same toolchain and platform libraries directly:
+
+- Git, GNU Make, [Rustup](https://rustup.rs/), a C/C++ compiler and pkg-config.
+- Node.js, pnpm, [Deno](https://deno.com/) and jq.
+- On Linux, the host Vulkan GPU driver and loader, X11/Wayland runtime libraries, and Wayland and xkbcommon development headers. Install Chromium and Vulkan tools for browser and GPU checks.
+- On macOS, Xcode Command Line Tools (Metal and the system SDK). Homebrew can supply GNU Make, pkg-config and jq.
+
+For example, the Linux system packages on Debian/Ubuntu are:
+
+```sh
+sudo apt update
+sudo apt install git build-essential pkg-config jq \
+  libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+  libvulkan1 vulkan-tools vulkan-validationlayers
+```
+
+Install the Vulkan ICD for the host GPU (for example, Mesa Vulkan drivers for AMD/Intel or the vendor's NVIDIA driver) and Chromium from your distribution. On Linux, confirm that `vulkaninfo --summary` identifies your hardware GPU. On macOS, if using Homebrew:
+
+```sh
+xcode-select --install
+brew install git make pkg-config jq
+```
+
+If Homebrew GNU Make is available as `gmake`, substitute it for `make` below.
+
+From the repository root, Rustup picks the Rust version, components and wasm target in `rust-toolchain.toml`. Install the wasm-bindgen CLI at the exact version in the workspace Cargo manifest and lockfile (currently 0.2.130):
+
+```sh
+rustup show
+rustc --version
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+wasm-bindgen --version
+node --version
+pnpm --version
+deno --version
+```
+
+Pass an empty `RUN` to Make so the recipes call the tools on `PATH` directly. Use this override with any target from the rest of the guide:
+
+```sh
+make RUN= check
+make RUN= viewer
+make RUN= web-embed
+make RUN= embed-dev
+make docs
+```
+
+The installed lefthook configuration invokes Nix for Rust checks. On a manual setup, run `make check` with the empty `RUN=` override before committing. Install AgentDoc separately as described below.
+
+For automated browser runs on Linux, the `g1-serve` binary launches a command named `dt-browser` and passes a separate profile as `DT_BROWSER_PROFILE`. Create a local executable named dt-browser on your PATH with the same flags as flake.nix. Replace chromium with the executable used by your distribution if needed:
+
+```sh
+mkdir -p ~/.local/bin
+cat > ~/.local/bin/dt-browser <<'BROWSER'
+#!/bin/sh
+profile="${DT_BROWSER_PROFILE:-$PWD/target/browser-profile}"
+mkdir -p "$profile"
+exec chromium \
+  --user-data-dir="$profile" \
+  --no-first-run --no-default-browser-check \
+  --enable-unsafe-webgpu --ignore-gpu-blocklist \
+  --enable-features=Vulkan --use-angle=vulkan \
+  --ozone-platform-hint=auto "$@"
+BROWSER
+chmod +x ~/.local/bin/dt-browser
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Verify the native viewer and the browser workflow with the same Make targets. The Playwright config accepts `DT_CHROMIUM` for the Chromium executable path:
+
+```sh
+make RUN= viewer-web-shots
+DT_CHROMIUM="$(command -v chromium)" make RUN= embed-test
+```
+
+These browser automation targets use Vulkan flags on Linux. The macOS manual setup supports building the wasm packages and running the Vite example in a WebGPU-capable browser. The manual setup is derived from the project's flake and Makefile; complete GPU runs need to be verified on the target host.
+
+### AgentDoc
+
+Install [AgentDoc](https://github.com/stanfish06/AgentDoc) 0.2.0 or later with its Lean checker. On macOS or Linux, install Bun and elan first, then build from its checkout using its installer:
+
+```sh
+git clone https://github.com/stanfish06/AgentDoc.git
+cd AgentDoc
+scripts/install.sh
+agentdoc --version
+```
+
+Ensure the installer’s bin directory (by default ~/.local/bin) is on `PATH`. Return to the digital-twin-rs root and run `make docs`. This checks the English and Chinese documents, links, decision records, source pointers and formal claims, and the module reading budgets. The claim checker verifies Horn-clause obligations and conclusions and checks that source anchors still exist; behavioral correctness is covered by the executable checks.
 
 ## Viewer
 
@@ -78,7 +211,7 @@ make particles-check      # four views with timed frames to shots/particles-nati
 
 ```sh
 make web-embed     # build the wasm module, the packages and the example's scene
-make embed-dev     # example app on http://127.0.0.1:5173; open it with dt-browser
+make embed-dev     # example app on http://127.0.0.1:5173; open with dt-browser on Linux or a WebGPU-capable browser on macOS
 ```
 
 Pages: `/` (plain HTML fed by the page), `/react.html` (React), `/runtime.html?runtime=ws://...` (fed by a runtime).
@@ -87,10 +220,10 @@ Pages: `/` (plain HTML fed by the page), `/react.html` (React), `/runtime.html?r
 
 ```sh
 make check         # rustfmt, clippy, oxfmt, oxlint, unit tests; run before each commit
-make docs          # agentdoc: links, decision records, module routes
+make docs          # agentdoc: structure, mirrors, claims, code pointers, route budgets
 make live-check    # runtime, signals, native viewer: click, panels, overlays (live-check-web in Chromium)
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
 make embed-test    # Playwright tests of the element and React component in Chromium
 ```
 
-Screenshots and UI trees from the checks go to `shots/`.
+Screenshots and UI trees from the checks go to `shots/`. Browser automation targets require Linux Chromium/Vulkan.

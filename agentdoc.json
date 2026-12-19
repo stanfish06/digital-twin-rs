@@ -1,7 +1,8 @@
 {
   "name": "digital-twin-rs",
   "langs": [
-    "en"
+    "en",
+    "zh"
   ],
   "modules": [
     {

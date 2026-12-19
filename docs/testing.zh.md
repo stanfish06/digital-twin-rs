@@ -1,0 +1,140 @@
+# 测试规范
+
+[English](testing.md) | 简体中文
+
+所有模块都遵循本测试规范。命令均为从仓库根目录执行的 `Makefile` 目标；在 flake 开发 shell 外执行时，自动通过 `nix develop` 运行。手动配置工具链的宿主机可向 Make 传入空的 `RUN=` 参数，参见[不使用 Nix](development.zh.md#不使用-nix)。
+
+## 工作流
+
+```mermaid
+flowchart LR
+    change["修改"] --> check["make check：格式检查、clippy、单元测试"]
+    check --> render{"涉及渲染或基准测试？"}
+    render -->|"是"| bench["原生及 Chromium 查看器截图与基准测试"]
+    render -->|"否"| commit["git commit"]
+    bench --> commit
+    commit -->|"lefthook 提交前检查 .rs 文件"| hook["cargo fmt --check、clippy"]
+```
+
+## 测试层次
+
+| 层次 | 工具 | 覆盖内容 | 命令 |
+| --- | --- | --- | --- |
+| 格式与 lint | rustfmt、启用 `-D warnings` 的 clippy | 所有 crate | `make lint` |
+| 单元测试 | `cargo test` | 网格顶点绕序和体积、部件数量和确定性、实例边界（`dt-scenegen`）；cluster 对 LOD 三角形的覆盖（`bench-cluster`）；视图调度和百分位数（`g1-common`）；通过 naga 验证各 WGSL 着色器模块、法线打包、顶点焊接、场景文件往返、级联覆盖、RGBE 解析、辐照度、太阳提取（`dt-renderer`） | `make test` |
+| 集成测试 | 通过真实套接字执行 `cargo test` | 生产者写入，查看器接收文档、目录及数据批次并发送点击事件，监视器接收事件（`dt-api` 的 `tests/stream.rs`）；绑定解析、阈值、存储、事件接收器、总线钩子顺序和分发上限、规则匹配、具名状态面板解析、计数和按钮写入信号（`dt-data`）；世界空间面板位置、边缘翻转和距离缩放（`dt-ui`） | `make test` |
+| 视觉检查 | `dt-viewer` | 每个命名视角在原生和 Chromium 环境离屏渲染为 PNG | `make viewer-shots`、`make viewer-web-shots` |
+| 基准测试 | `bench-cluster`、`bench-bevy`、`g1-serve` | 各视图的 GPU 时间、帧时间和截图，覆盖原生与 Chromium | `make g1-cluster`、`make g1-looped`、`make g1-bevy`、`make g1-web-cluster`、`make g1-web-bevy`、`make g1-summary` |
+| 文档 | agentdoc | 链接、章节及决策引用、语言镜像、声明、源码指针、模块阅读路径 | `make docs` |
+
+## 视觉检查
+
+`dt-viewer` 使用 `dt-renderer` 渲染生成的工厂场景，通过查看截图判断材质和光照质量。
+
+| 执行命令 | 通过条件 |
+| --- | --- |
+| `make viewer-shots` | 每个命名视角在 `shots/native` 中生成一个 PNG |
+| `make viewer-web-shots` | 每个命名视角在 `shots/web` 中生成一个 PNG，页面无 GPU 验证错误 |
+
+通过 `ARGS` 传入查看器参数。原生示例为 `ARGS="--hdr assets/env/empty_warehouse_01.hdr"`，浏览器示例为 `ARGS="--hdr empty_warehouse_01.hdr"`。`--debug N` 可查看反照率、法线、粗糙度、AO 和阴影视图。`make env-assets` 下载测试 HDRI。`make viewer` 与 `make viewer-web` 打开交互式查看器。
+
+`make test` 使用的 naga 接受某些 Chromium 编译器拒绝的 WGSL，因此着色器修改还需使用 `make viewer-web-shots` 验证。
+
+## 实时数据检查
+
+已约定的端到端检查验证数据输入和 UI 事件输出：
+
+1. `make runtime` 使用 `crates/dt-runtime/documents/factory.json`（绑定、面板、规则）提供 API。
+2. `make signal-gen` 通过 WebSocket 流式发送电机温度（25 至 95 摄氏度）、机柜报警和门状态、传送带速度、机器人关节角度及两台 AGV 的数据（位置、速度、电量、状态和规划路径）。
+3. 查看器使用 `ARGS="--connect ws://127.0.0.1:8320/v1/stream"` 加入（原生为 `make viewer`，Chromium 为 `make viewer-web`）。以 60 和 80 摄氏度为阈值，电机分别显示绿色、琥珀色或红色；报警机柜变为琥珀色。
+4. `make events` 输出查看器发送的 `dt.part.click`、`dt.part.hover`、`dt.camera.move` 和 `dt.ui.button` 事件。点击后对应部件被选中并显示蓝色。
+5. 点击电机打开显示实时温度的面板；点击机柜打开门状态、报警状态及 Acknowledge 按钮。按钮设置 `local/cabinet/{n}/ack`：面板显示 "Yes"，Line 1 HUD 计数增加，`cabinet-ack` 绑定将机柜染成浅蓝色。点击空白处或按 Escape 关闭面板。相机移动时，面板保持在部件附近；被几何体遮挡的区域以 25% 的不透明度透出。
+6. 通道视角显示 AGV 叠加层（D27）：地面上的虚线规划路径、轨迹和脉冲圆环，跟随每台 AGV 的标签面板，报警机柜的红色轮廓，以及温度达到 85 摄氏度的电机的琥珀色轮廓。
+
+每一步都必须在原生和 Chromium 中正常工作。`make live-check` 和 `make live-check-web` 将检查脚本化：启动运行时、信号生成器和事件监视器，使用 `--pick` 和 60 个计时帧渲染 closeup 与 aisle 视图。通过条件为点击事件到达，且 `scripts/check-panels.ts` 在 `closeup-picked-ui.json` 中找到带温度的电机面板、在 `closeup-moved-ui.json` 中找到位置已改变的面板、在 `aisle-scene.json` 中找到至少 7 个场景叠加层，并在 `aisle-ui.json` 中找到已经放置的 `agv-0` 面板。`dt-viewer --shots` 在包含面板的截图旁写入 `<shot>-ui.json` UI 树（面板键、矩形和控件值），在文档包含场景配置时写入 `<shot>-scene.json`（各叠加层的点、颜色、虚线参数）。
+
+发射 HUD 检查覆盖控件及其开销。`make hud-check`（Chromium 中为 hud-check-web）提供 `documents/launch.json`，以 30 Hz 运行 `signal-gen --mode launch`，任务时钟加速 40 倍，然后按 60 fps 节奏运行 240 帧（`--frames`）并渲染 closeup。`scripts/check-hud.ts` 的通过条件为仪表、任务时钟和时间轴都有值，各图表序列至少保留 30 个点，且 `closeup-timing.json` 中的帧时间 p95 不超过 33 ms、UI 绘制时间 p95 不超过 8 ms、最大 UI 绘制时间不超过 50 ms。
+
+| 执行命令 | 通过条件 |
+| --- | --- |
+| `make live-check` | `shots/live-native` 中的 `closeup.png` 显示重新着色的电机和 HUD 面板，`closeup-picked.png` 显示蓝色选中电机及其面板，`closeup-moved.png` 中面板仍紧邻电机；`events.jsonl` 包含 `dt.part.click`；check-panels 输出面板标题、温度和矩形 |
+| `make live-check-web` | Chromium 生成同样的结果，位于 `shots/live-web` |
+| `make hud-check` | `shots/hud-native/closeup.png` 显示直播信息栏（两组仪表对、T+ 时钟、事件时间轴）、发射轨迹图表以及含带状刻度和条形图的飞行器面板；check-hud 输出控件数量、帧时间与绘制时间 |
+| `make hud-check-web` | Chromium 生成同样的结果，位于 `shots/hud-web` |
+
+运动（D31）具有独立的脚本检查。`make motion-check`（Chromium 中为 motion-check-web）提供含运动定义的 `factory.json`，以 30 Hz 运行 signal-gen（机器人关节、门状态、传送带速度），间隔约一秒渲染 aisle 和 closeup 视图。`dt-viewer --shots` 写入 `<shot>-motion.json`，包含每个运动部件的静止和当前变换以及运动读取的信号值。`scripts/check-motion.ts` 的通过条件为各随动部件保持相对于父级的静止偏移，至少 90% 的机器人关节、底座和门与对应信号的角度误差不超过 10 度，且至少 90% 的滚轮和机器人连杆在两次截图之间发生移动。
+
+| 执行命令 | 通过条件 |
+| --- | --- |
+| `make motion-check` | check-motion 输出所有检查通过；`shots/motion-native/aisle.png` 显示机器人偏离静止姿态，`closeup.png` 中机柜门绕铰链打开 |
+| `make motion-check-web` | Chromium 生成同样的结果，位于 `shots/motion-web` |
+
+### 模型与快照检查
+
+部件模型 API（D33）具有无需查看器的检查。`make model-check` 在独立端口（`MODEL_API`，默认 127.0.0.1:8321；已有服务响应时检查失败）启动运行时，生成 `MODEL_PARTS`（默认 100 000）个部件的工厂并加载 `factory.json`，以 30 Hz 运行 signal-gen，然后通过 `scripts/check-model.ts` 模拟目录客户端访问 API。通过条件为：完整数字孪生遍历恰好返回每个节点一次，容器在成员之前且与摘要匹配；每个部件均有容器、名称和类型；边界范围包含各成员的边界；`line/0` 的遍历与容器列表提供的节点及最短深度匹配，深度截断保留根及其直接成员；共享工位出现在两个容器的遍历中；抽样机器人关节至少 90% 与遍历报告的信号角度误差在 10 度以内，无独立运动的部件跟随其安装位置；已绑定的电机带颜色；网格列表与遍历一致且一个 GLB 可解析；带新分组的文档发送 `dt.model.changed`，之前启动的遍历仍可在旧代次完成，含环文档返回 422，原始文档恢复原代次。
+
+| 执行命令 | 通过条件 |
+| --- | --- |
+| `make model-check` | check-model 输出所有检查通过及遍历速度；`shots/model/model.json` 包含计数、耗时和大小，`shots/model/page.json` 包含遍历的前 50 条记录 |
+
+快照（D34）使用相同方式检查。`make snapshot-check` 在独立端口（`SNAPSHOT_API`，默认 127.0.0.1:8322）以 `--render` 启动运行时，生成 `SNAPSHOT_PARTS`（默认为 `VIEW_PARTS`）工厂，以 30 Hz 运行 signal-gen，再执行 `scripts/check-snapshot.ts`。每张主体截图与同一相机的空背景（`root: "hall", depth: 0, others: "hide"`）进行比较，差异像素即主体。通过条件为：命名视角按请求尺寸渲染且非空；从两个方向对隐藏其他部件的机器人取景，均无像素超出报告的主体矩形，在每轴至少覆盖矩形的 60%，且长轴至少填满图像的 85%，偏离中心不超过 3%；同一相机相隔一秒的两张截图不同且后一张信号纪元更晚；高亮改变静态主体像素；淡化模式下产线之外的饱和像素不超过 show 模式的四分之一；`x-dt-parts` 等于相同根及深度的遍历部件数；垂直向下的相机画出产线；已绑定电机的色相最接近模型 API 报告的绑定色；错误请求收到相应错误码。
+
+| 执行命令 | 通过条件 |
+| --- | --- |
+| `make snapshot-check` | check-snapshot 输出所有检查通过及截图时间；`shots/snapshot/robot-0.png` 和 `robot-1.png` 显示独立机器人居中并充满图像，`line-fade.png` 显示浅灰厂房内彩色的产线 0，`line-top.png` 为俯视产线 0，`motor.png` 显示绑定色电机，`closeup.png` 为带面板的近视图；`shots/snapshot/snapshot.json` 包含矩形、覆盖率和耗时 |
+
+## 嵌入检查
+
+`make embed-test` 构建元素（`make web-embed`），对 `examples/embed` 执行类型检查，使用 `factory.json` 启动运行时与信号生成器，然后在 Nix Chromium（有界面、Vulkan 上的 WebGPU）中运行 Playwright 测试。`make embed-dev` 在 http://127.0.0.1:5173 提供手动检查示例；使用 `dt-browser` 打开。
+
+| 测试 | 通过条件 |
+| --- | --- |
+| 渲染（原生页面和 React） | line HUD 的 Speed 仪表显示页面写入的值，`shots/embed/<page>.png` 显示带面板的场景 |
+| 页面写入 | 移动速度滑块、取消 Running 勾选，仪表值先变为 95 再变为 0 |
+| 点击 | 点击场景后，页面日志中出现带部件 ID 的 `dt.part.click` 事件 |
+| 应用选择 | 对电机 3 执行 `select` 和 `focusPart`，返回 `source: app` 的点击事件，并打开标题为 "Motor 3" 且包含温度的 `motor-info` 面板（`shots/embed/<page>-selected.png`） |
+| 运动 | 将 `plant/robot/0/yaw` 从 0 写入 90，使机器人 0 的第一段连杆绕底座转动 90 度（`partSphere`），在 `shots/embed/<page>-robot-0.png` 和 `-robot-90.png` 中展示 |
+| 无卡顿 | 从页面加载到环绕、缩放和移动滑块的过程中，无持续达到 500 ms 的长任务 |
+| 运行时 | 运行时页面成功连接，运行时的 line 面板显示信号值，点击事件到达页面（`shots/embed/runtime.png`） |
+
+## 基准测试
+
+G1 基准测试将绘制方案与运行时隔离，在原生和 Chromium 中测量。
+
+| 执行命令 | 通过条件 |
+| --- | --- |
+| `make g1-cluster`、`make g1-looped` | 报告和每个视角的截图保存到 `bench/results/`，且 `work_overflow` 和 `cluster_overflow` 均为 0 |
+| `make g1-bevy` | 报告和每个视角的截图保存到 `bench/results/` |
+| `make g1-web-cluster`、`make g1-web-bevy` | g1-serve 通过 POST 接收报告及每张截图 |
+
+## 测量门槛
+
+每项门槛在其对应决策正式展开前，均在参考 GPU 上分别执行原生及 Chrome 测量。4K 帧以 3840x2160 分辨率离屏渲染，GPU 时间来自时间戳查询，因此不需 4K 显示器。
+
+| 门槛 | 测量内容 | 决策依据 |
+| --- | --- | --- |
+| G1 | 生成的工厂场景，分别包含 1 万、10 万和 100 万部件，比较 Bevy 0.20 和 cluster 绘制方案原型 | D1 和 D3 |
+| G2 | 使用实例化四边形时，在 4K 下 2 ms 内每帧绘制的点数 | 是否需要计算栅格器（D8） |
+| G3 | 4K 下 2.5 ms 内每帧绘制的 splat 数 | splat 预算（D9） |
+| G4 | 包含 50 个控件和 5 千字形的 4K 仪表板的 vello_gpu 开销 | D10 |
+| G5 | OCCT 8 读取与三角剖分时间，以及 1 万与 10 万部件的峰值内存 | 转换器设计（D6） |
+| G6 | 100 万平流粒子、1024^2 浅水和 256x256x64 风场投影与渲染器同时运行 | 求解器网格尺寸（D17） |
+| G7 | 使用 arrow-ipc 和 cel 时的 wasm 包大小 | 浏览器构建是否保留两者（D12、D15） |
+
+门槛 G1 的方法及结果见[基准测试](bench-g1.zh.md)。
+
+## 环境
+
+- flake 开发 shell（`nix develop` 或通过 `.envrc` 使用 direnv）提供 Rust 工具链及 wasm-bindgen CLI。Linux 上还提供 Chromium；`make doctor` 输出工具版本及 Vulkan 设备。各平台命令见[开发指南](development.zh.md)。
+- 门槛仅以参考 GPU（RTX 3060 Laptop，6 GB）的结果为准。开发机 Radeon 780M 的测试用于比较绘制方案，尚未衡量 4K 目标。
+- 当前尚未运行 CI。提交涉及 .rs 文件时，lefthook 的提交前钩子执行 `cargo fmt --check` 和 clippy。
+- flake 为 `scripts/` 中的信号生成器、事件监视器及面板检查提供 deno。
+- `make docs` 需要 PATH 中带 Lean 检查器的 AgentDoc 0.2.0（见[开发指南](development.zh.md)）。flake 不提供它，因此 `make check` 不会运行它。声明代码块检查文档中的逻辑和字面源码锚点；以上测试验证具体实现。
+
+## 规则
+
+- 修复 bug 时应添加在修复前失败的测试。
+- 断言基于测试夹具提供的输入，表达需求、契约或领域规则的要求。照抄实现当前输出的测试无法证明任何要求。
+- 发现不稳定测试的变更应同时修复或移除该测试；重试次数保持为 0。
+- `work_overflow` 或 `cluster_overflow` 非零的基准测试无效，因为丢失了几何体。
+- 交付渲染变更时附上每个受影响视图在原生和 Chromium 环境中的查看器截图；涉及绘制方案时也附上基准测试截图。

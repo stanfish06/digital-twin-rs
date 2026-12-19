@@ -8,7 +8,7 @@ Panels drawn over the 3D view: a tree of rows, columns, grids, stacks, arcs and 
 - `src/shape.rs`: `Shape` (`Rect`, `Pill`, `Chamfer`, `Arch`, `Polygon`, `Path`), `ArchEdge`, `build_path`, `flatten_closed`, winding-number `contains`, and `R16Float` Euclidean `compute_sdf`.
 - `src/surface.rs`: `Surface`, `SurfaceMode`, `SurfacePlacement`, shared curved/perspective projection (`screen_placement`, `world_placement`, `project_uv`) and triangle-grid inverse `unproject_uv` for hit testing.
 - `src/widgets.rs`: the taffy tree built from `Node`s (intrinsic leaf sizes in `measure`), `paint` (silhouette background, clip, border, every leaf), the gauge, tape, chart, flat/parabolic timeline and SVG vector painters, `format_number`.
-- `fonts/`: Geist Regular and SemiBold and Geist Mono Medium (OFL, `fonts/OFL.txt`), compiled in so the browser build needs no font files.
+- `fonts/`: `crates/dt-ui/fonts/Geist-Regular.ttf`, `crates/dt-ui/fonts/Geist-SemiBold.ttf` and `crates/dt-ui/fonts/GeistMono-Medium.ttf` (OFL, `fonts/OFL.txt`), compiled in so the browser build needs no font files.
 
 ## Rules
 

@@ -1,5 +1,7 @@
 # CAD ingest: product structure, metadata and stable part IDs
 
+English | [简体中文](io-cad-ingest.zh.md)
+
 Tags: **V[n]** = VERIFIED, I read source n in the Sources list. **U** = UNVERIFIED, origin stated ("mem" = my memory, unchecked).
 
 ## Answer

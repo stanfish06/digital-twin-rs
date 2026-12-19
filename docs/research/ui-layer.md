@@ -1,5 +1,7 @@
 # UI layer on a wgpu 3D renderer: toolkits, text, labels, layout, charts
 
+English | [简体中文](ui-layer.zh.md)
+
 Legend: **V[n]** = read in primary source n (see Sources); **U** = not verified, origin stated; **M** = from memory. Versions, release dates, licenses and dependency ranges come from the crates.io API [1] unless another source is given. GitHub files were read at the default branch head.
 
 ## Answer
@@ -15,7 +17,7 @@ Build a thin retained UI layer owned by the framework. The scene-file UI nodes a
 | vello_gpu (was vello_hybrid) | 0.5.0 (2026-12-07) | Apache-2.0 OR MIT | CPU strips + GPU raster; wgpu ^30 or WebGL2 | Yes: `render(scene, resources, encoder, RenderTarget { view, .. })` V[8] | Yes, incl. WebGL2 V[8] | n/a |
 | Masonry / Xilem | 0.5.0 (2026-12-03) | Apache-2.0 | `imaging` 0.0.2 -> Vello, wgpu ^30 | Host-driven `RenderRoot`: events in, `redraw()` returns a paint plan and AccessKit update V[10]; `imaging_wgpu` targets application-owned textures V[11] | Not documented (U) | Retained |
 | GPUI | 0.2.2 (2025-10-22) | Apache-2.0 | own; `gpui_wgpu`, `gpui_web` exist in Zed's tree, not on crates.io V[12] | No API found (U) | gpui-kit README claims wasm32 V[12] | Hybrid |
-| iced | 0.14.0 (2025-12-07) | MIT | iced_wgpu, wgpu ^27 (master: 30) | Yes: `examples/integration` V[13] | Web listed V[13] | Elm, view rebuilt per message |
+| iced | 0.14.0 (2025-12-07) | MIT | iced_wgpu, wgpu ^27 (master: 30) | Yes: [iced examples/integration](https://github.com/iced-rs/iced/tree/master/examples/integration) V[13] | Web listed V[13] | Elm, view rebuilt per message |
 | Slint | 1.19.1 (2026-11-24) | GPL-3.0 / royalty-free with attribution, excludes embedded / commercial V[14] | FemtoVG, Skia, Vello, software | Yes: `SkiaWGPU30Renderer::render_to_texture()` behind `unstable-wgpu-30/31` V[14] | Yes V[14] | Retained |
 | Makepad | 1.0.0 (2025-05-13), repo active | MIT OR Apache-2.0 | own platform layer, no wgpu dependency V[15] | No | Yes V[15] | Retained + DSL |
 | Blitz / dioxus-native | 0.3.0-beta.6 / 0.8.0-alpha.4 (2026-11-27) | MIT OR Apache-2.0 | anyrender -> vello, vello_gpu, vello_cpu, Skia | `wgpu_texture` example: host texture inside a document V[16] | `wasm_hello` example exists; status U | Retained DOM |
@@ -23,7 +25,7 @@ Build a thin retained UI layer owned by the framework. The scene-file UI nodes a
 | Floem | 0.2.0 (2024-11-14), last push 2026-09-24 | MIT | vger, vello, Skia, tiny-skia V[17] | None found (U) | U | Retained |
 
 - egui text: skrifa + vello_cpu rasteriser since 0.34.0, harfrust shaping since 0.35.0, system fonts through fontique and colour emoji since 0.37.0 V[2]. BiDi issue #1016 and the Parley PR #5784 are still open V[5]. Its README names layout as the main cost of immediate mode V[4].
-- Vello: the README now calls the compute `vello` crate experimental and keeps it under `research/`; vello_gpu is 'intended to become the primary renderer for production GPU use', is 'slightly less mature' than vello_cpu, marks glyph caching experimental and panics on mask layers V[6][8].
+- Vello: the README now calls the compute `vello` crate experimental and keeps it under the upstream research directory; vello_gpu is 'intended to become the primary renderer for production GPU use', is 'slightly less mature' than vello_cpu, marks glyph caching experimental and panics on mask layers V[6][8].
 - GPUI outside Zed: gpui-component 0.12.0 (2026-11-30) pins `gpui-pre`, a snapshot of Zed's tree published from an account that is not a Zed owner V[1][12].
 - Slint: `.slint` markup, loadable at run time with `slint-interpreter` V[1].
 - Others: vizia 0.4.0 (Skia), tessera-ui 4.0.0 (wgpu ^30), bevy_ui 0.20.1 (taffy ^0.14, parley ^0.11).
@@ -66,7 +68,7 @@ taffy 0.16.1 (2026-11-30, MIT) implements CSS Block, Flexbox and Grid, keeps a p
 
 ## 6. HTML / webview overlay
 
-- wry 0.58.2: `build_as_child` works on macOS, Windows and Linux X11 only; `examples/wgpu.rs` puts a transparent child webview over a wgpu surface and panics on Wayland V[31].
+- wry 0.58.2: `build_as_child` works on macOS, Windows and Linux X11 only; [wry examples/wgpu.rs](https://github.com/tauri-apps/wry/blob/dev/examples/wgpu.rs) puts a transparent child webview over a wgpu surface and panics on Wayland V[31].
 - egui 0.38 `EmbeddedView` with egui_webview 0.1.0 (CEF natively, iframe on web): the view sits below a hole cut in a transparent egui surface, or above it, where popups lose shadows V[2]. gpui-fast documents the same per-platform composition V[12].
 - World-space panels need off-screen rendering: cef-rs 158.1.0 has an `osr` example, servo 0.8.0 (2026-11-07) has `OffscreenRenderingContext` V[31]. Blitz renders HTML/CSS in-process, without JS V[16].
 - Costs: a second input, focus and IME path; per-platform compositing; no depth test against the scene; CEF's size. Latency: no measurement found.
@@ -81,7 +83,7 @@ taffy 0.16.1 (2026-11-30, MIT) implements CSS Block, Flexbox and Grid, keeps a p
 
 ## 8. Reference frameworks: gpui and rune
 
-The owner named two Rust UI frameworks as references for the `dt-ui` and event work: gpui (Zed's UI framework) and rune (Anomaly). Both draw their own UI on the GPU. Neither is a dependency. This section lists what each does for events, state and testing, and what this project takes. It comes from reading their source at gpui `fatal: not a git repository (or any of the parent directories): .git` and rune `fatal: not a git repository (or any of the parent directories): .git` [36, 37].
+The owner named two Rust UI frameworks as references for the `dt-ui` and event work: gpui (Zed's UI framework) and rune (Anomaly). Both draw their own UI on the GPU. Neither is a dependency. This section lists what each does for events, state and testing, and what this project takes. It comes from reading their source [36, 37]. The Git revisions were unavailable.
 
 | Concern | gpui | rune | Taken here |
 | --- | --- | --- | --- |

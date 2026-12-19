@@ -4,6 +4,7 @@ Browser embedding of the viewer: a wasm-bindgen `Viewer` that draws a scene into
 
 ## Layout
 
+- `crates/dt-web/Cargo.toml`: cdylib for wasm and rlib for native tests, with browser dependencies gated on wasm32.
 - `src/lib.rs`: `Options` (viewer options JSON), scene file opening, signal value parsing; target-independent so it is unit tested natively.
 - `src/web.rs` (wasm32 only): the `Viewer` class and the panic hook and logger set up at module start.
 

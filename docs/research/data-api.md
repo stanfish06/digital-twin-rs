@@ -1,5 +1,7 @@
 # Data and signal API: research findings
 
+English | [简体中文](data-api.zh.md)
+
 Markers: `[Vn]` verified against primary source n in [Sources](#sources); `[U]` unverified, origin inline; `[M]` memory, unchecked; `[D]` my derivation; `[B]` measured locally (section 5). Versions carry release dates.
 
 ## Answer

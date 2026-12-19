@@ -4,14 +4,14 @@ G1 gate benchmarks: the GPU-driven cluster prototype against a Bevy baseline on 
 
 ## Layout
 
-- `g1-common/`: shared CLI flags (`BenchArgs`), the per-view frame schedule (`ViewRunner`: warmup, measure, optional capture frame) and the JSON `Report`. Bin `g1-summary` prints all reports as a Markdown table. Bin `g1-serve` serves the browser builds and collects their reports; page code reports through `g1_common::web`.
+- `g1-common/`: shared CLI flags (`BenchArgs`), the per-view frame schedule (`ViewRunner`: warmup, measure, optional capture frame) and the JSON `Report`. `bench/g1-common/Cargo.toml` defines both binaries: `bench/g1-common/src/summary.rs` prints reports as a Markdown table, and `bench/g1-common/src/serve.rs` serves browser builds and collects reports. `bench/g1-common/src/web.rs` sends reports from the page.
 - `bench-cluster/`: wgpu renderer with two draw modes that share instance selection (frustum, small-part cull, LOD pick), a visibility buffer and a full-screen shade pass. Uses WebGPU default limits unless `--native-limits`.
-  - `--draw clusters` (report `cluster`): cluster culling, one indirect draw per cluster size class (16/32/64/128 triangles), vertex pulling. Shaders `cull.wgsl`, `raster.wgsl`.
-  - `--draw looped` (report `looped`): the D3 comparator, one `draw_indexed_indirect` per mesh LOD from vertex and index buffers. Needs `INDIRECT_FIRST_INSTANCE`. Shaders `looped.wgsl`, `raster_looped.wgsl`.
-  - Shared shader code: `common.wgsl` (types), `select.wgsl` (instance selection), `shade.wgsl` (full-screen pass, lighting).
+  - `--draw clusters` (report `cluster`): cluster culling, one indirect draw per cluster size class (16/32/64/128 triangles), vertex pulling. Shaders `bench/bench-cluster/src/shaders/cull.wgsl`, `bench/bench-cluster/src/shaders/raster.wgsl`.
+  - `--draw looped` (report `looped`): the D3 comparator, one `draw_indexed_indirect` per mesh LOD from vertex and index buffers. Needs `INDIRECT_FIRST_INSTANCE`. Shaders `bench/bench-cluster/src/shaders/looped.wgsl`, `bench/bench-cluster/src/shaders/raster_looped.wgsl`.
+  - Shared shader code: `bench/bench-cluster/src/shaders/common.wgsl` (types), `bench/bench-cluster/src/shaders/select.wgsl` (instance selection), `bench/bench-cluster/src/shaders/shade.wgsl` (full-screen pass, lighting).
 - `bench-bevy/`: stock Bevy 0.20.1 on the same scene (Z-up rotated to Y-up), 16 shared `StandardMaterial`s, one directional light without shadows, MSAA and tonemapping off. `--occlusion` adds Bevy's depth prepass and two-phase occlusion culling. GPU times come from `RenderDiagnosticsPlugin` spans; `total` sums the top-level spans.
-- `web/`: `index.html` loads a browser build; `probe.html` reports the WebGPU adapter.
-- Reports go to `bench/results/<bench>-<parts>.json` (`<bench>-web-<parts>.json` for browser runs); screenshots to `bench/results/<bench>-<parts>/<view>.png`. Both are git-ignored.
+- `bench/web/index.html` loads a browser build; `bench/web/probe.html` reports the WebGPU adapter.
+- Reports go to `bench/results/<bench>-<parts>.json` (`<bench>-web-<parts>.json` for browser runs); screenshots to `bench/results/<bench>-<parts>/<view>.png`. The generated reports and screenshots are gitignored; `bench/results/.gitkeep` retains the directory.
 
 ## Run
 

@@ -1,5 +1,7 @@
 # Renderer shading
 
+English | [简体中文](renderer-shading.zh.md)
+
 Sources behind records D19 to D22 in `design.md`.
 
 ## Materials and BRDF (D19)

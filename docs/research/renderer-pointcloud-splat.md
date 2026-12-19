@@ -1,5 +1,7 @@
 # Point clouds and Gaussian splats alongside meshes in one wgpu renderer
 
+English | [简体中文](renderer-pointcloud-splat.zh.md)
+
 Tags: `[n]` = VERIFIED, I read source n (see Sources); `[U]` = UNVERIFIED, reason given. Paper claims are from arXiv abstracts unless full text is cited. Crate versions and dates are from the crates.io API [5]. WASM notes marked "static" mean I read the dependency list; I compiled nothing.
 
 ## Answer

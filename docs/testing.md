@@ -1,6 +1,8 @@
 # Testing
 
-The testing standard for every module. Commands are `Makefile` targets run from the repo root. Outside the flake dev shell they run through `nix develop`.
+English | [简体中文](testing.zh.md)
+
+The testing standard for every module. Commands are `Makefile` targets run from the repo root. Outside the flake dev shell they run through `nix develop`. On a manually configured host, pass the empty `RUN=` override to Make as described in [Without Nix](development.md#without-nix).
 
 ## Workflow
 
@@ -23,7 +25,7 @@ flowchart LR
 | Integration | `cargo test` over a real socket | Producer writes, viewer receives the document, catalog and batches and sends a click, monitor receives it (`dt-api` `tests/stream.rs`); binding resolution, thresholds, store, event sinks, bus hook order and dispatch cap, rule matching, panel resolution with named states, counts and button-written signals (`dt-data`); world panel placement, edge flip and distance scale (`dt-ui`) | `make test` |
 | Visual | `dt-viewer` | Every named view rendered offscreen to PNG, natively and in Chromium | `make viewer-shots`, `make viewer-web-shots` |
 | Benchmarks | `bench-cluster`, `bench-bevy`, `g1-serve` | GPU and frame time per view, screenshots, native and Chromium | `make g1-cluster`, `make g1-looped`, `make g1-bevy`, `make g1-web-cluster`, `make g1-web-bevy`, `make g1-summary` |
-| Docs | agentdoc | Links, section and decision references, module routes | `make docs` |
+| Docs | agentdoc | Links, section and decision references, language mirrors, claims, code pointers, module routes | `make docs` |
 
 ## Visual checks
 
@@ -68,6 +70,8 @@ Motion (D31) has its own scripted check. `make motion-check` (and `motion-check-
 | `make motion-check` | `check-motion` prints all checks ok; `shots/motion-native/aisle.png` shows robots off their rest pose and `closeup.png` cabinets with open doors swung out on their hinges |
 | `make motion-check-web` | The same in `shots/motion-web` from Chromium |
 
+### Model and snapshot checks
+
 The part model API (D33) has a check without a viewer. `make model-check` starts the runtime on its own port (`MODEL_API`, default 127.0.0.1:8321, and it fails if something already answers there) with a `MODEL_PARTS` (default 100 000) factory and `factory.json`, runs `signal-gen` at 30 Hz, and runs `scripts/check-model.ts` against the API the way a catalog client would. It passes when a walk of the whole twin lists every node once with containers first and matches the summary; every part has a container, a name and a type; extents hold their members' extents; the `line/0` walk matches the nodes and shortest depths the containers lists give, and a depth cut keeps the root and its direct members; a shared station appears in the walks of both its containers; at least 90% of sampled robot joints are within 10 degrees of the signal the walk reports and parts without motion follow their mount; bound motors carry a color; the mesh list matches the walk and one GLB parses; and a document with a new group sends `dt.model.changed` while a walk started before it finishes on its old generation, a cycle gets 422, and the original document restores the original generation.
 
 | Run | Passes when |
@@ -96,7 +100,7 @@ Snapshots (D34) are checked the same way. `make snapshot-check` starts the runti
 
 ## Benchmark runs
 
-No runtime binary exists yet, so there are no end-to-end flows. The G1 benchmarks measure the draw scheme natively and in Chromium.
+The G1 benchmarks isolate the draw scheme from the runtime and measure it natively and in Chromium.
 
 | Run | Passes when |
 | --- | --- |
@@ -122,11 +126,11 @@ Gate G1 method and results: `bench-g1.md`.
 
 ## Environment
 
-- The flake dev shell (`nix develop`, or direnv through `.envrc`) provides the Rust toolchain, the `wasm-bindgen` CLI and Chromium. `make doctor` prints their versions and the Vulkan device.
+- The flake dev shell (`nix develop`, or direnv through `.envrc`) provides the Rust toolchain and the `wasm-bindgen` CLI. On Linux it also provides Chromium; `make doctor` prints tool versions and the Vulkan device. See [development setup](development.md) for platform-specific commands.
 - Gates count only on the reference GPU (RTX 3060 Laptop, 6 GB). Runs on the development machine's Radeon 780M compare draw schemes but do not test the 4K target.
 - No CI runs yet. lefthook's pre-commit hook runs `cargo fmt --check` and clippy when a commit touches `.rs` files.
 - The flake provides deno for `scripts/` (signal generator, event monitor, panel check).
-- `make docs` needs `agentdoc` on `PATH`. The flake does not provide it, so `make check` does not run it.
+- `make docs` needs AgentDoc 0.2.0 with its Lean checker on `PATH` (see [development setup](development.md)). The flake does not provide it, so `make check` does not run it. Claim fences check the documented theory and literal source anchors. The tests above exercise the implementation.
 
 ## Rules
 
