@@ -1,8 +1,10 @@
 # Design decisions
 
+English | [简体中文](design.zh.md)
+
 Each record states the context, the decision, the alternatives considered and the consequences. `architecture.md` shows how the pieces fit together, and `testing.md` (Measurement gates) lists the gates that can reverse a record. To change a decision, edit its record and say what replaced what. `agentdoc index` rebuilds the table below from the records.
 
-Version numbers, measurements and source links are in `research/`. Nothing in this document has been measured on target hardware unless it says so.
+Version numbers, measurements and source links are in `research/`. Nothing in this document has been measured on target hardware unless it says so. Claim fences encode the implemented subset of each decision, with literal pointers to source. Decisions without a fence can still describe planned work.
 
 | ID | Decision | Instead of |
 | --- | --- | --- |
@@ -62,6 +64,18 @@ Consequences: this project builds materials, lighting, asset loading and the bac
 
 Sources: [research/renderer-core.md](research/renderer-core.md).
 
+```claim
+fun renderer_backend() -> api
+decision D1
+  infer renderer_backend(wgpu)
+  forbid renderer_backend(bevy)
+  infer benchmark_comparator(bevy)
+  at bench/bench-bevy/Cargo.toml "bevy ="
+  at bench/bench-bevy/src/main.rs "fn main"
+  at bench/g1-common/src/lib.rs "pub struct ViewRunner"
+  at crates/dt-renderer/Cargo.toml "wgpu.workspace = true"
+```
+
 ## D2. One render path on WebGPU core, no WebGL2
 
 Context:
@@ -80,6 +94,15 @@ Consequences: users in those gaps get no browser view.
 
 Sources: [research/renderer-core.md](research/renderer-core.md).
 
+```claim
+fun device_limits() -> policy
+decision D2
+  infer device_limits(webgpu_default)
+  forbid renderer_backend(webgl2)
+  at crates/dt-viewer/src/stage.rs "required_features: wgpu::Features::empty()"
+  at crates/dt-viewer/src/stage.rs "required_limits: wgpu::Limits::default()"
+```
+
 ## D3. Cluster vertex pulling and a visibility buffer
 
 Context:
@@ -89,7 +112,7 @@ Context:
 - A visibility buffer gives picking, selection masks and edge lines from the same two u32 per pixel, and shades each pixel once.
 - The research found per-cluster culling running in a browser (nanite-webgpu) but no shipped wgpu project using this draw scheme.
 
-Decision: cut meshes into fixed-size clusters, pull vertices in the vertex shader, issue one indirect draw per pipeline bucket, and write a visibility buffer that a full-screen pass shades.
+Decision: cut meshes into fixed-size clusters, pull vertices in the vertex shader, issue one indirect draw per cluster size class (16, 32, 64 or 128 triangles), and write a visibility buffer that a full-screen pass shades.
 
 Alternatives:
 
@@ -98,6 +121,25 @@ Alternatives:
 Consequences: short clusters pad with degenerate triangles, MSAA is unavailable, and materials must shade from IDs. Reverse if the G1 prototype costs more than looped indirect draws at the target part count. G1 results are in `bench-g1.md` (Findings).
 
 Sources: [research/renderer-core.md](research/renderer-core.md).
+
+```claim
+fun mesh_draw_scheme() -> scheme
+decision D3
+  infer mesh_draw_scheme(cluster_vertex_pulling)
+  infer mesh_geometry_ids(visibility_buffer)
+  require mesh_geometry_ids(visibility_buffer) => device_limits(webgpu_default)
+  forbid mesh_draw_scheme(per_mesh_indirect)
+  infer benchmark_comparator(looped_indirect)
+  at bench/bench-cluster/Cargo.toml
+  at bench/bench-cluster/src/main.rs "fn main"
+  at bench/bench-cluster/src/render.rs "pub enum DrawMode"
+  at bench/bench-cluster/src/prep.rs "pub fn build"
+  at crates/dt-renderer/src/scene.rs "MAX_CLUSTER_TRIS: usize = 128"
+  at crates/dt-renderer/src/shaders/cull.wgsl "array<u32, 4>(16u, 32u, 64u, 128u)"
+  at crates/dt-renderer/src/shaders/raster.wgsl "fn cluster_corner"
+  at crates/dt-renderer/src/renderer.rs "pass.draw_indirect"
+  at crates/dt-renderer/src/shaders/shade.wgsl "fn ray_bary"
+```
 
 ## D4. The wgpu version follows the slowest UI dependency
 
@@ -113,6 +155,14 @@ Consequences: the renderer trails the latest wgpu release until the UI crates mo
 
 Sources: [research/ui-layer.md](research/ui-layer.md).
 
+```claim
+fun wgpu_major() -> version
+decision D4
+  infer wgpu_major(30)
+  at Cargo.toml "wgpu = \"30.0.2\""
+  at crates/dt-ui/Cargo.toml "vello ="
+```
+
 ## D5. Dense scene tables, no ECS
 
 Context: per-instance state has to mirror into GPU storage buffers by range.
@@ -126,6 +176,15 @@ Alternatives:
 Consequences: users cannot attach arbitrary components. They extend through the traits in `architecture.md` (Extension points). Reverse if user-defined per-node data and systems become a requirement.
 
 Sources: [research/data-api.md](research/data-api.md).
+
+```claim
+fun instance_storage() -> layout
+decision D5
+  infer instance_storage(dense_table)
+  forbid instance_storage(ecs)
+  at crates/dt-data/src/state.rs "pub states: Vec<InstanceState>"
+  at crates/dt-renderer/src/scene.rs "pub fn to_bytes"
+```
 
 ## D6. Offline converter, packs at runtime
 
@@ -223,6 +282,16 @@ Consequences: widgets, focus, IME and accessibility that a toolkit would supply.
 
 Sources: [research/ui-layer.md](research/ui-layer.md).
 
+```claim
+fun ui_backend(operation) -> library
+decision D10
+  infer ui_backend(layout, taffy)
+  infer ui_backend(text, parley)
+  infer ui_backend(paint, vello)
+  at crates/dt-ui/Cargo.toml
+  at crates/dt-ui/src/lib.rs "fn paint_panel"
+```
+
 ## D11. The scene file is the control-plane document
 
 Context: three inputs describe a scene: the file on disk, `GET /v1/scene` and the Rust builder.
@@ -253,17 +322,27 @@ Consequences: a custom protocol needs client libraries. MQTT topics and a JSON R
 
 Sources: [research/data-api.md](research/data-api.md).
 
+```claim
+fun transport(plane) -> protocol
+decision D12
+  infer transport(control, rest_json)
+  infer transport(data, websocket)
+  infer batch_encoding(arrow_ipc)
+  at crates/dt-api/src/server.rs "pub fn router"
+  at crates/dt-api/src/wire.rs "arrow_ipc::writer::StreamWriter"
+```
+
 ## D13. Adapters run only in the native runtime
 
 Context: OPC UA, MQTT and Modbus need raw TCP sockets, which browsers do not provide.
 
-Decision: protocol adapters run only in the native runtime. The browser build is a client of a runtime.
+Decision: protocol adapters run only in the native runtime. The browser can be a client of a runtime. D30 adds direct data input from the host page.
 
 Alternatives:
 
 - Adapters in the browser build: not possible without raw TCP sockets.
 
-Consequences: the browser build needs a runtime behind it. Open: whether it must also run from static hosting with the host page pushing signals (`architecture.md` Open questions).
+Consequences: the browser needs a native runtime for protocol adapter access. A static host can feed its own signals through the embedding API in D30. Protocol adapters are planned.
 
 Sources: [research/data-api.md](research/data-api.md).
 
@@ -286,6 +365,16 @@ Consequences: a chart or recorder has to subscribe to a signal before any histor
 
 Sources: [research/data-api.md](research/data-api.md).
 
+```claim
+fun signal_storage() -> policy
+decision D14
+  infer signal_storage(latest_value)
+  infer signal_dirty_list(deduplicated)
+  infer older_sample_policy(ignore)
+  at crates/dt-data/src/signal.rs "s.time_ns < self.time_ns[i]"
+  at crates/dt-data/src/signal.rs "self.dirty.push(s.id)"
+```
+
 ## D15. Bindings as columnar kernels
 
 Context:
@@ -293,16 +382,26 @@ Context:
 - A local benchmark of one expression on one machine: a threshold kernel costs 0.6 ns per element, fasteval 27 ns, cel 0.16 333 ns and Rhai 1.27 434 ns per evaluation. An interpreter handles about 3k evaluations per millisecond.
 - AWS IoT TwinMaker, Azure 3D Scenes Studio, Grafana and ThingsBoard all bind as source reference, mapping table and target, with rules shared across elements.
 
-Decision: bindings are declarative mappings compiled to columnar kernels. A CEL expression defines a derived signal and runs once per source change.
+Decision: bindings are declarative mappings compiled to columnar kernels. A CEL expression defines a derived signal and runs once per source change. The current implementation resolves bindings into pairs indexed by signal, compiles color maps at resolve time and applies them to dirty signals. Grouping by mapping and target and CEL-derived signals remain planned.
 
 Alternatives:
 
 - An interpreter per bound element (fasteval, cel, Rhai): 27 to 434 ns per evaluation against 0.6 ns per element for a kernel.
 - evalexpr: AGPL-3.0-only, excluded.
 
-Consequences: a new mapping kind is a new kernel through the `Mapping` trait. Gate G7 decides whether the browser build keeps cel.
+Consequences: a new mapping kind currently extends the `Mapping` enum and its evaluator. Gate G7 decides whether the browser build keeps cel.
 
 Sources: [research/data-api.md](research/data-api.md).
+
+```claim
+decision D15
+  infer binding_input(dirty_signals)
+  infer binding_output(instance_state)
+  require binding_input(dirty_signals) => signal_dirty_list(deduplicated)
+  forbid binding_output(runtime_write)
+  at crates/dt-data/src/binding.rs "by_signal: Vec<Vec<(u16, u32)>>"
+  at crates/dt-data/src/binding.rs "pub fn apply"
+```
 
 ## D16. Event bus, write-back off by default
 
@@ -320,6 +419,15 @@ Alternatives:
 Consequences: a signal outside the allow list cannot be written, and a command needs a subscription on the signal it writes.
 
 Sources: [research/data-api.md](research/data-api.md).
+
+```claim
+decision D16
+  infer event_delivery(bounded_queue)
+  infer event_overflow(drop_oldest)
+  forbid action_write_scope(runtime)
+  at crates/dt-data/src/event.rs "self.dropped += 1"
+  at crates/dt-viewer/src/twin.rs "self.store.write(&[sample])"
+```
 
 ## D17. Simulation as fields and fixed-step solvers
 
@@ -340,6 +448,16 @@ Alternatives:
 Consequences: the main risk is that a wind field driven by live signals reads as a prediction. Every field carries provenance and unit, shown wherever it is displayed. Results that must be accurate come from an imported file or an external solver through the `Solver` trait. Gate G6 sets the solver grid sizes.
 
 Sources: [research/sim-physics.md](research/sim-physics.md).
+
+```claim
+decision D17
+  infer solver_step(fixed_dt)
+  infer solver_frame_steps(capped)
+  infer particle_solver(gpu)
+  at crates/dt-sim/src/scheduler.rs "while self.accumulator >= dt && steps < self.max_substeps"
+  at crates/dt-sim/src/particles.rs "impl Solver for ParticleSolver"
+  at crates/dt-sim/src/shaders/advect.wgsl
+```
 
 ## D18. One wasm32 thread plus workers
 
@@ -375,6 +493,14 @@ Consequences: materials cost no texture memory and render the same at any distan
 
 Sources: [research/renderer-shading.md](research/renderer-shading.md).
 
+```claim
+decision D19
+  infer material_coordinates(object_space)
+  infer material_parameters(procedural)
+  at crates/dt-renderer/src/material.rs "pub struct Material"
+  at crates/dt-renderer/src/shaders/pattern.wgsl "fn eval_pattern"
+```
+
 ## D20. Cascaded shadow maps from the cluster cull path
 
 Context:
@@ -395,6 +521,15 @@ Consequences: four extra cull and depth passes per frame, not yet measured on th
 
 Sources: [research/renderer-shading.md](research/renderer-shading.md).
 
+```claim
+decision D20
+  infer shadow_cull(cluster)
+  infer shadow_cascades(4)
+  require shadow_cull(cluster) => mesh_draw_scheme(cluster_vertex_pulling)
+  at crates/dt-renderer/src/shadow.rs "CASCADES: usize = 4"
+  at crates/dt-renderer/src/renderer.rs "self.cull(encoder, &self.shadow, k + 1)"
+```
+
 ## D21. Image-based lighting with the sun extracted from the environment
 
 Context:
@@ -414,6 +549,14 @@ Consequences: any `.hdr` file lights the scene at load. One environment lights t
 
 Sources: [research/renderer-shading.md](research/renderer-shading.md).
 
+```claim
+decision D21
+  infer lighting(environment_map)
+  infer lighting(analytic_sun)
+  at crates/dt-renderer/src/env.rs "pub fn extract_sun"
+  at crates/dt-renderer/src/env.rs "pub fn bake"
+```
+
 ## D22. Khronos PBR Neutral tone mapping
 
 Context: digital twins show brand and safety colors (RAL yellow, signal red) and status colors from bindings. A tone mapper that shifts hue or desaturates mid-tones changes those colors.
@@ -429,6 +572,13 @@ Consequences: colors match their legends under normal exposure. Highlights desat
 
 Sources: [research/renderer-shading.md](research/renderer-shading.md).
 
+```claim
+fun tone_mapper() -> algorithm
+decision D22
+  infer tone_mapper(pbr_neutral)
+  at crates/dt-renderer/src/shaders/post.wgsl "fn pbr_neutral"
+```
+
 ## D23. One event bus with Rust hooks and document rules
 
 Context: the twin mixes realistic parts with virtual panels and HUDs. A click on a part has to do something local (select it, open a panel) and something remote (tell external systems). Panels show external signals and also values other components produce, such as an operator's acknowledgement. The behavior has to be set by Rust code in an app and by the runtime's document, natively and in the browser alike.
@@ -443,6 +593,16 @@ Consequences: one place sees every event, in order, for both local behavior and 
 
 Sources: [research/ui-layer.md](research/ui-layer.md) (section 8).
 
+```claim
+fun action_write_scope() -> scope
+decision D23
+  infer action_write_scope(viewer)
+  infer event_hooks(dispatch_before_send)
+  require event_hooks(dispatch_before_send) => event_delivery(bounded_queue)
+  at crates/dt-data/src/event.rs "while done.len() < MAX_DISPATCH"
+  at crates/dt-viewer/src/twin.rs "self.bus.dispatch(&mut self.world)"
+```
+
 ## D24. World panels as camera-facing textures that fade behind geometry
 
 Context: a panel opened on a part has to stay readable from any camera angle, stay attached to the part when the camera moves, and still show that the part is behind something.
@@ -455,6 +615,15 @@ Alternatives:
 - Always on top: hides which part is in front of which.
 
 Consequences: panels stay readable and attached; text is sampled from a texture painted at device pixel scale, so it stays sharp while the panel is at full size. A panel behind a pillar shows through at 25%. Panels are not lit and cast no shadows.
+
+```claim
+decision D24
+  infer world_panel_occlusion(fade)
+  infer panel_hit_priority(hud_first)
+  at crates/dt-ui/src/lib.rs "OCCLUDED_ALPHA: f32 = 0.25"
+  at crates/dt-ui/src/lib.rs "pub fn hit"
+  at crates/dt-renderer/src/shaders/overlay.wgsl "fn fs_overlay"
+```
 
 ## D25. Per-signal history rings for charts and trails
 
@@ -469,6 +638,16 @@ Alternatives:
 
 Consequences: memory grows with tracked signals only (about 58 KB per signal at full capacity). History starts at connection; older data needs the runtime's history endpoint, which does not exist yet. Charts use the producer's clock, so a viewer with a skewed clock still draws the newest sample at the right edge.
 
+```claim
+fun history_storage() -> policy
+decision D25
+  infer history_storage(tracked_rings)
+  infer history_capacity(default, 3600)
+  require history_storage(tracked_rings) => signal_storage(latest_value)
+  at crates/dt-data/src/signal.rs "DEFAULT_CAPACITY: usize = 3600"
+  at crates/dt-viewer/src/twin.rs "fn history_patterns"
+```
+
 ## D26. Declarative widget tree laid out with taffy
 
 Context: a SpaceX-style webcast bar or an FSD-style status column needs gauges, tapes, charts and timelines arranged in rows, columns and grids. The label and value rows of D10 could not express that, and app code should not be needed to build a HUD.
@@ -481,6 +660,14 @@ Alternatives:
 - Rendering HTML in a webview: not available natively, and the panel texture path (D24) would need a second renderer.
 
 Consequences: documents describe complete HUDs; `launch.json` and `factory.json` are the examples. Text-measured leaves keep layout deterministic across native and browser, since only the embedded fonts are used. A panel repaints in full when any value in it changes.
+
+```claim
+decision D26
+  infer panel_content(widget_tree)
+  require panel_content(widget_tree) => ui_backend(layout, taffy)
+  at crates/dt-data/src/ui.rs "pub enum Node"
+  at crates/dt-ui/src/widgets.rs "fn container_style"
+```
 
 ## D27. Scene overlays as GPU ribbons and outlines from bindings
 
@@ -495,6 +682,16 @@ Alternatives:
 
 Consequences: paths and outlines are depth-tested and get bloom like lit geometry. Geometry is rebuilt every frame on the CPU (632 points in the factory document); paths past 65536 vertices are dropped whole. Outlines need the visibility buffer, so they follow the renderer's culling.
 
+```claim
+decision D27
+  infer scene_marks(gpu_ribbons)
+  infer outline_input(visibility_buffer)
+  require outline_input(visibility_buffer) => mesh_geometry_ids(visibility_buffer)
+  at crates/dt-renderer/src/renderer.rs "pub fn set_paths"
+  at crates/dt-renderer/src/shaders/outline.wgsl
+  at crates/dt-data/src/binding.rs "Target::Outline =>"
+```
+
 ## D28. Panel effects: glow, backdrop blur, gradients, springs, fade
 
 Context: HUD panels over a moving scene need contrast without hiding it, and values that jump at 30 Hz are hard to read.
@@ -508,6 +705,14 @@ Alternatives:
 
 Consequences: effects cost GPU time per panel (the blur reads the existing mip chain; glow takes 24 taps). Screenshots tick the UI by 10 s first, so springs and fades are settled in shots.
 
+```claim
+decision D28
+  infer panel_animation(springs_and_fade)
+  infer backdrop_source(bloom_mips)
+  at crates/dt-ui/src/lib.rs "pub fn tick"
+  at crates/dt-renderer/src/shaders/post.wgsl "fn fs_downsample"
+```
+
 ## D29. Liquid glass as a panel material
 
 Context: the owner asked for the liquid-glass look (github.com/bilalgursen/liquid-glass) on panels: frosted glass whose rim bends what is behind it, with a tint, a rim light and a shadow. Panels are textures over a 3D frame (D24), not DOM elements, so the reference's React components and page snapshot do not apply.
@@ -520,6 +725,14 @@ Alternatives:
 - A full port of the reference engine (32-tap frost, reflections of neighbouring glass, droplets, cohesion): costs too much per pixel at panel sizes, and panels have no presses or neighbours to react to.
 
 Consequences: glass costs one to three blurred reads of nine taps per panel pixel plus the shadow's SDF, inside the overlay pass. The frost reads half-resolution levels, so a sharp lens (`frost` 0) looks slightly soft. Text colours stay the theme's; a light tint needs dark text in the theme.
+
+```claim
+decision D29
+  infer glass_composition(renderer_overlay)
+  require glass_composition(renderer_overlay) => backdrop_source(bloom_mips)
+  at crates/dt-data/src/ui.rs "pub fn resolved(&self) -> GlassLook"
+  at crates/dt-renderer/src/shaders/overlay.wgsl "fn liquid_glass"
+```
 
 ## D30. Embed the viewer as a custom element over a page-driven wasm Viewer
 
@@ -535,6 +748,21 @@ Alternatives:
 
 Consequences: one wasm module (8.5 MB, 2.3 MB gzipped) serves every twin on a page; each element has its own device and scene. A twin with no runtime, no animation and no input renders no frames. Selection from the app can target a part out of view; `focus` turns the camera to it, since world pop-ups only draw where their anchor is on screen. Events and values cross as JSON each frame, which is negligible next to the frame itself.
 
+```claim
+fun frame_driver(target) -> implementation
+decision D30
+  infer frame_driver(native, stage)
+  infer frame_driver(browser, stage)
+  infer frame_driver(?target, stage) and device_limits(webgpu_default) => common_frame_path(?target)
+  infer browser_input(page_or_runtime)
+  infer browser_idle_frame(skip)
+  require frame_driver(browser, stage) => device_limits(webgpu_default)
+  at crates/dt-viewer/src/stage.rs "pub fn wants_frame"
+  at crates/dt-web/src/web.rs "if !self.stage.wants_frame()"
+  at packages/web/src/element.ts "this.#queue.splice(0)"
+  at packages/react/src/index.tsx "createElement(\"digital-twin\""
+```
+
 ## D31. Declarative part motion over the instance buffer
 
 Context: the owner wants every part to be able to move: constant motion, rotation, oscillation, and motion driven by external signals, with realistic examples (rollers at belt speed, robot joints, cabinet doors). Scale was explicitly deferred. The renderer culls on the GPU from each instance's transform, so rewriting an instance's transform moves it, its shadow and its pick.
@@ -547,6 +775,15 @@ Alternatives:
 - A GPU motion pass that evaluates steps in a compute shader: scales to millions of moving parts, but signals, smoothing and integration live on the CPU, and the owner deferred scale.
 
 Consequences: the twin keeps rest and current transforms for every instance (96 bytes each) and re-evaluates every moving part and its descendants each frame on the CPU; the factory document moves about 7,000 of 20,000 parts at a web frame p50 of 15 ms. A document with motions renders every frame. Mesh-specific geometry still matters: a door turns about its hinge because its mesh origin is on the hinge edge, and a robot joint because each link's origin is on its joint axis. Scene bounds are not updated, so a part that moves far outside the scene's bounds may lose shadows.
+
+```claim
+decision D31
+  infer pose_order(parent_first)
+  infer motion_output(instance_transform)
+  require motion_output(instance_transform) => instance_storage(dense_table)
+  at crates/dt-data/src/motion.rs "world[p] * rest[p].inverse() * rest[i]"
+  at crates/dt-viewer/src/twin.rs "renderer.set_instances(queue, first, &run)"
+```
 
 ## D32. Complex panel geometry via silhouette SDFs, curved widgets and procedural 3D surface grids
 
@@ -565,6 +802,15 @@ Alternatives:
 
 Consequences: backdrop blur, liquid glass refraction/bevels/shadows and hit tests conform to any 2D silhouette, and `launch.json` runs at 13.1 ms frame p50 / 2.0 ms UI paint p50 natively (14.5 ms / 2.0 ms in Chromium). Very sharp concave corners on wide panels are slightly smoothed by the 128 px SDF cap. World-space 3D surfaces fade to `OCCLUDED_ALPHA` per pixel behind scene geometry rather than writing depth.
 
+```claim
+decision D32
+  infer arbitrary_silhouette(sdf)
+  infer curved_panel_hit(inverse_projection)
+  at crates/dt-ui/src/shape.rs "MAX_SDF_DIM: f32 = 128.0"
+  at crates/dt-ui/src/surface.rs "pub fn unproject_uv"
+  at crates/dt-renderer/src/shaders/overlay.wgsl "fn vs_overlay"
+```
+
 ## D33. Part model as a containment graph walked in one topological order
 
 Context: external catalogs and semantic databases need every part and group of the twin once, with names, properties and relations, and they need subsystem queries: an object and everything below it, cut at a depth when the twin is large (issue #2). The only stored relation was `Instance::parent`, the mount tree that motion uses (D31). A station belongs to its line and to a floor zone, and two subsystems can share a part, so one parent per node cannot express membership. How large twins get is open, so a page must cost about the same at any size, and the server should not hold memory per walking client.
@@ -575,7 +821,7 @@ Decision: the runtime serves a part model whose nodes are parts (key `part/<Part
 - **Graph.** `dt_data::Graph` stores members and containers as compressed sparse rows plus one topological order (Kahn's algorithm, groups first) and each node's rank in it. A walk of the whole twin is a slice of that order, so a page costs O(limit). A subsystem walk is a breadth-first search from the root with a visited bitset and an optional depth limit, sorted by rank; the hub keeps the last 8 subsystem walks so later pages skip the search. Every record lists the keys of its containers, so a client that stores incoming edges gets each edge once, and in walk order it has seen every container before its members.
 - **Cursors and generations.** A page's `next` cursor carries the generation, root, depth, offset, page size and fields, so it alone fetches the next page; `limit` or `fields` sent with it replace its own. The server keeps no walk state. A generation is an FNV-1a hash of the model and the document's groups. Each graph is immutable. A document that changes the groups makes a new graph current, publishes `dt.model.changed`, and keeps up to 8 earlier graphs while their walks fetch pages at least every 10 minutes; a cursor to a dropped graph gets 410.
 - **Fields.** Each record always carries what costs a lookup: key, kind, name, containers, member count, properties and the box around the node and everything below it at rest; for parts also PartId, family, `{n}`, mesh, mount and the part's own box. `fields=` adds `rest`, `pose`, `state` and `signals`, which need the bindings and motions evaluated. Meshes come separately: a list with counts, and one mesh as binary glTF.
-- **Live values.** The runtime resolves the document's bindings and motions against the model as a viewer does (`dt_data::Live`), on its own copy of the signals those read, and evaluates them when a request asks for live fields. Selection and `local/` values stay in each viewer and are not reported.
+- **Live values.** The runtime resolves the document's bindings and motions against the model as a viewer does (`dt_data::Live`), on its own copy of the signals those read, and evaluates them when a request asks for live fields. Selection and “local/” values stay in each viewer and are not reported.
 - **Encoding.** JSON in snake_case. Arrow pages wait until a measurement shows JSON is the limit.
 
 Alternatives:
@@ -585,6 +831,22 @@ Alternatives:
 - Offset paging over a mutable graph: a group change between pages shifts offsets, so nodes are skipped or repeated. Pinning the cursor to its generation keeps a walk consistent.
 
 Consequences: on the development machine (Apple M1 Pro, release build), `make model-check` on a 100 000-part factory (1482 groups, 102 836 edges) walks all 101 482 nodes in 224 ms at 5000 nodes a page: 21 pages, 10 ms median per page, 39.5 MB of JSON, about 390 bytes a node. The `line/0` subsystem (2532 nodes) takes 6 ms. Pages of one walk come from one graph, but live values are read when each page is served, not at one instant; each page reports the signal store's `epoch`. Integrated motions such as belt rollers run on the runtime's clock, so their angles differ from a viewer's. D34 renders image snapshots of a node or subsystem.
+
+```claim
+fun model_relationship() -> kind
+fun model_walk_order() -> order
+decision D33
+  infer model_relationship(containment_dag)
+  infer model_walk_order(topological)
+  infer cursor_consistency(generation)
+  infer model_relationship(containment_dag) and model_walk_order(topological) and cursor_consistency(generation) => retained_graph_pages(stable_membership)
+  infer model_live_pose(shared_motion)
+  require model_live_pose(shared_motion) => pose_order(parent_first)
+  forbid model_relationship(single_parent_tree)
+  at crates/dt-data/src/model.rs "g.order = g.topological()?"
+  at crates/dt-api/src/model_api.rs "inner.graph(c.generation, now)"
+  at crates/dt-api/tests/model.rs "fn model_walks_live_fields_meshes_and_generations"
+```
 
 ## D34. Snapshots rendered by the runtime on a GPU thread
 
@@ -605,4 +867,20 @@ Alternatives:
 - A viewer process per request (`dt-viewer --shots`): a process start, device and scene upload per image, against 10 to 30 ms per shot in a warm thread.
 - Transparent ghosting of the other parts: needs a sorted transparent pass in the renderer; fade gives the subject contrast without one.
 
-Consequences: on the development machine (Apple M1 Pro, release build), `make snapshot-check` at 1280 x 720 renders at a median of 17 ms a shot (max 28 ms) on the 20 000-part factory and 27 ms (max 33 ms) on 100 000 parts; the renderer is ready 70 to 150 ms after the model. A runtime with `--render` needs a GPU and links `dt-viewer`, `dt-renderer`, `dt-ui` and wgpu; without the flag `/v1/snapshots` answers 503 `NO_RENDERER`. Shots show the runtime's state: selection and `local/` values stay in each viewer, and integrated motions run on the runtime's clock (D33). The subject rectangle bounds mesh boxes, not silhouettes; on a robot the drawn pixels span about 90% of it on each axis.
+Consequences: on the development machine (Apple M1 Pro, release build), `make snapshot-check` at 1280 x 720 renders at a median of 17 ms a shot (max 28 ms) on the 20 000-part factory and 27 ms (max 33 ms) on 100 000 parts; the renderer is ready 70 to 150 ms after the model. A runtime with `--render` needs a GPU and links `dt-viewer`, `dt-renderer`, `dt-ui` and wgpu; without the flag `/v1/snapshots` answers 503 `NO_RENDERER`. Shots show the runtime's state: selection and values with the “local/” prefix stay in each viewer, and integrated motions run on the runtime's clock (D33). The subject rectangle bounds mesh boxes, not silhouettes; on a robot the drawn pixels span about 90% of it on each axis.
+
+```claim
+fun snapshot_owner() -> process
+decision D34
+  infer snapshot_owner(runtime)
+  infer snapshot_subject(model_walk)
+  infer snapshot_subject(model_walk) and model_relationship(containment_dag) => snapshot_membership(shared_model)
+  infer snapshot_queue_capacity(8)
+  require snapshot_subject(model_walk) => model_relationship(containment_dag)
+  require snapshot_subject(model_walk) => model_walk_order(topological)
+  require snapshot_subject(model_walk) => snapshot_owner(runtime)
+  at crates/dt-runtime/src/main.rs "render::spawn(hub.clone(), p, queue)"
+  at crates/dt-runtime/src/render.rs "queue.jobs.recv_timeout(IDLE_SYNC)"
+  at crates/dt-api/src/snapshot.rs "models.parts_under(&root, depth)"
+  at crates/dt-api/src/snapshot.rs "const QUEUE: usize = 8"
+```

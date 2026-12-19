@@ -1,5 +1,7 @@
 # bench-g1 - Gate G1: cluster draw prototype and Bevy baseline
 
+English | [简体中文](bench-g1.zh.md)
+
 Gate G1 decides records D1 (custom wgpu renderer instead of Bevy) and D3 (cluster vertex pulling with a visibility buffer) in `design.md`.
 
 ## Method

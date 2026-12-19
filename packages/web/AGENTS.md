@@ -4,6 +4,7 @@ The `<digital-twin>` custom element (`@digital-twin-rs/web`): loads the `dt-web`
 
 ## Layout
 
+- `packages/web/package.json` and `packages/web/tsconfig.json`: package exports, build and generated declaration settings.
 - `src/element.ts`: `DigitalTwinElement`: attributes, lifecycle (start, restart on `scene`/`runtime`/`wasm`/`hdr` changes, stop), the call queue before ready, the frame loop, input forwarding and the methods (`load`, `write`, `emit`, `select`, `focusPart`, `goTo`, `on`, `panels`, `partId`, `partSphere`, `parts`, `camera`, `views`, `connected`).
 - `src/schema.ts`: effect Schemas for what the wasm module returns (`TwinEvent`, `Camera`, views, parts, part spheres) and the `TwinDocument` and `Signals` input types.
 - `src/index.ts`: exports and registers the element.

@@ -1,6 +1,8 @@
 # Plan
 
-How the work splits into tracks and the order in which the tracks deliver. `architecture.md` (Workspace) defines the crates named here, and `testing.md` (Measurement gates) defines the gates.
+English | [简体中文](plan.zh.md)
+
+The original roadmap splits work into tracks and specifies their delivery order. Crate names and milestones below describe the intended end state; the implemented workspace is listed in [architecture](architecture.md). `architecture.md` (Workspace) defines the crates named here, and `testing.md` (Measurement gates) defines the gates.
 
 ## Parallel work
 

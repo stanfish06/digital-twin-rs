@@ -1,5 +1,7 @@
 # Simulation module ("simple physics"): wind, water, rigid bodies
 
+English | [简体中文](sim-physics.zh.md)
+
 **Answer.** Build the module around a field abstraction and a fixed-step solver scheduler, not a physics engine. Version 1: rapier3d 0.36 on CPU for tagged rigid bodies; four in-house wgpu compute solvers (particle advection, procedural plus mass-consistent wind around voxelized obstacles, virtual-pipes shallow water, optional stable-fluids smoke up to 128^3); imported results through vtkio and zarrs, with vdb-rs and FMI co-simulation on native only. Exclude 3D free-surface liquids, lattice Boltzmann, soft bodies and GPU rigid bodies. Main risk: a field that looks like CFD is read as CFD, and pressure to make it accurate turns a small module into a solver product.
 
 Notation: [Vn] = VERIFIED, I read source n. [Vn*] = verified from excerpts of that page returned by a search tool, not the full page. [U] = UNVERIFIED, origin stated. [D] = my arithmetic from verified numbers. Crate versions, dates and licenses: crates.io API [V23]. Releases: GitHub API.

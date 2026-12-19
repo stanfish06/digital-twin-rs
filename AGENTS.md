@@ -9,6 +9,7 @@ Read a module's `AGENTS.md` before editing in it.
 - `bench/`: G1 gate benchmarks (Rust, wgpu, Bevy, wasm32).
 - `crates/dt-scenegen/`: deterministic factory scene generator for tests and benchmarks (Rust).
 - `crates/dt-renderer/`: GPU-driven renderer library: cluster culling, visibility buffer, PBR materials, shadows (Rust, wgpu, WGSL, wasm32).
+- `crates/dt-sim/`: fixed-step GPU particle simulation and field probes (Rust, wgpu, WGSL, wasm32).
 - `crates/dt-viewer/`: development viewer and screenshot tool for `dt-renderer`, native and browser (Rust, wgpu, winit, wasm32).
 - `crates/dt-data/`: signal catalog and store, bindings to instance state, UI events (Rust, wasm32).
 - `crates/dt-api/`: wire protocol, WebSocket client for native and browser, REST and WebSocket server (Rust, axum, tokio, Arrow IPC, wasm32).
@@ -21,7 +22,7 @@ Read a module's `AGENTS.md` before editing in it.
 
 ## Tasks
 
-Run tasks through the `Makefile` from the repo root: `make help` lists the targets. Run `make check` before each commit. `make docs` checks the docs with agentdoc.
+Run tasks through the `Makefile` from the repo root: `make help` lists the targets. Run `make check` before each commit. `make docs` checks structure, Chinese mirrors, formal claims and code pointers with agentdoc.
 
 Project skills are in `.agents/skills/`; prefer them over global skills.
 

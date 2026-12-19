@@ -1,0 +1,229 @@
+# 开发指南
+
+[English](development.md) | 简体中文
+
+如何配置工具链、运行查看器、运行时和 Web 嵌入示例，以及执行检查。`make help` 列出所有构建目标。[测试规范](testing.zh.md) 说明每项检查的验证内容。
+
+## 工具链
+
+Nix flake 通过 `rust-toolchain.toml` 固定 Rust 及其 wasm32 目标版本，同时提供版本匹配的 wasm-bindgen CLI、Deno、GNU Make 和 lefthook。使用 Nix 时，在宿主机安装启用 flakes 的 [Nix](https://nixos.org/download/)、Git、[Node.js](https://nodejs.org/) 和 [pnpm](https://pnpm.io/installation)。Vite 要求 Node 20.19.x 或 Node 20 的更高版本，或者 Node 22.12.0 及以上版本；当前检查使用 Node 26.5.0 和 pnpm 12.28.0。Makefile 也支持通过 `RUN=` 参数使用手动配置的工具链（见[不使用 Nix](#不使用-nix)）。Make 目标会自动进入 flake shell；也可以显式进入该 shell 执行单条命令，或使用 direnv。
+
+| 宿主系统 | 原生 GPU 后端 | 浏览器工作流 |
+| --- | --- | --- |
+| Linux x86_64 | Vulkan | 通过 `dt-browser` 使用 Chromium，支持自动化 GPU 和嵌入检查 |
+| macOS Apple silicon | Metal | 构建 Web 包，用支持 WebGPU 的浏览器打开 Vite 示例 |
+| Windows | 原生环境尚未配置 | 可以在 WSL2 中尝试 Linux 工具链，GPU 检查需要单独验证 |
+
+在两个受支持的宿主系统上，均可克隆仓库并进入开发环境：
+
+```sh
+git clone git@github.com:stanfish06/digital-twin-rs.git
+cd digital-twin-rs
+nix develop
+lefthook install
+make help
+```
+
+### Linux (x86_64)
+
+在宿主机安装支持 Vulkan 的 GPU 驱动。带窗口的 Chromium 和查看器检查需要 X11 或 Wayland 桌面。flake 提供 Vulkan loader、验证层、`vulkaninfo`、窗口系统库及 `dt-browser`。在 NixOS 上，如果 AMD ICD 安装在已配置的路径，shell 会自动选择 RADV。
+
+```sh
+make doctor
+make check
+make viewer
+```
+
+运行 `make viewer-web` 启动 wasm 查看器，或通过 `make embed-dev` 启动嵌入示例，并在另一个 flake shell 中执行 `dt-browser http://127.0.0.1:5173`。修改图形代码时，执行[测试规范](testing.zh.md)中的原生和浏览器检查。
+
+### macOS (Apple silicon)
+
+进入 flake 前先通过 `xcode-select --install` 安装 Xcode Command Line Tools。`aarch64-darwin` shell 支持构建原生与 wasm crate；wgpu 在原生环境使用 Metal。通过以下命令检查工具链并验证原生构建：
+
+```sh
+rustc --version
+cargo --version
+wasm-bindgen --version
+make check
+make viewer
+make viewer-shots
+make snapshot-check
+```
+
+`make doctor` 还会探测 Chromium 和 Vulkan，而 macOS shell 不提供这两项工具。在此平台使用上面的版本检查命令。`make embed-dev` 构建并启动 Web 示例；用支持 WebGPU 的浏览器打开 http://127.0.0.1:5173。项目中的 `dt-browser`、自动化浏览器截图和 `make embed-test` 针对 Linux Chromium/Vulkan 配置。
+
+### Windows
+
+当前 flake 仅导出 Linux x86_64 和 Apple silicon 的 shell，Makefile 使用 POSIX 命令与脚本。项目尚未提供原生 Windows 构建流程或经过验证的 Windows GPU 测试环境。
+
+在 x86_64 Windows 宿主机开发时，可先[安装 WSL2](https://learn.microsoft.com/windows/wsl/install) 和 Linux 发行版，再在该发行版中安装 Git、Node 和 pnpm，选择 Nix 或手动配置。在 Linux 文件系统中克隆仓库，按上述 Linux 流程执行 Rust 和 TypeScript 检查。WSL2 的 Vulkan 与 WebGPU 行为取决于宿主驱动及 WSL 图形栈；项目尚未在该环境验证原生和浏览器 GPU 检查。请在受支持的 Linux 或 macOS 宿主机完成这些检查。
+
+### 不使用 Nix
+
+机器无法使用 Nix 时，直接安装相同的工具链与平台库：
+
+- Git、GNU Make、[Rustup](https://rustup.rs/)、C/C++ 编译器和 pkg-config。
+- Node.js、pnpm、[Deno](https://deno.com/) 和 jq。
+- Linux 需要宿主机 Vulkan GPU 驱动与 loader、X11/Wayland 运行时库、Wayland 和 xkbcommon 开发头文件；浏览器和 GPU 检查还需要 Chromium 与 Vulkan 工具。
+- macOS 需要 Xcode Command Line Tools（Metal 和系统 SDK）。GNU Make、pkg-config 和 jq 可通过 Homebrew 安装。
+
+例如，Debian/Ubuntu 的 Linux 系统依赖包为：
+
+```sh
+sudo apt update
+sudo apt install git build-essential pkg-config jq \
+  libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+  libvulkan1 vulkan-tools vulkan-validationlayers
+```
+
+安装宿主 GPU 对应的 Vulkan ICD（例如 AMD/Intel 使用 Mesa Vulkan 驱动，NVIDIA 使用厂商驱动），并通过发行版安装 Chromium。在 Linux 上确认 `vulkaninfo --summary` 能识别硬件 GPU。在 macOS 上使用 Homebrew 时：
+
+```sh
+xcode-select --install
+brew install git make pkg-config jq
+```
+
+如果 Homebrew 的 GNU Make 命名为 `gmake`，请将以下命令中的 `make` 替换为 gmake。
+
+从仓库根目录执行命令时，Rustup 选择 `rust-toolchain.toml` 中固定的 Rust 版本、组件及 wasm 目标。安装与工作空间 Cargo manifest 和锁文件中版本完全一致的 wasm-bindgen CLI（当前为 0.2.130）：
+
+```sh
+rustup show
+rustc --version
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+wasm-bindgen --version
+node --version
+pnpm --version
+deno --version
+```
+
+向 Make 传入空的 `RUN` 参数，使构建命令直接调用 PATH 中的工具。本指南中的其他目标也可使用该参数：
+
+```sh
+make RUN= check
+make RUN= viewer
+make RUN= web-embed
+make RUN= embed-dev
+make docs
+```
+
+现有 lefthook 配置通过 Nix 执行 Rust 检查。使用手动配置时，在提交前以空的 `RUN=` 参数运行 `make check`。按下文说明单独安装 AgentDoc。
+
+在 Linux 上执行自动化浏览器测试时，`g1-serve` 会启动名为 dt-browser 的命令，并通过 `DT_BROWSER_PROFILE` 传入独立浏览器配置。在 PATH 中创建名为 dt-browser 的可执行脚本，使用与 flake.nix 一致的参数。如果发行版的 Chromium 可执行文件名称不同，请替换 chromium：
+
+```sh
+mkdir -p ~/.local/bin
+cat > ~/.local/bin/dt-browser <<'BROWSER'
+#!/bin/sh
+profile="${DT_BROWSER_PROFILE:-$PWD/target/browser-profile}"
+mkdir -p "$profile"
+exec chromium \
+  --user-data-dir="$profile" \
+  --no-first-run --no-default-browser-check \
+  --enable-unsafe-webgpu --ignore-gpu-blocklist \
+  --enable-features=Vulkan --use-angle=vulkan \
+  --ozone-platform-hint=auto "$@"
+BROWSER
+chmod +x ~/.local/bin/dt-browser
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+使用相同 Make 目标验证原生查看器和浏览器流程。Playwright 配置支持通过 `DT_CHROMIUM` 指定 Chromium 可执行文件路径：
+
+```sh
+make RUN= viewer-web-shots
+DT_CHROMIUM="$(command -v chromium)" make RUN= embed-test
+```
+
+上述浏览器自动化目标使用 Linux Vulkan 参数。macOS 手动环境可构建 wasm 包，并用支持 WebGPU 的浏览器运行 Vite 示例。手动环境配置依据项目的 flake 和 Makefile 编写，完整 GPU 检查需要在目标宿主机验证。
+
+### AgentDoc
+
+安装带 Lean 检查器的 [AgentDoc](https://github.com/stanfish06/AgentDoc) 0.2.0 或更高版本。在 macOS 或 Linux 上先安装 Bun 和 elan，再从 AgentDoc 仓库执行安装脚本：
+
+```sh
+git clone https://github.com/stanfish06/AgentDoc.git
+cd AgentDoc
+scripts/install.sh
+agentdoc --version
+```
+
+确保安装脚本使用的 bin 目录（默认 ~/.local/bin）位于 `PATH` 中。回到 digital-twin-rs 根目录运行 `make docs`，检查中英文文档、链接、决策记录、源码指针、形式化声明和模块阅读预算。声明检查器验证 Horn 子句中的义务和结论，并检查源码锚点是否仍然存在；可执行测试负责验证程序行为。
+
+## 查看器
+
+`dt-viewer` 使用 `dt-renderer` 渲染 `crates/dt-scenegen` 生成的工厂场景。
+
+```sh
+make viewer                 # 打开窗口；1 至 5 切换视角，d 调试视图，l 阴影，[ ] 曝光
+make viewer-shots           # 各命名视角截图保存到 shots/native
+make viewer-web             # 在 Chromium 中打开同一查看器
+make env-assets             # 可选 HDR 环境；之后使用 ARGS="--hdr assets/env/brick_factory_01.hdr"
+```
+
+## 运行时与实时数据
+
+`dt-runtime` 提供文档（绑定、面板、规则、场景叠加层），并通过 WebSocket 转发信号与事件。
+
+```sh
+make runtime                                     # 在 ws://127.0.0.1:8320/v1/stream 提供 factory.json
+make signal-gen                                  # 合成工厂信号
+make viewer ARGS="--connect ws://127.0.0.1:8320/v1/stream"
+make events                                      # 查看器发出的 UI 事件
+```
+
+将 runtime 的 `DOCUMENT=crates/dt-runtime/documents/launch.json` 与 signal-gen 的 `ARGS="--mode launch"` 配合使用，即可运行发射任务 HUD。
+
+`make runtime` 还提供 `VIEW_PARTS` 工厂的部件模型，即默认查看器所绘制的场景（D33）：
+
+```sh
+curl -s http://127.0.0.1:8320/v1/model                                       # 总数、根组、代次
+curl -s 'http://127.0.0.1:8320/v1/model/nodes?limit=1000'                    # 整个数字孪生遍历的第一页
+curl -s 'http://127.0.0.1:8320/v1/model/nodes?root=line/0&depth=1'           # 一条产线及其工位
+curl -s 'http://127.0.0.1:8320/v1/model/nodes?root=line/0/robot/0&fields=pose,signals'
+curl -s http://127.0.0.1:8320/v1/model/meshes                                # 网格及数量；导出其中一个 GLB：
+curl -so mesh.glb http://127.0.0.1:8320/v1/model/meshes/bolt_m10x30
+make model-check                                                              # 脚本化检查和遍历速度
+```
+
+`make runtime RENDER=1` 还能使用 GPU 渲染该工厂的 PNG 快照（D34）。响应头包含所用相机 (`x-dt-camera`)、主体像素矩形 (`x-dt-subject`) 以及信号纪元 (`x-dt-epoch`)：
+
+```sh
+curl -s http://127.0.0.1:8320/v1/snapshots                                   # 状态和命名视角
+curl -so closeup.png -X POST -d '{"view": "closeup", "overlays": true}' http://127.0.0.1:8320/v1/snapshots
+curl -so robot.png -D - -X POST -d '{"root": "line/0/robot/0", "others": "hide", "fit": {"yaw": 150, "pitch": 20}}' http://127.0.0.1:8320/v1/snapshots
+curl -so line.png -X POST -d '{"root": "line/0", "others": "fade", "width": 1920, "height": 1080}' http://127.0.0.1:8320/v1/snapshots
+make snapshot-check                                                           # 脚本化检查和截图耗时
+```
+
+## 粒子模拟
+
+`documents/particles.json` 运行 `dt-sim` 的工厂气流和热羽流求解器（D17）：65,536 个粒子绕过设备，探针向 HUD 仪表和图表提供数据。
+
+```sh
+make particles-viewer     # 运行 runtime、signal-gen --mode particles 和原生查看器
+make particles-check      # 四个视角的计时帧，输出到 shots/particles-native
+```
+
+## Web 嵌入
+
+`packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。
+
+```sh
+make web-embed     # 构建 wasm 模块、包和示例场景
+make embed-dev     # 示例应用 http://127.0.0.1:5173
+```
+
+Linux 上通过 dt-browser 打开，macOS 使用支持 WebGPU 的浏览器。页面包括 `/`（页面提供数据的原生 HTML）、`/react.html`（React）、`/runtime.html?runtime=ws://...`（由运行时提供数据）。
+
+## 检查
+
+```sh
+make check         # rustfmt、clippy、oxfmt、oxlint、单元测试；每次提交前执行
+make docs          # agentdoc：结构、语言镜像、声明、源码指针、阅读预算
+make live-check    # 运行时、信号、原生查看器：点击、面板、叠加层（浏览器版 live-check-web）
+make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
+make embed-test    # 元素和 React 组件在 Chromium 中的 Playwright 测试
+```
+
+检查生成的截图和 UI 树保存在 `shots/`。浏览器自动化检查需要 Linux Chromium/Vulkan。

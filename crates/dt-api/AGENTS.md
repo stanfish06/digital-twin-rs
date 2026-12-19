@@ -18,7 +18,7 @@ The data-plane protocol and both ends of it: wire types, Arrow IPC signal batche
 - A connection starts with `hello` (role, signal filter, event patterns, maximum rate). Viewers get the document (bindings, panels, rules) first; catalog additions always precede batches that use their ids.
 - The server conflates signals per connection to its rate and fans events out through one bounded `Sink` per connection.
 - No authentication yet: the runtime listens on 127.0.0.1 by default. The `hello` token in `docs/architecture.md` (API) is still to do.
-- The client must build for wasm32; keep tokio and axum behind the `server` feature.
+- The client must build for wasm32; keep tokio and axum behind the `server` feature in `crates/dt-api/Cargo.toml`.
 - `PUT /v1/document` returns 422 when the document's groups do not fit the model; the document then stays as it was. A change to the graph publishes `dt.model.changed`.
 - dt-api renders nothing: the render thread lives in `dt-runtime`, which owns the GPU, and takes `Job`s from `ShotQueue`. Keep wgpu and the viewer crates out of dt-api.
 - Errors of the model routes are `{"error": {"code", "message"}}` (`ApiError`). Walk pages are built in `spawn_blocking`. Take the model lock before the signal lock, never the other way.

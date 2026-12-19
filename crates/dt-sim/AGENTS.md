@@ -13,7 +13,7 @@ Field-based simulation module: fixed-step solver scheduler, obstacle signed-dist
 
 ## Rules
 
-- No dependency on `dt-renderer`, `dt-ui` or `dt-data` (`docs/plan.md` (Parallel work)). The viewer wires `dt-data` signals into `StepCtx`, steps `ParticleSolver` and hands its GPU particle buffer to `dt-renderer`.
+- `crates/dt-sim/Cargo.toml` pins the workspace GPU and math dependencies. No dependency on `dt-renderer`, `dt-ui` or `dt-data` (`docs/plan.md` (Parallel work)). The viewer wires `dt-data` signals into `StepCtx`, steps `ParticleSolver` and hands its GPU particle buffer to `dt-renderer`.
 - Builds for `wasm32`: no threads, no filesystem I/O, no tokio.
 - Use only WebGPU core features and default limits (D2): pack SDF normals and distance into a storage buffer (`array<vec4<f32>>`) rather than a filterable 3D float texture. Parenthesize bitwise/multiply expressions for Chromium Tint.
 - Every `FieldDesc` carries explicit `provenance` and `unit` (D17).

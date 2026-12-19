@@ -1,6 +1,6 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events) and records D14 to D16, D23, D25 to D27 and D31 to D33 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events) and records D14 to D16, D23, D25, D26, D31 and D33 in `docs/design.md`.
 
 ## Layout
 
@@ -11,11 +11,11 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/motion.rs`: `MotionSpec` (the document's `motions` entries: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31.
 - `src/sim.rs`: `SimSpec`, `ParamValue` (constant or signal binding), `SimParamsSpec`, `EmitterSpec`, `ProbeSpec`, `ParticleStyleSpec` (the document's `sim` entries, which `dt-viewer`'s `SimManager` runs).
 - `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (the document's `groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).
-- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, theme, groups), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26, D32), `PanelStyle` with `shape: Option<ShapeSpec>`, `SceneSpec` and `LineSpec` (D27), `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
+- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, theme, groups), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26), `PanelStyle` with `shape: Option<ShapeSpec>`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
 
 ## Rules
 
-- No dependency on the renderer, UI or simulation crates (`docs/plan.md` (Parallel work)). The viewer converts `InstanceState` to `dt_renderer::InstanceStyle`; the flag bits match.
+- `crates/dt-data/Cargo.toml` depends only on math, serialization and time crates. No dependency on the renderer, UI or simulation crates. The viewer converts `InstanceState` to `dt_renderer::InstanceStyle`; the flag bits match.
 - Builds for wasm32: no threads, no I/O, no tokio.
 - Binding templates: `{n}` is the part's position among the selected parts, `{part}` its PartId. Bindings never write signals (D16).
 - Values are f64 for now; booleans are 0 and 1.

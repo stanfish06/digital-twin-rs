@@ -1,6 +1,6 @@
 # crates/dt-runtime
 
-The runtime binary. It serves the `dt-api` server with a document from a file and, with `--parts`, the part model of the generated factory; with `--render` it also renders PNG snapshots of that factory on a GPU thread. Viewers join with `dt-viewer --connect`. Read `docs/architecture.md` (Processes, API), records D33 and D34 in `docs/design.md` and `docs/testing.md` (Live data checks).
+The runtime binary. It serves the `dt-api` server with a document from a file and, with `--parts`, the part model of the generated factory; with `--render` it also renders PNG snapshots of that factory on a GPU thread. Viewers join with `dt-viewer --connect`. Read `docs/architecture.md` (Processes, API), records D33 and D34 in `docs/design.md` and `docs/testing.md` (Model and snapshot checks).
 
 ## Layout
 
@@ -16,5 +16,6 @@ The runtime binary. It serves the `dt-api` server with a document from a file an
 
 - `make runtime` starts it on 127.0.0.1:8320 with `documents/factory.json` (`DOCUMENT=...` for another) and the model of the `VIEW_PARTS` factory. `--parts`, `--seed` and `--variety` must match the viewers' so part ids and `{n}` agree.
 - `make model-check` runs `scripts/check-model.ts` against a `MODEL_PARTS` factory; `make snapshot-check` runs `scripts/check-snapshot.ts` against a `--render` runtime with a `SNAPSHOT_PARTS` factory. `make runtime RENDER=1` adds `--render`.
+- `crates/dt-runtime/Cargo.toml` enables the API server feature and links the native renderer and viewer.
 - The render thread is the only GPU user in this process and renders one shot at a time; the API handlers never block on it, they await its reply. It reads the scene once at start, before the scene's meshes move into the model.
 - A window in this process comes later; the viewer stays the interactive client on both targets.
