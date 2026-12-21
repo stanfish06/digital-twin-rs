@@ -2954,6 +2954,7 @@ dependencies = [
  "bytemuck",
  "glam 0.33.12",
  "log",
+ "material-colors",
  "parley 0.14.0",
  "serde",
  "serde_json",
@@ -4402,6 +4403,17 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "material-colors"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57a5bf6a9d1cf6319a36cebc589b9a681a6b1c699e162f27c020877783579cc7"
+dependencies = [
+ "ahash",
+ "indexmap",
+ "serde",
+]
 
 [[package]]
 name = "matrixmultiply"

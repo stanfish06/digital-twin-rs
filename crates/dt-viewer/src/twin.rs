@@ -266,10 +266,9 @@ impl World {
         let Some(spec) = self.document.panels.iter().find(|p| p.id == panel) else {
             return;
         };
-        let Some(Node::Button { actions, .. }) = spec.node_at(&path) else {
+        let Some((_, actions)) = spec.pressed(&path) else {
             return;
         };
-        let actions = actions.clone();
         let subject = self.event_part(e);
         for a in &actions {
             self.run(a, subject, None);
@@ -771,7 +770,7 @@ impl Twin {
             let nodes: Vec<Node> = spec.nodes().cloned().collect();
             let body = ctx.nodes(&nodes, &[], s.as_ref());
             let content = dt_ui::Content {
-                look: present::look(&spec.style.over(&w.document.theme), spec.place == Place::World),
+                look: present::look(&spec.style.layered(&w.document.theme), spec.place == Place::World),
                 title: expand_title(&spec.title, s.as_ref()),
                 body,
                 surface: spec.surface.as_ref().map(present::surface),
@@ -847,10 +846,8 @@ impl Twin {
             .panels
             .iter()
             .find(|p| p.id == key)
-            .and_then(|p| match p.node_at(path) {
-                Some(Node::Button { button, .. }) => Some(button.clone()),
-                _ => None,
-            });
+            .and_then(|p| p.pressed(path))
+            .map(|(label, _)| label);
         self.bus.emit(
             "dt.ui.button",
             serde_json::json!({

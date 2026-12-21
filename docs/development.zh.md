@@ -50,7 +50,7 @@ make viewer-shots
 make snapshot-check
 ```
 
-`make doctor` 还会探测 Chromium 和 Vulkan，而 macOS shell 不提供这两项工具。在此平台使用上面的版本检查命令。`make embed-dev` 构建并启动 Web 示例；用支持 WebGPU 的浏览器打开 http://127.0.0.1:5173。项目中的 `dt-browser`、自动化浏览器截图和 `make embed-test` 针对 Linux Chromium/Vulkan 配置。
+`make doctor` 还会探测 Chromium 和 Vulkan，而 macOS shell 不提供这两项工具；其中的 `dt-browser` 以 Metal 打开已安装的 Google Chrome，或 `DT_CHROMIUM` 指定的可执行文件。在此平台使用上面的版本检查命令。`make embed-dev` 构建并启动 Web 示例；用支持 WebGPU 的浏览器打开 http://127.0.0.1:5173。`make styles-check-web` 等自动化浏览器截图通过 `dt-browser` 运行；`make embed-test` 针对 Linux Chromium/Vulkan 配置。
 
 ### Windows
 
@@ -223,7 +223,9 @@ make check         # rustfmt、clippy、oxfmt、oxlint、单元测试；每次�
 make docs          # agentdoc：结构、语言镜像、声明、源码指针、阅读预算
 make live-check    # 运行时、信号、原生查看器：点击、面板、叠加层（浏览器版 live-check-web）
 make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
+make styles-check  # 面板外观：颜色、对比度、抖动单元与预算（浏览器版 styles-check-web）
+make styles-page   # 重新渲染 docs/design-panel-styles.html 的面板图像
 make embed-test    # 元素和 React 组件在 Chromium 中的 Playwright 测试
 ```
 
-检查生成的截图和 UI 树保存在 `shots/`。浏览器自动化检查需要 Linux Chromium/Vulkan。
+检查生成的截图和 UI 树保存在 `shots/`。浏览器检查在 Linux 上需要 Chromium/Vulkan，在 macOS 上需要 Google Chrome；`make embed-test` 需要 Linux。

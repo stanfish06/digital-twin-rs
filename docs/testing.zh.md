@@ -62,6 +62,8 @@ flowchart LR
 | `make hud-check` | `shots/hud-native/closeup.png` 显示直播信息栏（两组仪表对、T+ 时钟、事件时间轴）、发射轨迹图表以及含带状刻度和条形图的飞行器面板；check-hud 输出控件数量、帧时间与绘制时间 |
 | `make hud-check-web` | Chromium 生成同样的结果，位于 `shots/hud-web` |
 
+面板外观（D36）有像素检查。`make styles-check-web`（原生为 `styles-check`）用工厂信号提供 `documents/styles.json`，点击一台电机，并将 closeup 和 aisle 渲染到 `shots/styles-web`。`scripts/check-styles.ts` 的通过条件为：两个 Material 表面都是单一不透明颜色，在两个视图中相同，标题对比度不低于 4.5；抖动面板的内边距由完整单元组成，并随其后的场景变化；渐变面板含有渐变；拉丝仪器面板带水平纹理，喷漆面板带纹理，两者标题与面板每种颜色的对比度不低于 4.5；帧时间 p95 不超过 33 ms，UI 绘制时间 p95 不超过 16 ms。悬停、按下和打开动画通过 `make styles-viewer-web` 手动检查。
+
 运动（D31）具有独立的脚本检查。`make motion-check`（Chromium 中为 motion-check-web）提供含运动定义的 `factory.json`，以 30 Hz 运行 signal-gen（机器人关节、门状态、传送带速度），间隔约一秒渲染 aisle 和 closeup 视图。`dt-viewer --shots` 写入 `<shot>-motion.json`，包含每个运动部件的静止和当前变换以及运动读取的信号值。`scripts/check-motion.ts` 的通过条件为各随动部件保持相对于父级的静止偏移，至少 90% 的机器人关节、底座和门与对应信号的角度误差不超过 10 度，且至少 90% 的滚轮和机器人连杆在两次截图之间发生移动。
 
 | 执行命令 | 通过条件 |

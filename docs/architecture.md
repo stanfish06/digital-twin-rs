@@ -308,6 +308,7 @@ section "UI"
   depends D28
   depends D29
   depends D32
+  depends D36
   conclude panel_content(widget_tree)
   conclude ui_backend(paint, vello)
   conclude world_panel_occlusion(fade)
@@ -315,6 +316,7 @@ section "UI"
   conclude panel_animation(springs_and_fade)
   conclude glass_composition(renderer_overlay)
   conclude curved_panel_hit(inverse_projection)
+  conclude panel_look(preset)
 ```
 
 `dt-ui` keeps a retained tree of UI nodes. The scene file and the Rust builder both produce that tree.
@@ -334,7 +336,7 @@ flowchart TD
 ```
 
 - **Layout and paint.** A bound value that keeps a node the same size triggers a repaint of that node and no layout. The painter draws rectangles, paths, glyph runs and images through vello into any texture view, so one tree targets the screen or a world-space panel. A panel texture is redrawn only when its subtree is dirty.
-- **Built so far.** A panel's `body` is a tree of rows, columns, grids, stacks, parabolic arcs and widgets (readout, gauge, tape, bar, chart, flat or parabolic timeline, vector, status, field, button, text, divider), declared in the document's `panels` with a `theme`, per-panel `style` (including `shape`: rect, pill, chamfer, parabolic arch, polygon or SVG path) and optional 3D curved/perspective `surface` (`bend`, `curve_y`, `pitch`, `yaw`, or `world_size`), resolved from the signal store and history by `dt_data::Resolver` (D25, D26, D32). `dt-ui` lays the tree out with taffy, shapes text with parley (Geist, Geist Mono), paints each changed panel with vello into its own texture (plus a cached `R16Float` silhouette SDF for non-rect blurred/glass shapes), and places world panels next to an anchor point (or as 3D world surfaces) and HUD panels at one of nine docks (D24, D32). Springs, fade-in, glow, backdrop blur and gradients come from the style (D28); `style.glass` makes the background liquid glass (D29). The renderer draws panels in `encode_overlays`. The document's `scene` adds paths, trails and markers drawn by the renderer (D27).
+- **Built so far.** A panel's `body` is a tree of rows, columns, grids, stacks, parabolic arcs and widgets (readout, gauge, tape, bar, chart, flat or parabolic timeline, vector, status, field, button, choice, text, divider), declared in the document's `panels` with a `theme`, per-panel `style` (including `shape`: rect, pill, chamfer, parabolic arch, polygon or SVG path) and optional 3D curved/perspective `surface` (`bend`, `curve_y`, `pitch`, `yaw`, or `world_size`), resolved from the signal store and history by `dt_data::Resolver` (D25, D26, D32). `dt-ui` lays the tree out with taffy, shapes text with parley (Geist, Geist Mono), paints each changed panel with vello into its own texture (plus a cached `R16Float` silhouette SDF for non-rect blurred/glass shapes), and places world panels next to an anchor point (or as 3D world surfaces) and HUD panels at one of nine docks (D24, D32). Springs, fade-in, glow, backdrop blur and gradients come from the style (D28); `style.glass` makes the background liquid glass (D29). `style.preset` names a look (`material`, `dither`, `gradient`, `device`) that supplies defaults, `dither` and `ramp` can be set on their own, and `documents/styles.json` compares the looks (D36). The renderer draws panels in `encode_overlays`. The document's `scene` adds paths, trails and markers drawn by the renderer (D27).
 - **Widgets.** Container (flex, grid), scroll, text, value readout, gauge, bar, time-series chart, table, image, button, toggle, slider, select. Charts reduce history to one min and max per pixel column.
 - **Labels.** Labels are a renderer pass: instanced glyph quads from a coverage atlas at device pixel size, anchored to nodes, depth-tested or always on top. A screen-space grid drops overlapping labels by priority.
 - **Input.** Hit order is screen UI, then world-space panels (pointer mapped to panel coordinates), then the scene pick. A click on a panel button emits `dt.ui.button`.
