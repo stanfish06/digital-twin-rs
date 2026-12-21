@@ -102,7 +102,7 @@ impl World {
         };
         self.states.mark_all();
         // Preserve integrated motion state across HUD-only document reloads.
-        if document.motions != self.document.motions {
+        if document.motions != self.document.motions || document.physics != self.document.physics {
             self.load_motions(&document);
         }
         self.open = document
@@ -154,7 +154,9 @@ impl World {
             self.poses[i] = self.rest[i];
             self.stale.push(i);
         }
-        self.motions = match Motions::resolve(&document.motions, &parts, &mut self.catalog) {
+        // With the poses of the runtime's dynamic bodies (record D35).
+        let specs = document.all_motions();
+        self.motions = match Motions::resolve(&specs, &parts, &mut self.catalog) {
             Ok(m) => m,
             Err(e) => {
                 log::error!("motions rejected: {e}");
@@ -162,10 +164,10 @@ impl World {
             }
         };
         self.motion_time = None;
-        if !document.motions.is_empty() {
+        if !specs.is_empty() {
             log::info!(
                 "motions: {} entries moving {} parts",
-                document.motions.len(),
+                specs.len(),
                 self.motions.affected().len()
             );
         }

@@ -392,6 +392,25 @@ impl Model {
         &self.meshes[self.part_mesh[part] as usize].name
     }
 
+    /// Index of the part's mesh in `meshes`.
+    pub fn part_mesh(&self, part: usize) -> usize {
+        self.part_mesh[part] as usize
+    }
+
+    pub fn part_name(&self, part: usize) -> &str {
+        self.names.get(part)
+    }
+
+    /// The part this one is mounted on; it comes earlier.
+    pub fn mount(&self, part: usize) -> Option<usize> {
+        self.mounts[part].map(|m| m as usize)
+    }
+
+    /// Position among the parts of its family (`{n}`).
+    pub fn ordinal(&self, part: usize) -> usize {
+        self.ordinals[part] as usize
+    }
+
     /// Transform of every part at rest.
     pub fn rest(&self) -> &[Affine3A] {
         &self.rest
@@ -1077,7 +1096,7 @@ impl Live {
                 parent: model.mounts[i].map(|m| m as usize),
             })
             .collect();
-        let motions = match Motions::resolve(&doc.motions, &parts, &mut catalog) {
+        let motions = match Motions::resolve(&doc.all_motions(), &parts, &mut catalog) {
             Ok(m) => m,
             Err(e) => {
                 problems.push(format!("motions rejected: {e}"));
