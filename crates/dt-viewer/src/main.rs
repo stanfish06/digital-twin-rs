@@ -14,11 +14,13 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+#[cfg(target_arch = "wasm32")]
+use dt_renderer::Tier;
 use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings};
 use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
-use dt_viewer::{Button, Meta, SimManager, Sky, Stage, Twin, overlays, request_device};
+use dt_viewer::{Backend, Button, Gpu, Meta, Screen, SimManager, Sky, Stage, Twin, overlays};
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -94,6 +96,10 @@ struct Args {
     /// their timings to DIR/<view>-timing.json.
     #[arg(long, default_value_t = 0)]
     frames: u32,
+    /// Graphics API: webgpu, webgl, or auto (webgpu, else webgl). Natively webgl draws through the
+    /// WebGL2 code path on the platform's own API, to compare the two without a browser.
+    #[arg(long, value_enum, default_value_t)]
+    backend: Backend,
     /// Write the prepared scene for the browser build into this directory and exit.
     #[arg(long)]
     export_scene: Option<String>,
@@ -156,18 +162,27 @@ fn environment(args: &Args, hdr: Option<Vec<u8>>) -> Result<(EnvImage, Lighting)
     Ok((env, light))
 }
 
-fn new_instance(display: Option<OwnedDisplayHandle>) -> wgpu::Instance {
-    #[allow(unused_mut)]
-    let mut desc = match display {
-        Some(d) => wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d)),
-        None => wgpu::InstanceDescriptor::new_without_display_handle(),
-    };
-    // In the browser use WebGPU only; never fall back to WebGL.
-    #[cfg(target_arch = "wasm32")]
-    {
-        desc.backends = wgpu::Backends::BROWSER_WEBGPU;
-    }
-    wgpu::Instance::new(desc)
+/// The device for `--shots`. In a browser WebGL2 needs a canvas even to draw offscreen.
+async fn offscreen_gpu(args: &Args) -> Result<Gpu> {
+    Gpu::open(
+        args.backend,
+        wgpu::InstanceDescriptor::new_without_display_handle,
+        |_instance| {
+            #[cfg(target_arch = "wasm32")]
+            {
+                use wasm_bindgen::JsCast;
+                let canvas = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.create_element("canvas").ok())
+                    .and_then(|c| c.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+                    .context("no canvas")?;
+                Ok(Some(_instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas))?))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(None)
+        },
+    )
+    .await
 }
 
 async fn sleep_ms(ms: u32) {
@@ -198,13 +213,22 @@ async fn map_read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<()> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = device;
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
         let mut resolve_slot = None;
         let promise = js_sys::Promise::new(&mut |resolve, _| resolve_slot = Some(resolve));
         let resolve = resolve_slot.expect("promise executor runs synchronously");
+        let mapped = done.clone();
         buffer.map_async(wgpu::MapMode::Read, .., move |_| {
+            mapped.set(true);
             let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
         });
+        // The browser completes WebGPU maps itself; on WebGL2 they complete when polled.
+        while Tier::of(device) == Tier::WebGl2 && !done.get() {
+            device.poll(wgpu::PollType::Poll)?;
+            if !done.get() {
+                sleep_ms(1).await;
+            }
+        }
         wasm_bindgen_futures::JsFuture::from(promise)
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -251,9 +275,12 @@ async fn render_shots(
     // A validation error (e.g. a shader the browser's compiler rejects) fails the run instead of
     // writing blank images.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    Renderer::check_scene(device, scene)?;
     let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
-    let mut ui = dt_ui::Ui::new(device).map_err(anyhow::Error::msg)?;
+    let mut ui = dt_viewer::new_ui(device)?;
     let mut sims = SimManager::new(scene);
+    // A shot shows the developed flow, however long that takes.
+    sims.warm_budget = std::time::Duration::MAX;
     sims.sync(device, twin);
     if args.frames == 0 && !sims.is_empty() {
         sims.warm_steps(device, queue, &mut renderer, twin, 90);
@@ -326,6 +353,8 @@ async fn render_shots(
             let pick = loop {
                 #[cfg(not(target_arch = "wasm32"))]
                 device.poll(wgpu::PollType::wait_indefinitely())?;
+                #[cfg(target_arch = "wasm32")]
+                device.poll(wgpu::PollType::Poll)?;
                 if let Some(p) = renderer.take_pick() {
                     break p;
                 }
@@ -344,21 +373,27 @@ async fn render_shots(
             twin.update();
             twin.upload(&mut renderer, queue);
             twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
-            twin.sync_panels(&mut ui);
-            ui.tick(dt);
             let p0 = web_time::Instant::now();
-            ui.paint(device, queue);
+            if let Some(ui) = &mut ui {
+                twin.sync_panels(ui);
+                ui.tick(dt);
+                ui.paint(device, queue);
+            }
             let paint_ms = p0.elapsed().as_secs_f64() * 1e3;
             let time = clock.elapsed().as_secs_f32();
             renderer.settings.time = time;
             twin.sync_scene(&mut renderer, device, queue, time);
             sims.sync(device, twin);
             renderer.prepare(queue, &cam, light);
-            ui.place(renderer.view_proj(), cam.eye, (w, h));
+            if let Some(ui) = &mut ui {
+                ui.place(renderer.view_proj(), cam.eye, (w, h));
+            }
             let mut enc = device.create_command_encoder(&Default::default());
             sims.step(device, queue, &mut enc, &mut renderer, twin, dt.max(1.0 / 60.0));
             renderer.encode(&mut enc, &view);
-            renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(&ui));
+            if let Some(ui) = &ui {
+                renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(ui));
+            }
             enc.clear_buffer(&fence, 0, None);
             queue.submit([enc.finish()]);
             sims.after_submit(device, twin);
@@ -379,20 +414,24 @@ async fn render_shots(
         twin.update();
         twin.upload(&mut renderer, queue);
         twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
-        twin.sync_panels(&mut ui);
-        // Without timed frames, settle springs and fade-ins so the shot shows final values.
-        ui.tick(if args.frames == 0 {
-            10.0
-        } else {
-            last.elapsed().as_secs_f32()
-        });
-        ui.paint(device, queue);
+        if let Some(ui) = &mut ui {
+            twin.sync_panels(ui);
+            // Without timed frames, settle springs and fade-ins so the shot shows final values.
+            ui.tick(if args.frames == 0 {
+                10.0
+            } else {
+                last.elapsed().as_secs_f32()
+            });
+            ui.paint(device, queue);
+        }
         let time = clock.elapsed().as_secs_f32();
         renderer.settings.time = time;
         twin.sync_scene(&mut renderer, device, queue, time);
         sims.sync(device, twin);
         renderer.prepare(queue, &cam, light);
-        ui.place(renderer.view_proj(), cam.eye, (w, h));
+        if let Some(ui) = &mut ui {
+            ui.place(renderer.view_proj(), cam.eye, (w, h));
+        }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shot readback"),
             size: row_pitch as u64 * h as u64,
@@ -402,7 +441,9 @@ async fn render_shots(
         let mut enc = device.create_command_encoder(&Default::default());
         sims.step(device, queue, &mut enc, &mut renderer, twin, 1.0 / 60.0);
         renderer.encode(&mut enc, &view);
-        renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(&ui));
+        if let Some(ui) = &ui {
+            renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(ui));
+        }
         let sim_sample_bufs = if !sims.is_empty() {
             sims.encode_sample_readback(device, &mut enc, 1024)
         } else {
@@ -447,8 +488,9 @@ async fn render_shots(
             e.write_header()?.write_image_data(&rgba)?;
         }
         log::info!("shot {name}");
-        let tree = ui.tree();
-        if tree.as_array().is_some_and(|t| !t.is_empty()) {
+        if let Some(tree) = ui.as_ref().map(dt_ui::Ui::tree)
+            && tree.as_array().is_some_and(|t| !t.is_empty())
+        {
             out.push((format!("{name}-ui.json"), serde_json::to_vec_pretty(&tree)?));
         }
         if twin.animating() {
@@ -493,73 +535,43 @@ fn timing_summary(t: &[(f64, f64)]) -> serde_json::Value {
 }
 
 /// The window's surface and the stage that draws into it.
-struct Gpu {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+struct Open {
+    screen: Screen,
     stage: Stage,
 }
 
-async fn init_gpu(
+async fn open_window(
     window: Arc<Window>,
     display: OwnedDisplayHandle,
+    backend: Backend,
     parts: (RenderScene, EnvImage, Lighting, Meta, Twin, String),
     size: (u32, u32),
-) -> Result<Gpu> {
+) -> Result<Open> {
     let (scene, env, lighting, meta, twin, start) = parts;
-    let instance = new_instance(Some(display));
-    let surface = instance.create_surface(window)?;
-    let (device, queue) = request_device(&instance, Some(&surface)).await?;
-    let caps = surface.get_capabilities(
-        &instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await?,
-    );
-    let format = caps
-        .formats
-        .iter()
-        .copied()
-        .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-        .context("surface has no 8-bit unorm format")?;
-    let view_format = format.add_srgb_suffix();
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        color_space: wgpu::SurfaceColorSpace::Auto,
-        view_formats: vec![view_format],
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        width: size.0,
-        height: size.1,
-        desired_maximum_frame_latency: 2,
-        present_mode: wgpu::PresentMode::AutoVsync,
-    };
-    surface.configure(&device, &config);
+    let mut gpu = Gpu::open(
+        backend,
+        || wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display.clone())),
+        |instance| Ok(Some(instance.create_surface(window.clone())?)),
+    )
+    .await?;
+    let surface = gpu.surface.take().context("the window has no surface")?;
+    let screen = Screen::new(surface, &gpu.adapter, &gpu.device, size)?;
+    let format = screen.format;
     let stage = Stage::new(
-        device,
-        queue,
-        &scene,
-        &env,
-        lighting,
-        meta.views,
-        &start,
-        twin,
-        view_format,
-        size,
+        gpu.device, gpu.queue, &scene, &env, lighting, meta.views, &start, twin, format, size,
     )?;
-    Ok(Gpu { surface, config, stage })
+    Ok(Open { screen, stage })
 }
 
 #[cfg(target_arch = "wasm32")]
-type PendingGpu = std::rc::Rc<std::cell::RefCell<Option<Result<Gpu>>>>;
+type PendingGpu = std::rc::Rc<std::cell::RefCell<Option<Result<Open>>>>;
 
 struct App {
     args: Args,
     /// Handed to the stage when the window exists.
     parts: Option<(RenderScene, EnvImage, Lighting, Meta, Twin, String)>,
     window: Option<Arc<Window>>,
-    gpu: Option<Gpu>,
+    gpu: Option<Open>,
     #[cfg(target_arch = "wasm32")]
     pending: PendingGpu,
     error: Option<anyhow::Error>,
@@ -581,17 +593,9 @@ impl App {
 
     fn redraw(&mut self) {
         let Some(gpu) = &mut self.gpu else { return };
-        let frame = match gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => {
-                gpu.surface.configure(&gpu.stage.device, &gpu.config);
-                return;
-            }
+        let Some((frame, view)) = gpu.screen.frame(&gpu.stage.device) else {
+            return;
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(gpu.config.view_formats[0]),
-            ..Default::default()
-        });
         if let Some(w) = &self.window {
             gpu.stage.set_scale(w.scale_factor() as f32);
         }
@@ -630,7 +634,13 @@ impl ApplicationHandler for App {
         } else {
             (self.args.width, self.args.height)
         };
-        let init = init_gpu(window.clone(), event_loop.owned_display_handle(), parts, size);
+        let init = open_window(
+            window.clone(),
+            event_loop.owned_display_handle(),
+            self.args.backend,
+            parts,
+            size,
+        );
         #[cfg(not(target_arch = "wasm32"))]
         match pollster::block_on(init) {
             Ok(gpu) => {
@@ -675,9 +685,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
-                    gpu.config.width = size.width;
-                    gpu.config.height = size.height;
-                    gpu.surface.configure(&stage.device, &gpu.config);
+                    gpu.screen.resize(&stage.device, (size.width, size.height));
                     stage.resize((size.width, size.height));
                 }
             }
@@ -745,10 +753,16 @@ fn main() -> Result<()> {
     let (env, light) = environment(&args, hdr)?;
     let mut twin = Twin::new("viewer-native", &scene, &meta, args.connect.as_deref());
     if let Some(dir) = &args.shots {
-        let instance = new_instance(None);
-        let (device, queue) = pollster::block_on(request_device(&instance, None))?;
+        let gpu = pollster::block_on(offscreen_gpu(&args))?;
         let shots = pollster::block_on(render_shots(
-            &device, &queue, &scene, &meta, &env, &light, &args, &mut twin,
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &meta,
+            &env,
+            &light,
+            &args,
+            &mut twin,
         ))?;
         std::fs::create_dir_all(dir)?;
         for (name, bytes) in shots {
@@ -789,10 +803,9 @@ fn main() {
             let (env, light) = environment(&args, hdr)?;
             let mut twin = Twin::new("viewer-web", &scene, &meta, args.connect.as_deref());
             if let Some(dir) = &args.shots {
-                let instance = new_instance(None);
-                let (device, queue) = request_device(&instance, None).await?;
+                let gpu = offscreen_gpu(&args).await?;
                 for (name, bytes) in
-                    render_shots(&device, &queue, &scene, &meta, &env, &light, &args, &mut twin).await?
+                    render_shots(&gpu.device, &gpu.queue, &scene, &meta, &env, &light, &args, &mut twin).await?
                 {
                     g1_common::web::send(format!("/results/{dir}/{name}"), bytes);
                 }
