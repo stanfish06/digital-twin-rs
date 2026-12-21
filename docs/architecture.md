@@ -47,12 +47,12 @@ section "Processes"
   conclude snapshot_owner(runtime)
 ```
 
-The target processes share one set of library crates. Today `dt-viewer` owns the native window, `dt-runtime` is the API server with optional offscreen snapshots, and `dt-web` is the browser library; `dt-convert` is planned. A Rust application can also link the crates directly and skip `dt-runtime`.
+The target processes share one set of library crates. Today `dt-viewer` owns the native window, `dt-runtime` is the API server with optional offscreen snapshots and rigid-body contacts, and `dt-web` is the browser library; `dt-convert` is planned. A Rust application can also link the crates directly and skip `dt-runtime`.
 
 | Executable | Target | Role |
 |---|---|---|
 | `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
-| `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model and offscreen rendering. Protocol adapters are planned. |
+| `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model, rigid-body contacts and offscreen rendering. Protocol adapters are planned. |
 | `dt-web` | wasm32 + WebGPU | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
@@ -401,7 +401,7 @@ section "Motion"
   at crates/dt-data/src/motion.rs "fn children_follow_a_rotating_parent"
 ```
 
-A document's `motions` entries move parts (D31). Each entry selects parts by family, mesh-name glob or part ids and lists steps in the part's frame: `rotate` (axis, pivot, angle in degrees), `translate` (axis, distance) or `position` and `heading` in world space. An amount is a number, or `offset + scale * source` with a signal (smoothed, or integrated for speeds), a `rate` or a `wave` as source. Scene instances may have a parent; a part's pose is its parent's motion applied to its rest pose, then its own steps.
+A document's `motions` entries move parts (D31). Each entry selects parts by family, mesh-name glob or part ids and lists steps in the part's frame: `rotate` (axis, pivot, angle in degrees), `translate` (axis, distance) or `position` and `heading` in world space, or `pose`, a world pose from seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` that replaces the transform so far (D35 moves free bodies with it). An amount is a number, or `offset + scale * source` with a signal (smoothed, or integrated for speeds), a `rate` or a `wave` as source. Scene instances may have a parent; a part's pose is its parent's motion applied to its rest pose, then its own steps.
 
 ```mermaid
 flowchart LR
@@ -451,6 +451,8 @@ flowchart LR
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
 | `dt.ui.button` | `panel`, `node` (index path in the panel body), `label`, `part_id`, `instance` |
 | `dt.key.down` | `key`; Escape closes pop-up world panels (those without `at`) |
+| `dt.contact.begin` | From the runtime (D35): `a`, `b` (part id, name, family, `n`, kind, mass of dynamic bodies), `point`, `normal` (a to b), `depth`, `speed`, `sim_time` |
+| `dt.contact.end` | From the runtime: `a`, `b`, `duration`, `sim_time` |
 
 ### API
 
@@ -483,6 +485,7 @@ The control plane is REST with JSON. The implemented routes are marked built in 
 | `/v1/model`, `/v1/model/nodes` | Built: the part model's summary, and paged walks of its containment graph, of the whole twin or of one subsystem by `root` and `depth`, with optional live fields (D33) |
 | `/v1/model/meshes`, `/v1/model/meshes/{name}` | Built: the mesh list with counts and boxes, and one mesh as binary glTF |
 | `/v1/snapshots` | Built: `POST` renders a PNG of a named view, a fitted subsystem or a given camera with live state; `GET` lists the views and the renderer's status (D34, runtime started with `--render`) |
+| `/v1/physics`, `/v1/physics/contacts` | Built: simulation status and the pairs touching now; `POST /v1/physics:impulse` and `:reset` act on dynamic bodies (D35) |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
 | `/v1/stream` | Built: WebSocket upgrade for the data plane |
@@ -575,7 +578,7 @@ flowchart LR
 ```
 
 - **Field.** Element type (scalar, vec2, vec3), storage (2D grid, dense 3D grid, particles, per-vertex attribute on scene geometry), time (static, sampled sequence, live), provenance (procedural, solver, imported, external model) and unit. Every display of a field shows its provenance and unit.
-- **Solvers.** Particle advection through any vector field. Wind as uniform flow plus curl noise deflected by the obstacle distance field, with a mass-consistent projection that re-solves when a bound signal changes. Shallow water by the virtual-pipes method. Rigid bodies through rapier3d for parts tagged in the scene file. Signal-driven machinery is kinematic.
+- **Solvers.** Particle advection through any vector field. Wind as uniform flow plus curl noise deflected by the obstacle distance field, with a mass-consistent projection that re-solves when a bound signal changes. Shallow water by the virtual-pipes method. Rigid bodies through rapier3d in the runtime for the parts a document's `physics` entry selects (Rigid bodies). Signal-driven machinery is kinematic.
 - **Scheduler.** Fixed dt with an accumulator, capped sub-steps, a rate per solver, pause, single-step and time scale. Solvers share a per-frame time budget and skip steps when over it.
 - **Coupling.** Bound signals fill a parameter block before each step. Probe points are sampled on the GPU, read back asynchronously and published as signals stamped with simulation time.
 
@@ -588,7 +591,42 @@ trait Solver {
 }
 ```
 
-Three adapters implement the trait: GPU (compute passes in WGSL), CPU (rapier3d or user Rust) and external (a process that reads parameters and writes field chunks through the API).
+Three adapters implement the trait: GPU (compute passes in WGSL), CPU (user Rust) and external (a process that reads parameters and writes field chunks through the API).
+
+### Rigid bodies
+
+```claim
+section "Rigid bodies"
+  depends D31
+  depends D35
+  conclude physics_owner(runtime)
+  conclude contact_report(event_bus)
+  conclude contact_test(exact_query)
+  conclude free_body_pose(signals)
+  at crates/dt-runtime/src/physics.rs "fn an_arm_swung_through_the_fence_begins_and_ends_contacts_and_latches_the_fence_alarm"
+```
+
+With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses, steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns pairs that start or stop touching into events, rule writes and signals. No GPU; the browser build does not link rapier.
+
+```mermaid
+flowchart LR
+  SIG["Hub signals"] --> W["RigidWorld.step"]
+  CMD["impulse, reset"] --> W
+  W --> EV["dt.contact.*"]
+  EV --> RU["rules"]
+  W --> OUT["contacts, poses"]
+  RU --> SIG
+  OUT --> SIG
+```
+
+| `physics` field | Meaning |
+|---|---|
+| `rate_hz`, `gravity` | Default 60 Hz (at most 1000) and `[0, 0, -9.81]` m/s² |
+| `bodies` | `id`, `select` (family, mesh glob, part ids), `kind` (`auto`, `static`, `kinematic`, `dynamic`), `density`, `friction`, `restitution` |
+| `ignore` | Up to 64 selection pairs that never touch |
+| `rules` | `on`, optional `select` (the subject side), `do` with `set` or `toggle` |
+
+Signals: `physics/{part_id}/contacts`, and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
 
 ## Web embedding
 

@@ -1,9 +1,11 @@
 //! Headless runtime: serves the API of `dt-api` with a document (bindings, panels, rules) loaded
 //! from a file. Rendering clients (`dt-viewer --connect`) and data clients connect to `/v1/stream`.
-//! With `--parts` it also generates the factory scene and serves its part model at `/v1/model`,
-//! and with `--render` it renders PNG snapshots of that scene at `/v1/snapshots` on the GPU.
+//! With `--parts` it also generates the factory scene, serves its part model at `/v1/model` and
+//! simulates the document's rigid bodies (`/v1/physics`, record D35), and with `--render` it
+//! renders PNG snapshots of that scene at `/v1/snapshots` on the GPU.
 
 mod factory;
+mod physics;
 mod render;
 
 use anyhow::Context;
@@ -61,6 +63,9 @@ async fn main() -> anyhow::Result<()> {
             log::info!("factory model built in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
             let hub = dt_api::server::Hub::with_model(document, model)
                 .map_err(|e| anyhow::anyhow!("document groups: {e}"))?;
+            let (link_hub, link) = dt_api::physics::link();
+            let hub = hub.with_physics(link_hub);
+            physics::spawn(hub.clone(), hub.model().expect("the hub has the model"), link);
             match prepared {
                 Some(p) => {
                     let (snapshots, queue) = dt_api::snapshot::queue(p.views());
@@ -71,7 +76,12 @@ async fn main() -> anyhow::Result<()> {
                 None => hub,
             }
         }
-        None => dt_api::server::Hub::new(document),
+        None => {
+            if document.physics.is_some() {
+                log::warn!("the document's physics entry needs a part model (--parts); not simulated");
+            }
+            dt_api::server::Hub::new(document)
+        }
     };
     dt_api::server::serve(args.listen, hub).await?;
     Ok(())
@@ -89,5 +99,8 @@ mod tests {
             let doc: dt_data::Document = serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {name}: {e}"));
             assert!(!doc.panels.is_empty(), "{name} should define panels");
         }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("documents/physics.json");
+        let doc: dt_data::Document = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(doc.physics.is_some_and(|p| !p.bodies.is_empty()));
     }
 }

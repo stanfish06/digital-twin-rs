@@ -1,0 +1,202 @@
+{
+  "motions": [
+    {
+      "id": "robot-base",
+      "select": {
+        "family": "robotbase"
+      },
+      "motion": [
+        {
+          "rotate": "z",
+          "angle": {
+            "signal": "robot/{n}/j0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robot-joints",
+      "select": {
+        "family": "robot"
+      },
+      "motion": [
+        {
+          "rotate": "y",
+          "angle": {
+            "signal": "robot/{root.n}/j{depth}"
+          }
+        }
+      ]
+    }
+  ],
+  "bindings": [
+    {
+      "id": "link-touching",
+      "select": {
+        "family": "robot"
+      },
+      "source": "physics/{part}/contacts",
+      "map": {
+        "thresholds": [
+          [
+            0.5,
+            "#00000000"
+          ]
+        ],
+        "else": "#A2142F"
+      },
+      "target": "color",
+      "opacity": 1
+    },
+    {
+      "id": "fence-hit",
+      "select": {
+        "family": "fence"
+      },
+      "source": "safety/fence/{part}/hit",
+      "map": {
+        "thresholds": [
+          [
+            0.5,
+            "#00000000"
+          ]
+        ],
+        "else": "#D95319"
+      },
+      "target": "color",
+      "opacity": 0.9
+    },
+    {
+      "id": "fence-touching",
+      "select": {
+        "family": "fence"
+      },
+      "source": "physics/{part}/contacts",
+      "map": {
+        "thresholds": [
+          [
+            0.5,
+            "#00000000"
+          ]
+        ],
+        "else": "#0072BD"
+      },
+      "target": "outline"
+    }
+  ],
+  "physics": {
+    "rate_hz": 60,
+    "bodies": [
+      {
+        "id": "robot-bases",
+        "select": {
+          "family": "robotbase"
+        }
+      },
+      {
+        "id": "robot-links",
+        "select": {
+          "family": "robot"
+        }
+      },
+      {
+        "id": "fence-panels",
+        "select": {
+          "family": "fence"
+        }
+      },
+      {
+        "id": "fence-posts",
+        "select": {
+          "mesh": "post_50x2000"
+        }
+      },
+      {
+        "id": "rack-uprights",
+        "select": {
+          "mesh": "post_90x4000"
+        }
+      },
+      {
+        "id": "rack-beams",
+        "select": {
+          "mesh": "channel_2700x120"
+        }
+      },
+      {
+        "id": "pallets",
+        "select": {
+          "family": "pallet"
+        }
+      },
+      {
+        "id": "crates",
+        "select": {
+          "family": "crate"
+        },
+        "kind": "dynamic",
+        "density": 250,
+        "friction": 0.5,
+        "restitution": 0.05
+      },
+      {
+        "id": "floor",
+        "select": {
+          "mesh": "plate_10000x10000x200"
+        }
+      },
+      {
+        "id": "cable-trays",
+        "select": {
+          "family": "tray"
+        }
+      },
+      {
+        "id": "conveyor-rails",
+        "select": {
+          "mesh": "channel_3000x*"
+        }
+      },
+      {
+        "id": "conveyor-legs",
+        "select": {
+          "mesh": "post_60x760"
+        }
+      }
+    ],
+    "ignore": [
+      {
+        "a": {
+          "family": "robotbase"
+        },
+        "b": {
+          "mesh": "plate_10000x10000x200"
+        }
+      },
+      {
+        "a": {
+          "family": "robot"
+        },
+        "b": {
+          "mesh": "plate_10000x10000x200"
+        }
+      }
+    ],
+    "rules": [
+      {
+        "on": "dt.contact.begin",
+        "select": {
+          "family": "fence"
+        },
+        "do": [
+          {
+            "set": {
+              "signal": "safety/fence/{part}/hit",
+              "value": 1
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

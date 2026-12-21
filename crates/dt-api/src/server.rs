@@ -9,12 +9,15 @@
 //! - `GET /v1/model`, `/v1/model/nodes`, `/v1/model/meshes`, `/v1/model/meshes/{name}`: the part
 //!   model and its containment graph, when the hub has a model (`crate::model_api`).
 //! - `GET` and `POST /v1/snapshots`: PNG snapshots, when the runtime renders (`crate::snapshot`).
+//! - `GET /v1/physics`, `/v1/physics/contacts`, `POST /v1/physics:impulse`, `/v1/physics:reset`:
+//!   rigid bodies, when the runtime simulates them (`crate::physics`).
 //!
 //! Each connection sends signals conflated to its `max_rate_hz`: on every tick it sends the
 //! latest value of each signal written since its previous tick. Events fan out through a
 //! broadcast channel into one bounded `Sink` per connection, flushed on the same tick.
 
 use crate::model_api::{self, ApiError, Models};
+use crate::physics::{self, Physics};
 use crate::snapshot::{self, Snapshots};
 use crate::wire::{ClientMsg, Role, ServerMsg, WriteSample, decode_batch, encode_batch};
 use axum::extract::State;
@@ -45,6 +48,7 @@ pub struct Hub {
     written: Arc<Notify>,
     pub(crate) models: Option<Arc<Models>>,
     pub(crate) snapshots: Option<Arc<Snapshots>>,
+    pub(crate) physics: Option<Arc<Physics>>,
     /// Sequence of the events the hub itself publishes.
     seq: Arc<AtomicU64>,
     /// Held through a whole document update, so the model, the document and the change event
@@ -67,6 +71,7 @@ impl Hub {
             written: Arc::new(Notify::new()),
             models: None,
             snapshots: None,
+            physics: None,
             seq: Arc::new(AtomicU64::new(0)),
             updating: Arc::new(Mutex::new(())),
         }
@@ -85,6 +90,29 @@ impl Hub {
     pub fn with_snapshots(mut self, snapshots: Snapshots) -> Self {
         self.snapshots = Some(Arc::new(snapshots));
         self
+    }
+
+    /// Serves the physics routes with the simulation thread at the other end of `physics`
+    /// (record D35).
+    pub fn with_physics(mut self, physics: Physics) -> Self {
+        self.physics = Some(Arc::new(physics));
+        self
+    }
+
+    /// The part model, when the hub has one.
+    pub fn model(&self) -> Option<Arc<Model>> {
+        self.models.as_ref().map(|m| m.model())
+    }
+
+    /// Latest value of the signal at `path`.
+    pub fn value(&self, path: &str) -> Option<f64> {
+        let s = self.signals.lock().expect("signal lock");
+        s.catalog.get(path).and_then(|id| s.store.get(id))
+    }
+
+    /// Events the hub publishes from now on, for a reader in the same process.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
     }
 
     /// The document now and its later replacements.
@@ -173,6 +201,10 @@ impl Hub {
             .route("/v1/model/meshes", get(model_api::meshes))
             .route("/v1/model/meshes/{name}", get(model_api::mesh))
             .route("/v1/snapshots", get(snapshot::status).post(snapshot::shoot))
+            .route("/v1/physics", get(physics::status))
+            .route("/v1/physics/contacts", get(physics::contacts))
+            .route("/v1/physics:impulse", axum::routing::post(physics::impulse))
+            .route("/v1/physics:reset", axum::routing::post(physics::reset))
             .with_state(self)
     }
 }

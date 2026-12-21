@@ -42,6 +42,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D32 | Complex panel geometry via silhouette SDFs, curved widgets and procedural 3D surface grids | Rounded rectangles with hardcoded shader shapes |
 | D33 | Part model as a containment graph walked in one topological order | A mount tree walked with per-client server state |
 | D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
+| D35 | Rigid-body contacts in the runtime with rapier3d and an exact distance check | Contact detection in each viewer |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -438,7 +439,7 @@ Context:
 - rapier3d 0.36.1 is Apache-2.0, has no Bevy dependency, builds for wasm and documents cross-platform determinism.
 - Every throughput figure in the research note comes from OpenCL, CUDA or a README. None was measured on wgpu.
 
-Decision: simulation is a set of fields stepped by fixed-step solvers, with rapier3d for rigid bodies.
+Decision: simulation is a set of fields stepped by fixed-step solvers, with rapier3d for rigid bodies. D35 places rigid bodies in the runtime with a document `physics` entry, in place of parts tagged in the scene file, and outside the `Solver` trait.
 
 Alternatives:
 
@@ -883,4 +884,38 @@ decision D34
   at crates/dt-runtime/src/render.rs "queue.jobs.recv_timeout(IDLE_SYNC)"
   at crates/dt-api/src/snapshot.rs "models.parts_under(&root, depth)"
   at crates/dt-api/src/snapshot.rs "const QUEUE: usize = 8"
+```
+
+## D35. Rigid-body contacts in the runtime with rapier3d and an exact distance check
+
+Context: a twin has to notice when parts touch (an arm reaching through its fence, a crate falling off a rack), and programs act on it, so a contact is an event, not a picture in one viewer. Parts are static, moved by motions (D31), or free bodies. Convex hulls and millimeter tolerance are enough. D17 chose rapier3d.
+
+Decision: the runtime (with `--parts`) simulates a document's `physics` entry on its own thread with rapier3d through `dt_sim::rigid::RigidWorld`, outside the `Solver` trait (its step context carries GPU handles), and publishes contacts on the event bus.
+
+- **Bodies.** Entries select parts like motions and set `static`, `kinematic`, `dynamic` or `auto` (kinematic when a motion moves the part). Shapes are mesh convex hulls. Motions set kinematic poses before each step; a part and its mount never touch.
+- **Touch test.** After each step, pairs near a moving body get an exact `parry` contact query on the end-of-step poses. A pair begins touching at 1 mm or less, or when the solver applied an impulse (a speculative contact can stop a falling body 6 mm short). It ends after 3 steps more than 4 mm apart, so settling does not flicker. The same inputs give the same events.
+- **Outputs.** `dt.contact.begin` and `dt.contact.end` on the hub (Events). `physics.rules` run `set` and `toggle` into the hub's store. Contact counts and dynamic poses go out as signals. A `pose` motion step moves free bodies in viewers and snapshots through the same path as signal-driven parts.
+
+Alternatives:
+
+- Contact detection in each viewer: every viewer would report the same contact, a throttled background tab would miss it, and rules would run once per viewer. The runtime holds the signals and the model whether or not a viewer is open.
+- Rapier's manifolds alone: they use start-of-step poses, so begins come a step late and deep kinematic overlaps reported stale depths.
+- Trimesh shapes: parry has no trimesh-trimesh contact query, and hulls are within the tolerance needed.
+- A new instance-transform message for poses: signals reuse the store, batches and the motion path.
+
+Consequences: only moving bodies are visited, and an idle step skips rapier (0.01 ms). On an Apple M1 Pro (release), the 20 000-part factory with `documents/physics.json` has 2 532 bodies; with all 32 robots moving and 20 crates falling a step takes 0.41 ms p50 back to back and 2.2 to 2.4 ms p50 (4 to 5 ms p95) at the runtime's pace, as the CPU wakes from the 16 ms sleep with a lower clock and cold caches. A fence grid is a solid panel, and kinematic bodies pass through static parts while reporting the contact. The browser build does not link rapier: only `dt-runtime` enables the `dt-sim` `rigid` feature.
+
+```claim
+fun physics_owner() -> process
+decision D35
+  infer physics_owner(runtime)
+  infer contact_report(event_bus)
+  infer contact_test(exact_query)
+  infer free_body_pose(signals)
+  require free_body_pose(signals) => motion_output(instance_transform)
+  at crates/dt-runtime/src/main.rs "physics::spawn(hub.clone(), hub.model().expect(\"the hub has the model\"), link)"
+  at crates/dt-sim/src/rigid.rs "query::contact(c1.position(), c1.shape(), c2.position(), c2.shape(), QUERY_DIST)"
+  at crates/dt-runtime/src/physics.rs "fn run_rules("
+  at crates/dt-data/src/physics.rs "pub fn pose_motions"
+  at crates/dt-api/src/server.rs ".route(\"/v1/physics:impulse\", axum::routing::post(physics::impulse))"
 ```

@@ -13,6 +13,7 @@ dt-api = { workspace = true, features = ["server"] }
 dt-data.workspace = true
 dt-renderer.workspace = true
 dt-scenegen.workspace = true
+dt-sim = { workspace = true, features = ["rigid"] }
 dt-ui.workspace = true
 dt-viewer.workspace = true
 env_logger.workspace = true

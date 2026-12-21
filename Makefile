@@ -115,6 +115,11 @@ CHECK_MODEL := $(RUN) deno run --allow-net --allow-write scripts/check-model.ts 
 SNAPSHOT_PARTS ?= $(VIEW_PARTS)
 SNAPSHOT_API ?= 127.0.0.1:8322
 CHECK_SNAPSHOT := $(RUN) deno run --allow-net --allow-write scripts/check-snapshot.ts --url http://$(SNAPSHOT_API)
+# Physics checks: the runtime simulates documents/physics.json (D35) over the PHYSICS_PARTS factory on its own port.
+PHYSICS_PARTS ?= $(VIEW_PARTS)
+PHYSICS_API ?= 127.0.0.1:8323
+PHYSICS_DOC ?= crates/dt-runtime/documents/physics.json
+CHECK_PHYSICS := $(RUN) deno run --allow-net --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
 HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 240 --connect $(STREAM)
@@ -193,6 +198,18 @@ snapshot-check: ## Snapshot API run: runtime with --render and a SNAPSHOT_PARTS 
 	$(DENO) scripts/signal-gen.ts --url ws://$(SNAPSHOT_API)/v1/stream --hz 30 --seconds 120 > /dev/null & gen=$$!; \
 	sleep 2; \
 	$(CHECK_SNAPSHOT) --out shots/snapshot $(ARGS)
+
+.PHONY: physics-check
+physics-check: ## Rigid-body run: runtime with documents/physics.json, --render and a PHYSICS_PARTS factory; passes when crates settle on their pallets, a levelled robot arm swung across the fence begins and ends contacts and latches the fence alarm rule, a pushed crate falls to the floor and resets, errors answer with their codes and step p95 stays under 8 ms, half the 60 Hz period (shots/physics)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/physics
+	@set -e; \
+	$(CHECK_PHYSICS) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(PHYSICS_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(CHECK_PHYSICS) --wait; \
+	kill -0 $$rt; \
+	$(CHECK_PHYSICS) --out shots/physics $(ARGS)
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)
