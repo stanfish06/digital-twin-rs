@@ -35,10 +35,11 @@ flowchart LR
 | --- | --- |
 | `make viewer-shots` | One PNG per named view lands in `shots/native` |
 | `make viewer-web-shots` | One PNG per named view lands in `shots/web` and the page reports no GPU validation error |
+| `make webgl-check` | Each named view drawn with WebGL2 differs from its WebGPU image by more than 8 of 255 in at most 0.05% of pixels, natively and in Chromium; images in `shots/webgl` |
 
 `ARGS` passes viewer flags, such as `ARGS="--hdr assets/env/empty_warehouse_01.hdr"` natively or `ARGS="--hdr empty_warehouse_01.hdr"` in the browser, or `--debug N` for the albedo, normal, roughness, AO and shadow views. `make env-assets` downloads the test HDRIs. `make viewer` and `make viewer-web` open the interactive viewer.
 
-naga, which `make test` uses, accepts some WGSL that Chromium's compiler rejects, so a shader change is checked with `make viewer-web-shots` as well.
+naga, which `make test` uses, accepts some WGSL that Chromium's compiler rejects, so a shader change is checked with `make viewer-web-shots` as well. A change to a shader or pass that WebGL2 also runs (D38) is checked with `make webgl-check`: `make test` only proves that the shaders translate to GLSL ES 3.0, and the native WebGL2 run does not show errors that only a GL driver makes, such as incomplete depth textures.
 
 ## Live data checks
 
@@ -86,16 +87,18 @@ Snapshots (D34) are checked the same way. `make snapshot-check` starts the runti
 
 ## Embedding checks
 
-`make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium (headed, WebGPU on Vulkan). `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`.
+`make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium on Linux (headed, WebGPU on Vulkan) or the installed Google Chrome on macOS; `DT_CHROMIUM` names another executable. `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`, and add `?backend=webgl` to force WebGL2. The tests run on three pages: plain HTML and React with WebGPU, and the plain page under the host name `twin.test`, which is not a secure context, so the browser offers no WebGPU and the element falls back to WebGL2. Panel assertions are left out there (D38).
 
 | Test | Passes when |
 | --- | --- |
-| renders (plain page and React) | the `line` HUD panel's Speed gauge shows the value the page wrote, and `shots/embed/<page>.png` shows the scene with the panel |
+| renders | `activeBackend()` reports the expected API, the `line` HUD panel's Speed gauge shows the value the page wrote, and `shots/embed/<page>.png` shows the scene with the panel |
 | page write | moving the speed slider and unchecking Running change the gauge to 95, then 0 |
 | click | a click on the scene puts a `dt.part.click` event with a part id in the page's log |
 | app selection | `select` and `focusPart` on motor 3 come back as a click event with `source: app`, and the `motor-info` panel opens titled "Motor 3" with a temperature (`shots/embed/<page>-selected.png`) |
 | motion | writing `plant/robot/0/yaw` 0 then 90 turns robot 0's first link 90 degrees about its base (`partSphere`), shown in `shots/embed/<page>-robot-0.png` and `-robot-90.png` |
 | no freeze | no long task reaches 500 ms from page load through orbit, zoom and slider moves |
+| fallback | with `requestAdapter` returning null or `requestDevice` failing the element draws with WebGL2; `backend="webgpu"` without WebGPU rejects `ready` with the reason |
+| backend switch | changing the `backend` attribute from WebGL2 to WebGPU and back restarts the twin, and a click still reports a part each time |
 | runtime | the runtime page connects, the runtime's `line` panel shows signal values, and a click reaches the page (`shots/embed/runtime.png`) |
 
 ## Benchmark runs
