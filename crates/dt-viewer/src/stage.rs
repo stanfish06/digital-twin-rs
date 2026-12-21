@@ -5,7 +5,7 @@
 use crate::sim::SimManager;
 use crate::twin::Twin;
 use anyhow::{Context, Result};
-use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings};
+use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings, Tier};
 use dt_scenegen::View;
 use glam::Vec3;
 
@@ -137,34 +137,6 @@ impl Orbit {
     }
 }
 
-/// A high-performance adapter and a device with WebGPU default limits.
-pub async fn request_device(
-    instance: &wgpu::Instance,
-    surface: Option<&wgpu::Surface<'_>>,
-) -> Result<(wgpu::Device, wgpu::Queue)> {
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: surface,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        })
-        .await
-        .context("no GPU adapter")?;
-    let info = adapter.get_info();
-    log::info!("adapter: {} ({:?}, {})", info.name, info.backend, info.driver_info);
-    Ok(adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        })
-        .await?)
-}
-
 /// The UI panels as renderer overlays.
 pub fn overlays(ui: &dt_ui::Ui) -> Vec<dt_renderer::Overlay<'_>> {
     ui.drawn()
@@ -220,6 +192,15 @@ pub fn overlays(ui: &dt_ui::Ui) -> Vec<dt_renderer::Overlay<'_>> {
         .collect()
 }
 
+/// The panels of `device`, or None on `Tier::WebGl2`, which cannot run the panel painter.
+pub fn new_ui(device: &wgpu::Device) -> Result<Option<dt_ui::Ui>> {
+    if Tier::of(device) == Tier::WebGl2 {
+        log::warn!("WebGL2: UI panels are not drawn, their painter needs compute shaders");
+        return Ok(None);
+    }
+    dt_ui::Ui::new(device).map(Some).map_err(anyhow::Error::msg)
+}
+
 /// Pointer buttons: left orbits and clicks, the others pan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -233,7 +214,8 @@ pub struct Stage {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub renderer: Renderer,
-    pub ui: dt_ui::Ui,
+    /// None on `Tier::WebGl2`: the panel painter needs compute shaders.
+    pub ui: Option<dt_ui::Ui>,
     pub twin: Twin,
     pub sims: SimManager,
     pub orbit: Orbit,
@@ -284,8 +266,9 @@ impl Stage {
                 distance: 20.0,
                 fov_y_deg: 50.0,
             });
+        Renderer::check_scene(&device, scene)?;
         let renderer = Renderer::new(&device, &queue, scene, env, format, size, Settings::default());
-        let ui = dt_ui::Ui::new(&device).map_err(anyhow::Error::msg)?;
+        let ui = new_ui(&device)?;
         let sims = SimManager::new(scene);
         Ok(Self {
             device,
@@ -320,13 +303,22 @@ impl Stage {
 
     /// Device pixels per CSS or logical pixel.
     pub fn set_scale(&mut self, scale: f32) {
-        self.ui.set_scale(scale);
+        if let Some(ui) = &mut self.ui {
+            ui.set_scale(scale);
+        }
     }
 
     /// Registers an additional fallback font (TTF/OTF bytes) for HUD text shaping.
     pub fn register_font(&mut self, data: std::sync::Arc<Vec<u8>>) {
-        self.ui.register_font(data);
+        if let Some(ui) = &mut self.ui {
+            ui.register_font(data);
+        }
         self.dirty = true;
+    }
+
+    /// The panel under target pixel (x, y).
+    fn hit(&self, x: f64, y: f64) -> Option<dt_ui::Hit> {
+        self.ui.as_ref()?.hit(x as f32, y as f32)
     }
 
     /// Moves the camera to a named view; false when there is none.
@@ -407,7 +399,7 @@ impl Stage {
         if let (Some((x0, y0)), Some((x, y))) = (self.press_at.take(), self.cursor)
             && (x - x0).hypot(y - y0) < 4.0
         {
-            match self.ui.hit(x as f32, y as f32) {
+            match self.hit(x, y) {
                 Some(hit) => {
                     if let Some(path) = hit.button {
                         self.twin.press(&hit.key, &path);
@@ -468,16 +460,14 @@ impl Stage {
     pub fn render(&mut self, target: &wgpu::TextureView) {
         self.dirty = false;
         let cam = self.orbit.camera();
+        // The pointer over a panel hovers no part.
+        let over_panel = self.cursor.is_some_and(|(x, y)| self.hit(x, y).is_some());
         let twin = &mut self.twin;
         twin.camera(&cam);
         twin.update();
         twin.upload(&mut self.renderer, &self.queue);
         twin.animate(&mut self.renderer, &self.queue, self.clock.elapsed().as_secs_f64());
         // A click takes the pick slot before a hover; a busy slot keeps the click for later.
-        // The pointer over a panel hovers no part.
-        let over_panel = self
-            .cursor
-            .is_some_and(|(x, y)| self.ui.hit(x as f32, y as f32).is_some());
         if let Some((x, y)) = self.click_at {
             if self.renderer.request_pick(&self.queue, x, y) {
                 self.click_at = None;
@@ -497,24 +487,31 @@ impl Stage {
         if over_panel || self.cursor.is_none() {
             self.hover_moved = false;
         }
-        twin.sync_panels(&mut self.ui);
         let now = web_time::Instant::now();
         let frame_dt = (now - self.last_frame).as_secs_f32().min(0.1);
-        self.animating = self.ui.tick(frame_dt);
         self.last_frame = now;
-        self.ui.paint(&self.device, &self.queue);
+        self.animating = false;
+        if let Some(ui) = &mut self.ui {
+            twin.sync_panels(ui);
+            self.animating = ui.tick(frame_dt);
+            ui.paint(&self.device, &self.queue);
+        }
         let time = self.clock.elapsed().as_secs_f32();
         self.renderer.settings.time = time;
         twin.sync_scene(&mut self.renderer, &self.device, &self.queue, time);
         self.sims.sync(&self.device, twin);
         self.renderer.prepare(&self.queue, &cam, &self.lighting);
-        self.ui.place(self.renderer.view_proj(), cam.eye, self.renderer.size());
+        if let Some(ui) = &mut self.ui {
+            ui.place(self.renderer.view_proj(), cam.eye, self.renderer.size());
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.sims
             .step(&self.device, &self.queue, &mut enc, &mut self.renderer, twin, frame_dt);
         self.renderer.encode(&mut enc, target);
-        self.renderer
-            .encode_overlays(&self.device, &self.queue, &mut enc, target, &overlays(&self.ui));
+        if let Some(ui) = &self.ui {
+            self.renderer
+                .encode_overlays(&self.device, &self.queue, &mut enc, target, &overlays(ui));
+        }
         self.queue.submit([enc.finish()]);
     }
 
@@ -522,7 +519,7 @@ impl Stage {
     pub fn finish(&mut self) {
         self.renderer.after_submit();
         self.sims.after_submit(&self.device, &mut self.twin);
-        #[cfg(not(target_arch = "wasm32"))]
+        // Completes buffer maps natively and on WebGL2; WebGPU in a browser completes them itself.
         let _ = self.device.poll(wgpu::PollType::Poll);
         if let Some(p) = self.renderer.take_pick() {
             self.awaiting_pick = false;

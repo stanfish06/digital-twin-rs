@@ -1,20 +1,23 @@
 # crates/dt-renderer
 
-Renders a prepared scene (meshes cut into clusters, instances, materials) with GPU culling, a visibility buffer, procedural PBR materials, image-based lighting, cascaded sun shadows, GTAO, tone mapping and FXAA. Read `docs/architecture.md` (Renderer) and records D2, D3 and D19 to D22 in `docs/design.md`.
+Renders a prepared scene (meshes cut into clusters, instances, materials) with GPU culling (CPU culling on WebGL2), a visibility buffer, procedural PBR materials, image-based lighting, cascaded sun shadows, GTAO, tone mapping and FXAA. Read `docs/architecture.md` (Renderer) and records D2, D3, D19 to D22 and D38 in `docs/design.md`.
 
 ## Layout
 
 - `src/scene.rs`: `build` turns `MeshInput` and `InstanceInput` into a `RenderScene`: welds vertices by position and normal, builds the LOD chain and clusters (meshopt, native only). `to_bytes` and `from_bytes` write and read the scene file the browser build loads.
 - `src/material.rs`: the 64-byte `Material` record, `Pattern` and presets (paint, galvanized, stainless, aluminum, zinc plated, black oxide, cast iron, concrete, rubber, wood, plastic).
+- `src/table.rs`: `Tier` (`Core` or `WebGl2`, read from the device limits) and `Table`, a scene table stored as a storage buffer or an integer texture.
+- `src/cull.rs`: `CpuCull`, the culling of `select` and `cull` on the CPU for `Tier::WebGl2`.
 - `src/env.rs`: `EnvImage` (procedural sky or Radiance `.hdr`), sun extraction, SH9 irradiance, and `EnvGpu::bake` (cube map, GGX prefilter, DFG table).
 - `src/shadow.rs`: cascade splits and fitting, frustum planes.
 - `src/renderer.rs`: `Renderer`, `Settings`, `Camera` (`up`: +Z, or +Y when looking along Z), `Lighting`; pipelines, bind groups and the frame graph in `encode`; `InstanceStyle` (color, flags, outline), `Path` ribbons (`set_paths`), `ParticleCloud` instanced GPU billboards (`set_particle_clouds`), `Overlay` panels with `Backdrop` blur, `Glass`, custom `R16Float` silhouette SDF, `OverlaySurface` 3D curved/perspective projection and glow (`encode_overlays`).
 - `src/gpu.rs`: wgpu helpers and `wgsl_section`.
-- `src/shaders/`: `common` (shared structs), `select` and `cull` (instance and cluster culling), `raster` (visibility and shadow depth), `pattern` (procedural surfaces), `brdf`, `shade` (material and lighting pass), `outline` (part outlines added to HDR), `path` (ribbons into HDR), `particle` (velocity-aligned particle billboards into HDR), `ao`, `post` (tone map, FXAA, backdrop downsample), `overlay` (UI panels, liquid glass ported from github.com/bilalgursen/liquid-glass), `pick`, `env` (bake passes).
+- `src/shaders/`: `common` (shared structs), `fetch_storage` and `fetch_texture` (the `load_*` table reads of each tier), `select` and `cull` (instance and cluster culling), `raster` (visibility and shadow depth), `pattern` (procedural surfaces), `brdf`, `shade` (material and lighting pass), `outline` (part outlines added to HDR), `path` (ribbons into HDR), `particle` (velocity-aligned particle billboards into HDR), `ao`, `post` (tone map, FXAA, backdrop downsample), `overlay` (UI panels, liquid glass ported from github.com/bilalgursen/liquid-glass), `pick`, `env` (bake passes).
 
 ## Rules
 
 - Use only WebGPU core features and default limits (D2): at most 8 storage buffers per stage, 4 bind groups, no filtering of `rgba32float`.
+- Everything outside the compute cull also runs on WebGL2 (D38). Read scene tables through `load_*`, keep `src/cull.rs` equal to `select.wgsl` and `cull.wgsl`, and read depth with `textureSampleLevel` through the non-filtering `near` sampler: `textureLoad` on a depth texture returns 0 on WebGL2. `make test` translates the shaders to GLSL ES 3.0; `make webgl-check` compares the pictures. `overlay` does not run on WebGL2 yet and still uses `textureLoad`.
 - A WGSL module may not declare two resources at the same group and binding. Files with several entry points that bind differently (`env`, `ao`, `post`) are split into `//@ name` sections; `wgsl_section` builds one module per section.
 - Chromium's compiler (Tint) is stricter than naga: mixing `*` with `^`, `&` or `|` needs parentheses. `make test` validates every module with naga only, so a shader change also needs `make viewer-web-shots`.
 - `CameraUniform` and `LightingUniform` in `renderer.rs` mirror `Camera` and `Lighting` in `src/shaders/common.wgsl` field for field. Change both together. Cameras sit at a 512-byte stride for dynamic offsets.
