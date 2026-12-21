@@ -2,7 +2,7 @@
   "name": "@digital-twin-rs/web",
   "version": "0.1.0",
   "private": true,
-  "description": "The <digital-twin> custom element: the WebGPU viewer in a page, fed by the app or a runtime",
+  "description": "The <digital-twin> custom element: the WebGPU or WebGL2 viewer in a page, fed by the app or a runtime",
   "files": [
     "dist",
     "wasm"

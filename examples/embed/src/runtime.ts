@@ -10,6 +10,9 @@ twin.setAttribute(
   "runtime",
   new URLSearchParams(location.search).get("runtime") ?? DEFAULT_RUNTIME,
 );
+// ?backend=webgl (or webgpu) forces one graphics API.
+const backend = new URLSearchParams(location.search).get("backend");
+if (backend) twin.setAttribute("backend", backend);
 twin.addEventListener("twin-error", (e) => console.error(e.detail));
 
 twin.on("*", (e) => {
