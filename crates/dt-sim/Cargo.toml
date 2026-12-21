@@ -13,3 +13,8 @@ glam.workspace = true
 log.workspace = true
 serde.workspace = true
 wgpu.workspace = true
+rapier3d = { workspace = true, optional = true }
+
+[features]
+# Rigid bodies and contact events (CPU, rapier3d); the runtime enables it, browser builds leave it out.
+rigid = ["dep:rapier3d"]
