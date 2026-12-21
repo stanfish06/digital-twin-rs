@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh.md)
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D34 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, embedding, model walks and snapshots. The converter and CAD/point/splat loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
+Records D1 to D34 and D38 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, embedding, model walks and snapshots. The converter and CAD/point/splat loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
 
 ## Scope
 
@@ -18,7 +18,7 @@ Records D1 to D34 in `design.md` give the reason for each choice. `research/` ho
 
 **Decided.**
 
-- Targets are native desktop (Vulkan, Metal, DX12) and browser (wasm32 + WebGPU).
+- Targets are native desktop (Vulkan, Metal, DX12) and browser (wasm32 + WebGPU, with WebGL2 as the fallback).
 - The framework ships as library crates plus a runtime binary driven by a scene file.
 - First CAD sources are STEP and IGES, IFC, and tessellated formats (glTF, USD, FBX, OBJ).
 - The first twin is a factory or production line: thousands to about 1M parts, live PLC and sensor signals, local coordinates.
@@ -33,7 +33,7 @@ Records D1 to D34 in `design.md` give the reason for each choice. `research/` ho
 - 10k to 1M signals at 1 Hz to 1 kHz.
 - "Simple physics" means signal-driven fields for visualization and what-if exploration, not certified analysis.
 
-**Out of the first version.** WebGL2, geospatial reference systems and terrain, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
+**Out of the first version.** Geospatial reference systems and terrain, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
 
 ## Processes
 
@@ -53,7 +53,7 @@ The target processes share one set of library crates. Today `dt-viewer` owns the
 |---|---|---|
 | `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
 | `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model and offscreen rendering. Protocol adapters are planned. |
-| `dt-web` | wasm32 + WebGPU | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
+| `dt-web` | wasm32 + WebGPU or WebGL2 | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
 flowchart LR
@@ -194,6 +194,9 @@ section "Renderer"
   depends D20
   depends D21
   depends D22
+  depends D38
+  conclude cull_processor(webgl2, cpu)
+  conclude scene_table(webgl2, data_texture)
   conclude device_limits(webgpu_default)
   conclude mesh_draw_scheme(cluster_vertex_pulling)
   conclude wgpu_major(30)
@@ -206,7 +209,7 @@ section "Renderer"
 
 `dt-renderer` is a GPU-driven renderer on wgpu. Scene data lives in GPU storage buffers and compute passes decide what to draw.
 
-**Capability tiers.** `Core` uses only WebGPU core features and default limits and runs on every target. `Native` turns on a fast path when the adapter reports the feature it needs (indirect count, 64-bit atomics, mesh shaders). Both tiers share one code path, and a fast path replaces a single pass.
+**Capability tiers.** `Core` uses only WebGPU core features and default limits and runs on every target that has them. `WebGl2` is the browser fallback without storage buffers and compute (D38): scene tables are integer textures, the CPU culls, and UI panels are not drawn yet. `Native` is planned and turns on a fast path when the adapter reports the feature it needs (indirect count, 64-bit atomics, mesh shaders). All tiers share the raster and shading shaders, and a fast path replaces a single pass.
 
 **GPU scene.** Storage buffers hold instances (transform, mesh, material, per-instance state), clusters (bounds, offsets, LOD error), quantized vertices, indices and materials. The pack builder cuts each mesh into clusters of at most 128 triangles and builds a chain of simplified LODs.
 
@@ -596,6 +599,8 @@ Three adapters implement the trait: GPU (compute passes in WGSL), CPU (rapier3d 
 section "Web embedding"
   depends D2
   depends D30
+  depends D38
+  conclude browser_fallback(webgl2)
   conclude common_frame_path(browser)
   conclude frame_driver(browser, stage)
   conclude browser_input(page_or_runtime)
@@ -613,12 +618,12 @@ Web applications embed the twin with the `<digital-twin>` element (`packages/web
 
 | Direction | Element API |
 |---|---|
-| Scene and look | attributes `scene` (scene file URL), `view`, `hdr`, `exposure`, `wasm` (module URL override) |
+| Scene and look | attributes `scene` (scene file URL), `view`, `hdr`, `exposure`, `wasm` (module URL override), `backend` (`auto`, `webgpu`, `webgl`) |
 | Data in, from the app | `load(document)`, `write({path: value}, time?)` |
 | Data in, from a runtime | attribute `runtime` (stream URL); the runtime sends the document and signals |
 | Commands | `select(partId)`, `focusPart(partId)`, `goTo(view)`, `emit(type, data)` |
 | Events out | `twin-event` DOM events and `on(pattern, handler)` (`*`, `dt.part.*`, or one type): part clicks (with family and `n`) and hovers, panel buttons, keys, camera moves, app events |
-| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `connected()` |
+| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `connected()`, `activeBackend()` |
 
 Calls made before the viewer is ready run in order once it is. With a runtime the twin also sends its events to the runtime. The element renders a frame only when input, data, animation or a pending pick needs one.
 
@@ -626,7 +631,7 @@ Calls made before the viewer is ready run in order once it is. With a runtime th
 
 | | Native | Browser |
 |---|---|---|
-| GPU API | Vulkan, Metal, DX12 through wgpu | WebGPU, no WebGL2 fallback |
+| GPU API | Vulkan, Metal, DX12 through wgpu | WebGPU, or WebGL2 where it is missing (D38) |
 | Threads | Window thread, async I/O runtime, worker pool for decode | One wasm32 thread plus Web Workers for decode |
 | Memory | Host RAM | 4 GiB wasm32 limit, pools sized below it |
 | Asset access | Files and HTTP | HTTP range requests |

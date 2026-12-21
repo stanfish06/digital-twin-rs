@@ -35,10 +35,11 @@ flowchart LR
 | --- | --- |
 | `make viewer-shots` | 每个命名视角在 `shots/native` 中生成一个 PNG |
 | `make viewer-web-shots` | 每个命名视角在 `shots/web` 中生成一个 PNG，页面无 GPU 验证错误 |
+| `make webgl-check` | 在原生和 Chromium 中，每个命名视角的 WebGL2 图像与 WebGPU 图像相差超过 8/255 的像素不超过 0.05%；图像位于 `shots/webgl` |
 
 通过 `ARGS` 传入查看器参数。原生示例为 `ARGS="--hdr assets/env/empty_warehouse_01.hdr"`，浏览器示例为 `ARGS="--hdr empty_warehouse_01.hdr"`。`--debug N` 可查看反照率、法线、粗糙度、AO 和阴影视图。`make env-assets` 下载测试 HDRI。`make viewer` 与 `make viewer-web` 打开交互式查看器。
 
-`make test` 使用的 naga 接受某些 Chromium 编译器拒绝的 WGSL，因此着色器修改还需使用 `make viewer-web-shots` 验证。
+`make test` 使用的 naga 接受某些 Chromium 编译器拒绝的 WGSL，因此着色器修改还需使用 `make viewer-web-shots` 验证。修改 WebGL2 同样运行的着色器或通道（D38）时，使用 `make webgl-check` 验证：`make test` 只证明着色器可以转换为 GLSL ES 3.0，而原生 WebGL2 运行无法暴露仅由 GL 驱动产生的错误，例如不完整的深度纹理。
 
 ## 实时数据检查
 
@@ -85,16 +86,18 @@ flowchart LR
 
 ## 嵌入检查
 
-`make embed-test` 构建元素（`make web-embed`），对 `examples/embed` 执行类型检查，使用 `factory.json` 启动运行时与信号生成器，然后在 Nix Chromium（有界面、Vulkan 上的 WebGPU）中运行 Playwright 测试。`make embed-dev` 在 http://127.0.0.1:5173 提供手动检查示例；使用 `dt-browser` 打开。
+`make embed-test` 构建元素（`make web-embed`），对 `examples/embed` 执行类型检查，使用 `factory.json` 启动运行时与信号生成器，然后运行 Playwright 测试：Linux 上使用 Nix Chromium（有界面、Vulkan 上的 WebGPU），macOS 上使用已安装的 Google Chrome，也可通过 `DT_CHROMIUM` 指定其他可执行文件。`make embed-dev` 在 http://127.0.0.1:5173 提供手动检查示例；使用 `dt-browser` 打开，添加 `?backend=webgl` 可强制使用 WebGL2。测试在三个页面上运行：使用 WebGPU 的原生 HTML 页面和 React 页面，以及通过主机名 `twin.test` 打开的原生页面。后者不是安全上下文，浏览器不提供 WebGPU，元素因此回退到 WebGL2，并略去面板断言（D38）。
 
 | 测试 | 通过条件 |
 | --- | --- |
-| 渲染（原生页面和 React） | line HUD 的 Speed 仪表显示页面写入的值，`shots/embed/<page>.png` 显示带面板的场景 |
+| 渲染 | `activeBackend()` 返回预期的 API，line HUD 的 Speed 仪表显示页面写入的值，`shots/embed/<page>.png` 显示带面板的场景 |
 | 页面写入 | 移动速度滑块、取消 Running 勾选，仪表值先变为 95 再变为 0 |
 | 点击 | 点击场景后，页面日志中出现带部件 ID 的 `dt.part.click` 事件 |
 | 应用选择 | 对电机 3 执行 `select` 和 `focusPart`，返回 `source: app` 的点击事件，并打开标题为 "Motor 3" 且包含温度的 `motor-info` 面板（`shots/embed/<page>-selected.png`） |
 | 运动 | 将 `plant/robot/0/yaw` 从 0 写入 90，使机器人 0 的第一段连杆绕底座转动 90 度（`partSphere`），在 `shots/embed/<page>-robot-0.png` 和 `-robot-90.png` 中展示 |
 | 无卡顿 | 从页面加载到环绕、缩放和移动滑块的过程中，无持续达到 500 ms 的长任务 |
+| 回退 | `requestAdapter` 返回 null 或 `requestDevice` 失败时元素使用 WebGL2 绘制；没有 WebGPU 时设置 `backend="webgpu"`，`ready` 以具体原因拒绝 |
+| 切换后端 | 将 `backend` 属性由 WebGL2 改为 WebGPU 再改回，孪生每次重启后点击仍能返回零件 |
 | 运行时 | 运行时页面成功连接，运行时的 line 面板显示信号值，点击事件到达页面（`shots/embed/runtime.png`） |
 
 ## 基准测试
