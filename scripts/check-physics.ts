@@ -35,6 +35,7 @@
 // and OUT/physics.json with the events and step times.
 
 import { parseArgs } from "jsr:@std/cli@1/parse-args";
+import { armJoints, col, dot, findArm } from "./robot-arm.ts";
 
 const args = parseArgs(Deno.args, {
   string: ["url", "out", "robot", "storage"],
@@ -167,39 +168,10 @@ async function waitAsleep(what: string) {
   check(s.bodies.awake === 0, `${what}: every dynamic body sleeps within ${SETTLE_S} s`, s.bodies);
 }
 
-// Columns of a 3x4 row-major transform from the model API.
-const col = (r: number[], c: number) => [r[c], r[4 + c], r[8 + c]];
-const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const deg = (r: number) => (r * 180) / Math.PI;
-
-// Joint angles in degrees that level a robot's links and point them along horizontal \`dir\`.
-// Every link turns about the same y axis, so a link's tilt from vertical sums the bends above.
+// Joint angles in degrees that level a robot's links and point them along horizontal `dir`.
 function levelArm(nodes: any[], dir: number[]): { n: number; j: number[] } {
-  const base = nodes.find((x) => x.family === "robotbase");
-  const links: any[] = [];
-  let at = base.key;
-  for (;;) {
-    const next = nodes.find((x) => x.family === "robot" && x.mount === at);
-    if (!next) break;
-    links.push(next);
-    at = next.key;
-  }
-  if (links.length !== 5) throw new Error(`robot has ${links.length} links`);
-  const y = col(links[0].rest, 1);
-  const c = cross(y, [0, 0, 1]);
-  const len = Math.hypot(...c);
-  const d = c.map((v) => v / len);
-  const j = [0, 0, 0, 0, 0, 0];
-  let above = 0;
-  links.forEach((l, k) => {
-    const z = col(l.rest, 2);
-    const t = deg(Math.atan2(dot(z, d), z[2]));
-    j[k + 1] = k === 0 ? 90 - t : -(t - above);
-    above = t;
-  });
-  j[0] = deg(Math.atan2(cross(d, dir)[2], dot(d, dir)));
-  return { n: base.n, j };
+  const arm = findArm(nodes);
+  return { n: arm.n, j: armJoints(arm, dir, [90, 90, 90, 90, 90]) };
 }
 
 if (args.free) {

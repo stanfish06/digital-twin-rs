@@ -25,6 +25,9 @@ pub struct FactoryParams {
     pub detail: f32,
     /// Dimension variants per part family. Each line draws one, so unique meshes grow with it.
     pub variety: u32,
+    /// Adds the handling cell to line 0: a small and a large crate on the conveyor ahead of its
+    /// first robot, and an empty pallet beside that robot. It takes the place of parts at the end.
+    pub cell: bool,
 }
 
 impl Default for FactoryParams {
@@ -34,6 +37,7 @@ impl Default for FactoryParams {
             seed: 1,
             detail: 1.0,
             variety: 8,
+            cell: false,
         }
     }
 }
@@ -49,6 +53,7 @@ struct Builder {
     rng: fastrand::Rng,
     detail: f32,
     variety: u32,
+    cell: bool,
     /// Parent of the instances `put` adds, set by `under`.
     parent: Option<u32>,
     /// Group of the instances and groups added, set by `group`.
@@ -105,6 +110,7 @@ impl Builder {
             rng: fastrand::Rng::with_seed(params.seed),
             detail: params.detail,
             variety: params.variety,
+            cell: params.cell,
             parent: None,
             group: None,
             groups: Vec::new(),
@@ -847,6 +853,18 @@ impl Builder {
         }
     }
 
+    /// Crates on the conveyor and a pallet for the line's first robot, which stands at x = 9 m.
+    fn cell(&mut self, o: Affine3A, v: u32) {
+        // The rollers' tops: `conveyor_segment` puts their axes at 0.9 m.
+        let top = 0.9 + (60 + 5 * (v % 3)) as f32 / 2000.0;
+        for (size, x, c) in [(400, 6.5, color::GREEN), (600, 4.5, color::ORANGE)] {
+            let mesh = self.crate_box(size);
+            self.put(mesh, o * at(Vec3::new(x, 0.0, top)), c);
+        }
+        let pallet = self.pallet();
+        self.put(pallet, o * at(Vec3::new(6.8, -2.2, 0.0)), color::CONCRETE);
+    }
+
     /// The `index`th production line with its origin at the conveyor start, X along the line.
     /// Each conveyor segment, machine and robot, and the line-long rack, tray, fence and storage,
     /// is a station: a group of the line that also joins the zone it stands in.
@@ -893,6 +911,12 @@ impl Builder {
             let p = props(json!({"type": "storage rack", "bays": 3, "levels": 4}));
             let (k, n) = (format!("{key}/storage"), format!("{name} storage"));
             b.station(k, n, p, st, |b| b.storage(st));
+            if b.cell && index == 0 {
+                let p = props(json!({"type": "handling cell"}));
+                b.station(format!("{key}/cell"), format!("{name} handling cell"), p, o, |b| {
+                    b.cell(o, v)
+                });
+            }
         });
     }
 
@@ -980,7 +1004,11 @@ fn prune(mut groups: Vec<Group>, parts: usize) -> Vec<Group> {
 pub fn factory(params: &FactoryParams) -> Scene {
     // Measure one line to size the hall grid.
     let per_line = {
-        let mut probe = Builder::new(params);
+        // Without the cell, which must not change the layout.
+        let mut probe = Builder::new(&FactoryParams {
+            cell: false,
+            ..params.clone()
+        });
         probe.line(Affine3A::IDENTITY, 0);
         probe.instances.len().max(1)
     };
@@ -1165,6 +1193,30 @@ mod tests {
             );
         }
         assert!(s.meshes.iter().all(|m| m.triangle_count() > 0));
+    }
+
+    #[test]
+    fn the_cell_adds_two_crates_and_a_pallet_to_the_first_line() {
+        let plain = FactoryParams {
+            parts: 5_000,
+            ..Default::default()
+        };
+        let cell = factory(&FactoryParams {
+            cell: true,
+            ..plain.clone()
+        });
+        let plain = factory(&plain);
+        assert_eq!((plain.instances.len(), cell.instances.len()), (5_000, 5_000));
+        assert!(plain.groups.iter().all(|g| g.key != "line/0/cell"));
+        let g = cell.groups.iter().find(|g| g.key == "line/0/cell").unwrap();
+        let first = g.parts[0] as usize;
+        // Everything before the cell is as it was without it.
+        assert!(plain.names[..first] == cell.names[..first]);
+        let mesh = |&p: &u32| cell.meshes[cell.instances[p as usize].mesh as usize].name.as_str();
+        assert_eq!(
+            g.parts.iter().map(mesh).collect::<Vec<_>>(),
+            ["crate_400", "crate_600", "pallet"]
+        );
     }
 
     #[test]

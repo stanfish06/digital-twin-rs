@@ -169,6 +169,112 @@
           "gap": 8
         }
       ]
+    },
+    {
+      "id": "belt",
+      "title": "Conveyor",
+      "rows": [
+        {
+          "label": "Speed",
+          "signal": "belt/speed",
+          "unit": "m/s",
+          "digits": 2
+        },
+        {
+          "row": [
+            {
+              "button": "Stop",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "0.25 m/s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0.25
+                  }
+                }
+              ]
+            },
+            {
+              "button": "0.5 m/s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0.5
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    },
+    {
+      "id": "gripper",
+      "title": "Robot {n}",
+      "rows": [
+        {
+          "label": "Gripper load",
+          "signal": "gripper/{n}/load",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "label": "Limit",
+          "signal": "gripper/{n}/limit",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "300 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "gripper/{n}/limit",
+                    "value": 300
+                  }
+                }
+              ]
+            },
+            {
+              "button": "800 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "gripper/{n}/limit",
+                    "value": 800
+                  }
+                }
+              ]
+            },
+            {
+              "button": "Let go",
+              "do": [
+                {
+                  "set": {
+                    "signal": "gripper/{n}/on",
+                    "value": 0
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
     }
   ],
   "rules": [
@@ -180,6 +286,28 @@
       "do": [
         {
           "open": "crate"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "roller"
+      },
+      "do": [
+        {
+          "open": "belt"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "robotbase"
+      },
+      "do": [
+        {
+          "open": "gripper"
         }
       ]
     },
@@ -272,6 +400,19 @@
         "select": {
           "mesh": "post_60x760"
         }
+      },
+      {
+        "id": "rollers",
+        "select": {
+          "family": "roller"
+        },
+        "surface": [
+          {
+            "signal": "belt/speed"
+          },
+          0,
+          0
+        ]
       }
     ],
     "ignore": [
@@ -290,6 +431,25 @@
         "b": {
           "mesh": "plate_10000x10000x200"
         }
+      }
+    ],
+    "holds": [
+      {
+        "id": "robot-grippers",
+        "by": {
+          "mesh": "robot_link_150_*"
+        },
+        "take": {
+          "family": "crate"
+        },
+        "when": {
+          "signal": "gripper/{root.n}/on"
+        },
+        "reach": 0.1,
+        "limit": {
+          "signal": "gripper/{root.n}/limit"
+        },
+        "load": "gripper/{root.n}/load"
       }
     ],
     "forces": [

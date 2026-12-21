@@ -39,6 +39,9 @@ struct Args {
     /// Unique mesh variants per part family.
     #[arg(long, default_value_t = 8)]
     variety: u32,
+    /// Add the handling cell to line 0, as dt-runtime's --cell does.
+    #[arg(long)]
+    cell: bool,
     /// Window or screenshot size.
     #[arg(long, default_value_t = 1920)]
     width: u32,
@@ -110,7 +113,8 @@ struct Args {
 
 impl Args {
     fn scene_file(&self) -> String {
-        format!("viewer-{}-s{}-v{}.bin", self.parts, self.seed, self.variety)
+        let cell = if self.cell { "-cell" } else { "" };
+        format!("viewer-{}-s{}-v{}{cell}.bin", self.parts, self.seed, self.variety)
     }
 
     /// Adds the --look camera to the named views and starts there.
@@ -165,6 +169,7 @@ fn build_scene(args: &Args) -> (RenderScene, Meta) {
         parts: args.parts,
         seed: args.seed,
         variety: args.variety,
+        cell: args.cell,
         ..Default::default()
     });
     let (g, meta) = dt_viewer::prepare(&scene);

@@ -249,7 +249,7 @@ pub struct Motions {
 }
 
 /// Fills the motion template variables for part `i`.
-fn expand(template: &str, parts: &[MotionPart], i: usize) -> String {
+pub(crate) fn expand(template: &str, parts: &[MotionPart], i: usize) -> String {
     if !template.contains('{') {
         return template.to_owned();
     }
