@@ -1,6 +1,6 @@
 # crates/dt-sim
 
-Field-based simulation module: fixed-step solver scheduler, obstacle signed-distance field bake, and WebGPU compute particle advection with curl turbulence, thermal buoyancy, obstacle deflection and probe readback; behind the `rigid` feature, rapier3d rigid bodies with contact reports. Read `docs/architecture.md` (Simulation, Rigid bodies) and records D17 and D35 in `docs/design.md`.
+Field-based simulation module: fixed-step solver scheduler, obstacle signed-distance field bake, and WebGPU compute particle advection with curl turbulence, thermal buoyancy, obstacle deflection and probe readback; behind the `rigid` feature, rapier3d rigid bodies with contact reports. Read `docs/architecture.md` (Simulation, Rigid bodies) and records D17, D35 and D37 in `docs/design.md`.
 
 ## Layout
 
@@ -9,7 +9,7 @@ Field-based simulation module: fixed-step solver scheduler, obstacle signed-dist
 - `src/scheduler.rs`: `Scheduler` fixed-dt accumulator with sub-step cap, pause, single-step, time scale and step budget.
 - `src/obstacle.rs`: `ObstacleBox` and `ObstacleSdf` (exact 3-pass Felzenszwalb-Huttenlocher 3D Euclidean distance transform plus central-difference normals packed into `vec4<f32>` for WebGPU core storage reads).
 - `src/particles.rs`: `ParticleSolver`, `ParticleConfig`, `ParticleRecord` (48-byte GPU layout), `Emitter`, `WindParams`, `ParticleStats`, CPU field evaluator and async GPU probe readback.
-- `src/rigid.rs` (feature `rigid`): `RigidWorld` on rapier3d (`PhysicsWorld`): convex hull shapes (`add_hull`, a box for flat meshes), static, kinematic and dynamic bodies, ignore rules and mounted pairs (`Hooks`), impulses and resets, `step` with the exact touch test (`BEGIN_DIST`, `END_DIST`, `END_STEPS`) returning `ContactEvent`s, `touching`, `moved` (dynamic poses to report).
+- `src/rigid.rs` (feature `rigid`): `RigidWorld` on rapier3d (`PhysicsWorld`): convex hull shapes (`add_hull`, a box for flat meshes), static, kinematic and dynamic bodies, ignore rules and mounted pairs (`Hooks`), impulses and resets, `apply_forces` (`Force`: push, spring, drag; D37) with `spring_load` for the stability limit, `step` with the exact touch test (`BEGIN_DIST`, `END_DIST`, `END_STEPS`) returning `ContactEvent`s, `touching`, `loads` (contact force per body), `moved` (dynamic poses to report).
 - `src/shaders/advect.wgsl`, `src/shaders/probe.wgsl`: WebGPU core compute shaders for particle advection and probe sampling.
 
 ## Rules
@@ -18,5 +18,6 @@ Field-based simulation module: fixed-step solver scheduler, obstacle signed-dist
 - Builds for `wasm32`: no threads, no filesystem I/O, no tokio.
 - The `rigid` feature is for the runtime only; `crates/dt-runtime/Cargo.toml` enables it, and browser builds must not pull rapier3d in. rapier3d 0.36 uses glam 0.32 through glamx while the workspace uses glam 0.33: convert through components (`to_pose`, `vec3`, `vector`), never by type.
 - `RigidWorld::step` visits only moving bodies (stirred in the last two steps, or awake dynamic bodies); rapier finds contacts from the poses at the start of a step, so a stirred body stays moving one step longer. Compare rotations with `turn`, not `angle_between`, whose acos is about 4e-4 rad off for equal rotations in f32.
+- Contact forces come from `solved_impulse`, never from rapier's `total_impulse*`, which also counts points the solver left out of the step.
 - Use only WebGPU core features and default limits (D2): pack SDF normals and distance into a storage buffer (`array<vec4<f32>>`) rather than a filterable 3D float texture. Parenthesize bitwise/multiply expressions for Chromium Tint.
 - Every `FieldDesc` carries explicit `provenance` and `unit` (D17).

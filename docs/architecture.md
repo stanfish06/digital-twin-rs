@@ -451,8 +451,9 @@ flowchart LR
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
 | `dt.ui.button` | `panel`, `node` (index path in the panel body), `label`, `part_id`, `instance` |
 | `dt.key.down` | `key`; Escape closes pop-up world panels (those without `at`) |
-| `dt.contact.begin` | From the runtime (D35): `a`, `b` (part id, name, family, `n`, kind, mass of dynamic bodies), `point`, `normal` (a to b), `depth`, `speed`, `sim_time` |
+| `dt.contact.begin` | From the runtime (D35): `a`, `b` (part id, name, family, `n`, kind, mass of dynamic bodies), `point`, `normal` (a to b), `depth`, `speed`, `force` (N), `sim_time` |
 | `dt.contact.end` | From the runtime: `a`, `b`, `duration`, `sim_time` |
+| `dt.force.over`, `dt.force.clear` | From the runtime (D37): `body`, `force` and `limit` in N, `sim_time` |
 
 ### API
 
@@ -485,7 +486,7 @@ The control plane is REST with JSON. The implemented routes are marked built in 
 | `/v1/model`, `/v1/model/nodes` | Built: the part model's summary, and paged walks of its containment graph, of the whole twin or of one subsystem by `root` and `depth`, with optional live fields (D33) |
 | `/v1/model/meshes`, `/v1/model/meshes/{name}` | Built: the mesh list with counts and boxes, and one mesh as binary glTF |
 | `/v1/snapshots` | Built: `POST` renders a PNG of a named view, a fitted subsystem or a given camera with live state; `GET` lists the views and the renderer's status (D34, runtime started with `--render`) |
-| `/v1/physics`, `/v1/physics/contacts` | Built: simulation status and the pairs touching now; `POST /v1/physics:impulse` and `:reset` act on dynamic bodies (D35) |
+| `/v1/physics`, `/v1/physics/contacts` | Built: simulation status and the pairs touching now with their forces; `POST /v1/physics:impulse` and `:reset` act on dynamic bodies (D35) |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
 | `/v1/stream` | Built: WebSocket upgrade for the data plane |
@@ -599,22 +600,26 @@ Three adapters implement the trait: GPU (compute passes in WGSL), CPU (user Rust
 section "Rigid bodies"
   depends D31
   depends D35
+  depends D37
   conclude physics_owner(runtime)
   conclude contact_report(event_bus)
   conclude contact_test(exact_query)
   conclude free_body_pose(signals)
+  conclude force_owner(runtime)
+  conclude force_reading(solved_impulse)
   at crates/dt-runtime/src/physics.rs "fn an_arm_swung_through_the_fence_begins_and_ends_contacts_and_latches_the_fence_alarm"
 ```
 
-With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses, steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns pairs that start or stop touching into events, rule writes and signals. No GPU; the browser build does not link rapier.
+With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses and `forces` on dynamic bodies (D37), steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns pairs that start or stop touching and forces over a limit into events, rule writes and signals. No GPU; the browser build does not link rapier.
 
 ```mermaid
 flowchart LR
   SIG["Hub signals"] --> W["RigidWorld.step"]
   CMD["impulse, reset"] --> W
-  W --> EV["dt.contact.*"]
+  BTN["dt.ui.button"] -->|"force inputs"| SIG
+  W --> EV["dt.contact.*, dt.force.*"]
   EV --> RU["rules"]
-  W --> OUT["contacts, poses"]
+  W --> OUT["contacts, forces, poses"]
   RU --> SIG
   OUT --> SIG
 ```
@@ -622,11 +627,12 @@ flowchart LR
 | `physics` field | Meaning |
 |---|---|
 | `rate_hz`, `gravity` | Default 60 Hz (at most 1000) and `[0, 0, -9.81]` m/s² |
-| `bodies` | `id`, `select` (family, mesh glob, part ids), `kind` (`auto`, `static`, `kinematic`, `dynamic`), `density`, `friction`, `restitution` |
+| `bodies` | `id`, `select` (family, mesh glob, part ids), `kind` (`auto`, `static`, `kinematic`, `dynamic`), `density`, `friction`, `restitution`, `force_limit` (N) |
+| `forces` | `id`, `select` (dynamic bodies) and one of `push` (`force`, `frame`, `at`), `spring` (`to` a `point` or `part`, `at`, `length`, `stiffness`, `damping`), `drag` (`flow`, `area`, `cd`, `density`) |
 | `ignore` | Up to 64 selection pairs that never touch |
 | `rules` | `on`, optional `select` (the subject side), `do` with `set` or `toggle` |
 
-Signals: `physics/{part_id}/contacts`, and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
+Signals: `physics/{part_id}/contacts`, `physics/{part_id}/force` (sum of its contacts' normal forces, N), and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
 
 ## Web embedding
 

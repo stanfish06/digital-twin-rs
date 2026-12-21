@@ -7,7 +7,8 @@
 //! `--connect ws://host:port/v1/stream` joins a `dt-runtime`: bindings and signals restyle
 //! parts live, and hovering, clicking (selects the part) and moving the camera send
 //! `dt.part.hover`, `dt.part.click` and `dt.camera.move` events. With `--shots`, `--pick X,Y`
-//! clicks that pixel in the first view and also writes `<view>-picked.png`.
+//! clicks that pixel in the first view and also writes `<view>-picked.png`; `--press` then clicks a
+//! button of an open panel.
 //!
 //! Natively the viewer generates and prepares the scene itself. The browser build (wasm32) loads
 //! a scene file written by `--export-scene` and takes its arguments from the page URL.
@@ -46,6 +47,10 @@ struct Args {
     /// Named view to start at.
     #[arg(long, default_value = "closeup")]
     view: String,
+    /// Start at a camera of your own, in meters: EX,EY,EZ,TX,TY,TZ (eye, then target). --views
+    /// names it "look".
+    #[arg(long, allow_hyphen_values = true)]
+    look: Option<String>,
     /// Render every named view (or only those in --views) to DIR/<view>.png and exit. Shots with
     /// panels also write DIR/<view>-ui.json, shots with scene overlays DIR/<view>-scene.json,
     /// shots with document motions DIR/<view>-motion.json.
@@ -87,6 +92,10 @@ struct Args {
     /// <view>-moved.png (the camera turned 25 degrees) with their UI trees.
     #[arg(long)]
     pick: Option<String>,
+    /// With --pick: after its click, click the button at node PATH of panel ID, given as ID:PATH
+    /// (e.g. crate:2.1), render --frames frames and write <view>-pressed.png with its UI tree.
+    #[arg(long, requires = "pick")]
+    press: Option<String>,
     /// With --shots and --connect: how long to wait for the document and signals before rendering.
     #[arg(long, default_value_t = 3000)]
     wait_ms: u64,
@@ -102,6 +111,27 @@ struct Args {
 impl Args {
     fn scene_file(&self) -> String {
         format!("viewer-{}-s{}-v{}.bin", self.parts, self.seed, self.variety)
+    }
+
+    /// Adds the --look camera to the named views and starts there.
+    fn add_look(&mut self, views: &mut Vec<View>) -> Result<()> {
+        let Some(look) = &self.look else { return Ok(()) };
+        let v = look
+            .split(',')
+            .map(|x| x.trim().parse::<f32>())
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .filter(|v| v.iter().all(|x| x.is_finite()));
+        let Some(&[ex, ey, ez, tx, ty, tz]) = v.as_deref() else {
+            anyhow::bail!("--look takes EX,EY,EZ,TX,TY,TZ");
+        };
+        views.push(View {
+            name: "look".into(),
+            keys: vec![([ex, ey, ez], [tx, ty, tz])],
+            fov_y_deg: 60.0,
+        });
+        self.view = "look".into();
+        Ok(())
     }
 
     fn sky(&self) -> Sky {
@@ -246,6 +276,13 @@ async fn render_shots(
         }
         None => None,
     };
+    let press_at: Option<(&str, Vec<usize>)> = match &args.press {
+        Some(p) => {
+            let (panel, path) = p.split_once(':').context("--press takes ID:PATH")?;
+            Some((panel, path.split('.').map(str::parse).collect::<Result<_, _>>()?))
+        }
+        None => None,
+    };
     let (w, h) = (args.width, args.height);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     // A validation error (e.g. a shader the browser's compiler rejects) fails the run instead of
@@ -307,8 +344,12 @@ async fn render_shots(
     {
         jobs.insert(1, (format!("{name}-picked"), v, 0.0, true));
         jobs.insert(2, (format!("{name}-moved"), v, 25.0, false));
+        if press_at.is_some() {
+            jobs.insert(2, (format!("{name}-pressed"), v, 0.0, false));
+        }
     }
-    for (name, v, yaw, picked) in jobs {
+    let pressed_job = press_at.is_some().then_some(2);
+    for (job, (name, v, yaw, picked)) in jobs.into_iter().enumerate() {
         let (eye, target) = v.pose(0.0);
         let eye = target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target);
         let cam = Camera {
@@ -333,6 +374,27 @@ async fn render_shots(
             };
             log::info!("pick at ({x}, {y}): {:?}", pick.hit);
             twin.on_pick(pick, true);
+        }
+        if pressed_job == Some(job)
+            && let Some((panel, path)) = &press_at
+        {
+            // The middle of the button as the last shot placed it, through the same hit test as
+            // a pointer click.
+            let tree = ui.tree();
+            let rect = tree
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["key"] == *panel)
+                .flat_map(|p| p["button_rects"].as_array().into_iter().flatten())
+                .find(|b| b["path"] == serde_json::json!(path))
+                .and_then(|b| serde_json::from_value::<[f32; 4]>(b["rect"].clone()).ok())
+                .with_context(|| format!("no button {path:?} on an open panel {panel:?}"))?;
+            let hit = ui
+                .hit((rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5)
+                .context("another panel or the screen edge covers the button")?;
+            let button = hit.button.context("the click missed the button")?;
+            twin.press(&hit.key, &button);
         }
         // Timed frames: data keeps arriving, springs move, panels repaint.
         let mut timing: Vec<(f64, f64)> = Vec::new();
@@ -729,8 +791,8 @@ impl ApplicationHandler for App {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
-    let args = Args::parse();
-    let (scene, meta) = build_scene(&args);
+    let mut args = Args::parse();
+    let (scene, mut meta) = build_scene(&args);
     if let Some(dir) = &args.export_scene {
         let path = std::path::Path::new(dir).join(args.scene_file());
         std::fs::create_dir_all(dir)?;
@@ -742,6 +804,7 @@ fn main() -> Result<()> {
         Some(p) => Some(std::fs::read(p).with_context(|| format!("reading {p}"))?),
         None => None,
     };
+    args.add_look(&mut meta.views)?;
     let (env, light) = environment(&args, hdr)?;
     let mut twin = Twin::new("viewer-native", &scene, &meta, args.connect.as_deref());
     if let Some(dir) = &args.shots {
@@ -768,7 +831,7 @@ fn main() {
     use winit::platform::web::EventLoopExtWebSys;
     g1_common::web::install_panic_hook();
     g1_common::web::init_logger(&["dt_viewer", "dt_renderer"]);
-    let args = match Args::try_parse_from(g1_common::web::url_args("dt-viewer")) {
+    let mut args = match Args::try_parse_from(g1_common::web::url_args("dt-viewer")) {
         Ok(a) => a,
         Err(e) => return g1_common::web::done(&e.to_string()),
     };
@@ -777,7 +840,8 @@ fn main() {
             let url = format!("../scenes/{}", args.scene_file());
             let bytes = g1_common::web::fetch_bytes(&url).await.map_err(anyhow::Error::msg)?;
             let (meta, scene) = RenderScene::from_bytes(&bytes).with_context(|| format!("parsing {url}"))?;
-            let meta = parse_meta(&meta)?;
+            let mut meta = parse_meta(&meta)?;
+            args.add_look(&mut meta.views)?;
             let hdr = match &args.hdr {
                 Some(name) => Some(
                     g1_common::web::fetch_bytes(&format!("../env/{name}"))

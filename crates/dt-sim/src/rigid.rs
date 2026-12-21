@@ -15,6 +15,10 @@
 //! Static-static pairs never touch. Kinematic-static and kinematic-kinematic pairs report
 //! contacts without pushing each other; pairs with a dynamic body are solved. Mounted pairs
 //! (`ignore_pair`) and pairs that share an ignore rule (`BodyDesc::ignore`) never touch.
+//!
+//! `apply_forces` puts pushes, springs and drag (record D37) on dynamic bodies for the next step,
+//! and each contact reports the normal force the solver gave it (`Contact::force`, summed per body
+//! by `loads`).
 
 use glam::{Affine3A, Quat, Vec3};
 use rapier3d::geometry::{ActiveCollisionTypes, ColliderBuilder, SharedShape, SolverFlags};
@@ -34,6 +38,16 @@ pub const END_STEPS: u64 = 3;
 const QUERY_DIST: f32 = 0.5;
 /// Kinematic poses closer than this (m, rad) to the current one are the same pose.
 const SAME_POSE: f32 = 1e-6;
+/// A body's applied force (N) and torque (N m) changed when they differ from the last by more
+/// than this, or by more than `SAME_FORCE_REL` of their size.
+const SAME_FORCE: f32 = 0.01;
+const SAME_FORCE_REL: f32 = 1e-3;
+/// A forced body that nothing carries stays awake while its forces and gravity leave more than
+/// this acceleration, m/s^2: the solver would put a slow swing to sleep off its balance.
+const BALANCED: f32 = 0.01;
+/// Springs on one body whose `RigidWorld::spring_load` adds up to more than this are refused. The
+/// forces are held constant over a step, and springs on two bodies diverge above 2.
+pub const MAX_SPRING_LOAD: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BodyId(pub u32);
@@ -111,6 +125,39 @@ pub struct Contact {
     /// Speed at which the bodies approached along the normal at that point at the start of the
     /// step, m/s.
     pub speed: f32,
+    /// Normal force in N the solver applied to keep the bodies apart, averaged over the step; an
+    /// impact is spread over it. 0 for pairs without a dynamic body, which are not solved.
+    pub force: f32,
+}
+
+/// A force on a dynamic body for one step, in N, m and s. An `at` is a point in the body's
+/// frame; `None` is its center of mass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Force {
+    /// `force` in world axes, or in the body's when `local`.
+    Push { force: Vec3, local: bool, at: Option<Vec3> },
+    /// A spring and damper to `to`: pulls when longer than `length`, pushes when shorter, and
+    /// `damping` (N s/m) resists the change of length. The other end feels the opposite force.
+    Spring {
+        to: Anchor,
+        at: Option<Vec3>,
+        length: f32,
+        stiffness: f32,
+        damping: f32,
+    },
+    /// Quadratic drag toward a `flow` in m/s: `factor * |v| * v` for the flow's velocity `v`
+    /// relative to the body. `factor` is half of density times drag coefficient times area, kg/m.
+    Drag { flow: Vec3, factor: f32 },
+}
+
+/// The far end of a spring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Anchor {
+    /// A world point.
+    World(Vec3),
+    /// A point in another body's frame, or its center of mass. Static and kinematic bodies hold
+    /// the spring without moving.
+    Body(BodyId, Option<Vec3>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,6 +237,9 @@ pub struct RigidWorld {
     settling: Vec<u32>,
     /// Dynamic bodies that moved since `moved` last reported them, or are still awake.
     dirty: BTreeSet<u32>,
+    /// Force and torque about the center of mass on each body `apply_forces` acts on, as they
+    /// were when the body was last awake.
+    applied: BTreeMap<u32, (Vec3, Vec3)>,
     steps: u64,
 }
 
@@ -210,6 +260,22 @@ fn from_pose(p: &Pose) -> Affine3A {
 /// in f32 (about 4e-4 rad for equal rotations).
 fn turn(a: Rotation, b: Rotation) -> f32 {
     2.0 * (a - b).length().min((a + b).length())
+}
+
+/// Sum of the normal impulses (N s) the solver applied to a pair in the last step. Rapier's own
+/// `total_impulse_magnitude` also counts manifold points the solver left out this step (it keeps
+/// four of a larger face), which still hold the impulse of an earlier one.
+fn solved_impulse(pair: &rapier3d::geometry::ContactPair) -> f32 {
+    pair.solver_manifolds()
+        .iter()
+        .flat_map(|m| {
+            m.data.solver_contacts.iter().filter_map(|c| {
+                // Bit 31 marks a new contact; the rest is the point's index.
+                let i = c.contact_id[0] & !(1 << 31);
+                m.points.get(i as usize).map(|p| p.data.impulse)
+            })
+        })
+        .sum()
 }
 
 fn vec3(v: Vector) -> Vec3 {
@@ -234,6 +300,7 @@ impl RigidWorld {
             stirred: Vec::new(),
             settling: Vec::new(),
             dirty: BTreeSet::new(),
+            applied: BTreeMap::new(),
             steps: 0,
         }
     }
@@ -381,6 +448,184 @@ impl RigidWorld {
         true
     }
 
+    fn body(&self, id: BodyId) -> &rapier3d::dynamics::RigidBody {
+        &self.world.bodies[self.bodies[id.0 as usize].handle]
+    }
+
+    /// World position of the body's center of mass.
+    pub fn center_of_mass(&self, id: BodyId) -> Vec3 {
+        vec3(self.body(id).center_of_mass())
+    }
+
+    /// World position of `at` in the body's frame, or of its center of mass.
+    fn point(&self, id: BodyId, at: Option<Vec3>) -> Vec3 {
+        at.map_or_else(|| self.center_of_mass(id), |p| self.pose(id).transform_point3(p))
+    }
+
+    /// Replaces the forces on dynamic bodies for the next step and returns the world force each
+    /// entry puts on its body, in order (zero on bodies of other kinds). A sleeping body wakes
+    /// only when its total changes, so one held still by friction under a steady push sleeps; one
+    /// that hangs free sleeps once its forces balance.
+    pub fn apply_forces(&mut self, forces: &[(BodyId, Force)]) -> Vec<Vec3> {
+        // Bodies forced before start from zero, which releases those no entry names now.
+        let mut total: BTreeMap<u32, (Vec3, Vec3)> =
+            self.applied.keys().map(|&i| (i, (Vec3::ZERO, Vec3::ZERO))).collect();
+        // Drag grows by 2 * factor * |v| per m/s. Held constant over a step it overshoots its
+        // balance once these slopes add up to more than mass / dt on a body; its drags are then
+        // scaled down to that, which is a Newton step toward the balance.
+        let mut drag: BTreeMap<u32, f32> = BTreeMap::new();
+        for &(id, force) in forces {
+            if let Force::Drag { flow, factor } = force {
+                *drag.entry(id.0).or_default() += 2.0 * factor * (flow - self.velocity(id)).length();
+            }
+        }
+        let mut out = Vec::with_capacity(forces.len());
+        for &(id, force) in forces {
+            if self.kind(id) != BodyKind::Dynamic {
+                out.push(Vec3::ZERO);
+                continue;
+            }
+            let com = vec3(self.body(id).center_of_mass());
+            let mut add = |id: BodyId, f: Vec3, arm: Vec3| {
+                let t = total.entry(id.0).or_default();
+                t.0 += f;
+                t.1 += arm.cross(f);
+            };
+            let f = match force {
+                Force::Push { force, local, at } => {
+                    let f = if local {
+                        self.pose(id).transform_vector3(force)
+                    } else {
+                        force
+                    };
+                    add(id, f, self.point(id, at) - com);
+                    f
+                }
+                Force::Spring {
+                    to,
+                    at,
+                    length,
+                    stiffness,
+                    damping,
+                } => {
+                    let a = self.point(id, at);
+                    let (b, vb) = match to {
+                        Anchor::World(p) => (p, Vec3::ZERO),
+                        Anchor::Body(other, q) => {
+                            let b = self.point(other, q);
+                            (b, vec3(self.body(other).velocity_at_point(vector(b))))
+                        }
+                    };
+                    let va = vec3(self.body(id).velocity_at_point(vector(a)));
+                    let d = b - a;
+                    // Coinciding ends give no direction to push in.
+                    let n = d.try_normalize().unwrap_or(Vec3::ZERO);
+                    let f = n * (stiffness * (d.length() - length) + damping * (vb - va).dot(n));
+                    add(id, f, a - com);
+                    if let Anchor::Body(other, _) = to
+                        && self.kind(other) == BodyKind::Dynamic
+                    {
+                        add(other, -f, b - vec3(self.body(other).center_of_mass()));
+                    }
+                    f
+                }
+                Force::Drag { flow, factor } => {
+                    let v = flow - self.velocity(id);
+                    let most = self.body(id).mass() / self.dt();
+                    let f = v * factor * v.length() * (most / drag[&id.0].max(most));
+                    add(id, f, Vec3::ZERO);
+                    f
+                }
+            };
+            out.push(f);
+        }
+        // Bodies in a contact that carries something, which may balance the rest of their forces.
+        let held: BTreeSet<u32> = self
+            .touching
+            .values()
+            .filter(|t| t.contact.force > 0.0)
+            .flat_map(|t| [t.contact.a.0, t.contact.b.0])
+            .collect();
+        let same = |a: Vec3, b: Vec3| (a - b).length() <= SAME_FORCE.max(SAME_FORCE_REL * b.length());
+        for (i, (f, t)) in total {
+            let was = self.applied.get(&i).copied().unwrap_or_default();
+            let changed = !(same(f, was.0) && same(t, was.1));
+            let rb = &mut self.world.bodies[self.bodies[i as usize].handle];
+            // Kept as it was while asleep, so a slow ramp adds up until it wakes the body.
+            if rb.is_sleeping() && !changed {
+                continue;
+            }
+            rb.reset_forces(false);
+            rb.reset_torques(false);
+            rb.add_force(vector(f), false);
+            rb.add_torque(vector(t), false);
+            let hangs = f != Vec3::ZERO && !held.contains(&i);
+            let pull = f * rb.mass_properties().local_mprops.inv_mass + vec3(self.world.gravity);
+            if changed || (hangs && pull.length() > BALANCED) {
+                rb.wake_up(true);
+                self.stirred.push(i);
+            }
+            if f == Vec3::ZERO && t == Vec3::ZERO {
+                self.applied.remove(&i);
+            } else {
+                self.applied.insert(i, (f, t));
+            }
+        }
+        out
+    }
+
+    /// How much of the stable range a spring attached to the body at `at` uses at this step
+    /// length: `(k dt^2 + 2 c dt)` over the least mass it can feel there, turning included. The
+    /// sum over a body's springs must stay at or below `MAX_SPRING_LOAD`. 0 for bodies that are
+    /// not dynamic.
+    pub fn spring_load(&self, id: BodyId, at: Option<Vec3>, stiffness: f32, damping: f32) -> f32 {
+        if self.kind(id) != BodyKind::Dynamic {
+            return 0.0;
+        }
+        let m = &self.body(id).mass_properties().local_mprops;
+        let arm = at.map_or(Vec3::ZERO, |p| p - vec3(m.local_com));
+        let turn = vec3(m.inv_principal_inertia).max_element();
+        let dt = self.dt();
+        (stiffness * dt * dt + 2.0 * damping * dt) * (m.inv_mass + arm.length_squared() * turn)
+    }
+
+    /// Mean area in m^2 the body shows a flow, over all directions: a quarter of its surface,
+    /// which is exact for convex shapes (Cauchy).
+    pub fn mean_area(&self, id: BodyId) -> f32 {
+        let Some(&c) = self.body(id).colliders().first() else {
+            return 0.0;
+        };
+        let shape = self.world.colliders[c].shape();
+        let (p, tris) = if let Some(h) = shape.as_convex_polyhedron() {
+            h.to_trimesh()
+        } else if let Some(b) = shape.as_cuboid().or_else(|| {
+            // `add_hull` wraps the box of a flat mesh in a compound.
+            shape.as_compound().and_then(|c| c.shapes().first()?.1.as_cuboid())
+        }) {
+            b.to_trimesh()
+        } else {
+            return 0.0;
+        };
+        let at = |i: u32| vec3(p[i as usize]);
+        let surface: f32 = tris
+            .iter()
+            .map(|t| (at(t[1]) - at(t[0])).cross(at(t[2]) - at(t[0])).length() * 0.5)
+            .sum();
+        surface * 0.25
+    }
+
+    /// Sum of the normal forces (N) of the contacts a body is in after the last step: its
+    /// weight when it rests on something, and what a pressed or loaded part carries.
+    pub fn loads(&self) -> BTreeMap<BodyId, f32> {
+        let mut out = BTreeMap::new();
+        for t in self.touching.values() {
+            for b in [t.contact.a, t.contact.b] {
+                *out.entry(b).or_default() += t.contact.force;
+            }
+        }
+        out
+    }
+
     /// Puts a dynamic body back at the pose it was added with, at rest.
     pub fn reset(&mut self, id: BodyId) -> bool {
         let b = &self.bodies[id.0 as usize];
@@ -475,7 +720,8 @@ impl RigidWorld {
                     else {
                         continue;
                     };
-                    if c.dist > limit && pair.total_impulse_magnitude() <= 0.0 {
+                    let impulse = solved_impulse(pair);
+                    if c.dist > limit && impulse <= 0.0 {
                         continue;
                     }
                     // Point on collider 1 and normal from collider 1 toward collider 2; swap so
@@ -499,6 +745,7 @@ impl RigidWorld {
                             normal,
                             depth: -c.dist,
                             speed: (at(key.0) - at(key.1)).dot(normal),
+                            force: impulse / self.world.integration_parameters.dt,
                         },
                     );
                 }
@@ -541,6 +788,10 @@ impl RigidWorld {
                     );
                 }
             }
+        }
+        // A pair waiting out `END_STEPS` is apart: it carries nothing.
+        for t in self.touching.values_mut().filter(|t| t.last != steps) {
+            t.contact.force = 0.0;
         }
         events
     }
@@ -626,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_cube_falls_freely_lands_once_and_sleeps_on_the_floor() {
+    fn a_dropped_cube_falls_freely_lands_and_sleeps_on_the_floor() {
         let mut w = RigidWorld::new(RigidConfig::default());
         let f = floor(&mut w);
         let s = cube(&mut w, 0.25);
@@ -652,6 +903,7 @@ mod tests {
             let e = w.step();
             if !begins(&e).is_empty() {
                 assert_eq!(begins(&e), [(f.0, c.0)]);
+                assert!(n < 60, "no contact changes once it settled, step {n}");
                 landed.get_or_insert(n);
             }
             events.extend(e);
@@ -659,8 +911,20 @@ mod tests {
         // From 2 m the cube lands after sqrt(2 * 2 / g) = 0.639 s, during step 39 at 60 Hz.
         let landed = landed.expect("the cube lands");
         assert!((38..=40).contains(&landed), "landed at step {landed}");
-        assert_eq!(begins(&events).len(), 1, "{events:?}");
-        assert!(ends(&events).is_empty(), "a resting cube keeps touching: {events:?}");
+        // The cube tips off its first contact and hangs 6 to 8 mm up for three steps, so that
+        // touch ends and a slow one begins, which stays.
+        let speeds: Vec<f32> = events
+            .iter()
+            .filter_map(|e| match e {
+                ContactEvent::Begin(c) => Some(c.speed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends(&events).len() + 1, speeds.len(), "it rests touching: {events:?}");
+        assert!(
+            speeds.len() <= 2 && speeds[1..].iter().all(|v| *v < 0.1 * speeds[0]),
+            "{events:?}"
+        );
         let z = w.pose(c).translation.z;
         assert!((z - 0.25).abs() < 0.01, "rests with its bottom on the floor: z {z}");
         assert!(w.is_sleeping(c), "the cube sleeps after settling");
@@ -889,5 +1153,267 @@ mod tests {
             events.extend(w.step());
         }
         assert!(matches!(events.as_slice(), [ContactEvent::End { .. }]), "{events:?}");
+    }
+
+    fn free() -> RigidWorld {
+        RigidWorld::new(RigidConfig {
+            gravity: Vec3::ZERO,
+            ..RigidConfig::default()
+        })
+    }
+
+    fn push(force: Vec3) -> Force {
+        Force::Push {
+            force,
+            local: false,
+            at: None,
+        }
+    }
+
+    #[test]
+    fn a_push_accelerates_by_force_over_mass_and_an_off_center_one_turns_the_body() {
+        let mut w = free();
+        let s = cube(&mut w, 0.25);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::ZERO));
+        // 62.5 kg: 125 N give 2 m/s^2.
+        for _ in 0..60 {
+            assert_eq!(w.apply_forces(&[(c, push(Vec3::X * 125.0))]), [Vec3::X * 125.0]);
+            w.step();
+        }
+        assert!((w.velocity(c) - Vec3::X * 2.0).length() < 0.01, "{}", w.velocity(c));
+        // Without an entry the force is gone and the body coasts.
+        for _ in 0..60 {
+            w.apply_forces(&[]);
+            w.step();
+        }
+        assert!((w.velocity(c) - Vec3::X * 2.0).length() < 0.01, "{}", w.velocity(c));
+        // The same force at the top face also turns it: torque r x F is along +y. A push in the
+        // body's own axes follows its turn.
+        let d = w.add_body(body(BodyKind::Dynamic, s, Vec3::Y * 5.0));
+        let q = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut turned = body(BodyKind::Dynamic, s, Vec3::Y * 10.0);
+        turned.pose = Affine3A::from_rotation_translation(q, Vec3::Y * 10.0);
+        let e = w.add_body(turned);
+        let top = Force::Push {
+            force: Vec3::X * 125.0,
+            local: false,
+            at: Some(Vec3::Z * 0.25),
+        };
+        let own = Force::Push {
+            force: Vec3::X * 125.0,
+            local: true,
+            at: None,
+        };
+        let f = w.apply_forces(&[(d, top), (e, own)]);
+        assert!((f[1] - Vec3::Y * 125.0).length() < 1e-3, "{f:?}");
+        w.step();
+        let spin = vec3(w.body(d).angvel());
+        // I = m s^2 / 6 for a cube of side s: alpha = 31.25 / 2.604 = 12 rad/s^2.
+        assert!((spin - Vec3::Y * 12.0 * w.dt()).length() < 0.01, "{spin}");
+        assert!(w.velocity(e).normalize().dot(Vec3::Y) > 0.999);
+        // Static bodies feel nothing.
+        let wall = w.add_body(body(BodyKind::Static, s, Vec3::X * 50.0));
+        assert_eq!(w.apply_forces(&[(wall, push(Vec3::X))]), [Vec3::ZERO]);
+    }
+
+    #[test]
+    fn a_resting_box_reads_its_weight_and_slides_only_past_the_friction_limit() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        let f = floor(&mut w);
+        let s = cube(&mut w, 0.25);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::new(0.0, 0.0, 0.25)));
+        for _ in 0..120 {
+            w.step();
+        }
+        let weight = 62.5 * G;
+        assert!(w.is_sleeping(c));
+        let loads = w.loads();
+        assert!((loads[&c] / weight - 1.0).abs() < 0.02, "{loads:?}, weight {weight}");
+        assert_eq!(loads[&f], loads[&c]);
+        // Friction 0.6 holds 0.6 of the weight. Low, so the box slides instead of tipping.
+        let limit = 0.6 * weight;
+        let low = |k: f32| Force::Push {
+            force: Vec3::X * limit * k,
+            local: false,
+            at: Some(Vec3::Z * -0.2),
+        };
+        let x0 = w.pose(c).translation.x;
+        for _ in 0..240 {
+            w.apply_forces(&[(c, low(0.9))]);
+            w.step();
+        }
+        let x1 = w.pose(c).translation.x;
+        assert!((x1 - x0).abs() < 0.005, "held by friction, moved {}", x1 - x0);
+        assert!(w.is_sleeping(c), "a steady push it withstands lets it sleep");
+        for _ in 0..60 {
+            w.apply_forces(&[(c, low(1.2))]);
+            w.step();
+        }
+        // The rest of the force accelerates it: 0.2 * 0.6 g for 1 s.
+        let v = w.velocity(c).x;
+        assert!((v - 0.2 * 0.6 * G).abs() < 0.1, "slides at {v} m/s");
+        // Pressed down with twice its weight on top, floor and box carry three.
+        w.reset(c);
+        for _ in 0..120 {
+            w.apply_forces(&[(c, push(Vec3::Z * -2.0 * weight))]);
+            w.step();
+        }
+        assert!((w.loads()[&c] / (3.0 * weight) - 1.0).abs() < 0.02, "{:?}", w.loads());
+        // Lifted off, nothing carries it.
+        for _ in 0..30 {
+            w.apply_forces(&[(c, push(Vec3::Z * 2.0 * weight))]);
+            w.step();
+        }
+        assert!(w.loads().is_empty(), "{:?}", w.loads());
+    }
+
+    #[test]
+    fn a_spring_hangs_a_box_at_its_stretch_and_pulls_both_ends() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        let s = cube(&mut w, 0.25);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::ZERO));
+        let hang = Force::Spring {
+            to: Anchor::World(Vec3::Z * 3.0),
+            at: Some(Vec3::Z * 0.25),
+            length: 1.0,
+            stiffness: 5000.0,
+            damping: 500.0,
+        };
+        let mut f = Vec::new();
+        for _ in 0..600 {
+            f = w.apply_forces(&[(c, hang)]);
+            w.step();
+        }
+        // Stretched by m g / k, the spring carries the weight.
+        let stretch = 62.5 * G / 5000.0;
+        let z = w.pose(c).translation.z;
+        assert!((z - (3.0 - 1.0 - stretch - 0.25)).abs() < 1e-3, "hangs at {z}");
+        assert!((f[0] - Vec3::Z * 62.5 * G).length() < 1.0, "{f:?}");
+        // Two free boxes 2 m apart on a 1 m spring meet at 1 m with their center where it was.
+        let mut w = free();
+        let s = cube(&mut w, 0.25);
+        let a = w.add_body(body(BodyKind::Dynamic, s, Vec3::X * -1.0));
+        let b = w.add_body(body(BodyKind::Dynamic, s, Vec3::X * 1.0));
+        let pull = Force::Spring {
+            to: Anchor::Body(b, None),
+            at: None,
+            length: 1.0,
+            stiffness: 2000.0,
+            damping: 400.0,
+        };
+        for _ in 0..600 {
+            w.apply_forces(&[(a, pull)]);
+            w.step();
+        }
+        let (xa, xb) = (w.pose(a).translation.x, w.pose(b).translation.x);
+        assert!((xb - xa - 1.0).abs() < 1e-3 && (xa + xb).abs() < 1e-3, "{xa} {xb}");
+    }
+
+    #[test]
+    fn a_contact_that_carries_nothing_does_not_let_a_swinging_box_sleep() {
+        // Hung 3 mm over a floor, close enough to count as touching, and let go 1 cm off its
+        // balance: it swings slower than the solver's sleep threshold.
+        let mut w = RigidWorld::new(RigidConfig::default());
+        floor(&mut w);
+        let s = cube(&mut w, 0.25);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::Z * 0.253));
+        let stiffness = 5000.0;
+        let length = 1.0 + 62.5 * G / stiffness;
+        let hang = Force::Spring {
+            to: Anchor::World(Vec3::new(0.01, 0.0, 0.253 + length)),
+            at: None,
+            length: 1.0,
+            stiffness,
+            damping: 0.0,
+        };
+        let mut touched = 0;
+        for n in 0..1200 {
+            w.apply_forces(&[(c, hang)]);
+            w.step();
+            touched += w.touching().count();
+            assert!(!w.is_sleeping(c), "asleep at step {n}, x {}", w.pose(c).translation.x);
+        }
+        assert!(touched > 100, "touching in {touched} of 1200 steps");
+    }
+
+    #[test]
+    fn a_spring_at_the_load_limit_settles_and_one_far_above_it_does_not() {
+        // The spring pulls sideways on a corner, where turning makes the box lightest.
+        let run = |load: f32| {
+            let mut w = free();
+            let s = cube(&mut w, 0.25);
+            let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::ZERO));
+            let at = Some(Vec3::splat(0.25));
+            let k = load / w.spring_load(c, at, 1.0, 0.0) * 0.5;
+            let damping = load / w.spring_load(c, at, 0.0, 1.0) * 0.5;
+            let spring = Force::Spring {
+                to: Anchor::World(Vec3::new(2.0, 0.0, 0.3)),
+                at,
+                length: 1.5,
+                stiffness: k,
+                damping,
+            };
+            assert!((w.spring_load(c, at, k, damping) / load - 1.0).abs() < 1e-3);
+            for _ in 0..1200 {
+                w.apply_forces(&[(c, spring)]);
+                w.step();
+            }
+            let tip = w.point(c, at);
+            ((tip - Vec3::new(2.0, 0.0, 0.3)).length() - 1.5).abs()
+        };
+        let off = run(MAX_SPRING_LOAD);
+        assert!(off < 0.01, "off its length by {off}");
+        let off = run(30.0 * MAX_SPRING_LOAD);
+        assert!(off.is_nan() || off >= 0.01, "expected to diverge, off by {off}");
+    }
+
+    #[test]
+    fn drag_carries_a_box_to_the_flow_and_its_area_is_the_mean_shadow() {
+        let mut w = free();
+        let s = cube(&mut w, 0.25);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::ZERO));
+        // Six faces of 0.25 m^2, a quarter of them.
+        assert!((w.mean_area(c) - 0.375).abs() < 1e-4, "{}", w.mean_area(c));
+        let factor = 0.5 * 1.2 * 1.05 * 0.375;
+        let wind = Force::Drag {
+            flow: Vec3::X * 20.0,
+            factor,
+        };
+        let f = w.apply_forces(&[(c, wind)]);
+        assert!((f[0] - Vec3::X * factor * 400.0).length() < 1e-2, "{f:?}");
+        // dv/dt = f (20 - v)^2 / m gives v = 20 - 20 / (1 + 20 f t / m).
+        for _ in 0..600 {
+            w.apply_forces(&[(c, wind)]);
+            w.step();
+        }
+        let exact = 20.0 - 20.0 / (1.0 + 20.0 * factor * 10.0 / 62.5);
+        assert!((w.velocity(c).x - exact).abs() < 0.05, "{} vs {exact}", w.velocity(c).x);
+        // A drag far too strong for the step stops at the flow's speed instead of passing it.
+        let storm = Force::Drag {
+            flow: Vec3::X * 20.0,
+            factor: 1e6,
+        };
+        for _ in 0..30 {
+            w.apply_forces(&[(c, storm)]);
+            w.step();
+            assert!(w.velocity(c).x < 20.01, "{}", w.velocity(c).x);
+        }
+        assert!((w.velocity(c).x - 20.0).abs() < 0.01);
+        // Two of them on one body share that limit; opposite flows of equal strength cancel.
+        let d = w.add_body(body(BodyKind::Dynamic, s, Vec3::Y * 5.0));
+        for _ in 0..30 {
+            w.apply_forces(&[(d, storm), (d, storm)]);
+            w.step();
+            assert!(w.velocity(d).x < 20.01, "{}", w.velocity(d).x);
+        }
+        let against = Force::Drag {
+            flow: Vec3::X * -20.0,
+            factor: 1e6,
+        };
+        for _ in 0..200 {
+            w.apply_forces(&[(d, storm), (d, against)]);
+            w.step();
+        }
+        assert!(w.velocity(d).length() < 0.01, "{}", w.velocity(d));
     }
 }
