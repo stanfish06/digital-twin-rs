@@ -1,10 +1,12 @@
 import init, { Viewer } from "../wasm/dt_web.js";
 import {
+  type Backend,
   type Camera,
   type Signals,
   type Sphere,
   type TwinDocument,
   type TwinEvent,
+  decodeBackend,
   decodeCamera,
   decodeEvents,
   decodeParts,
@@ -25,6 +27,7 @@ const RESTART = [
   "sun",
   "env-intensity",
   "env-yaw",
+  "backend",
 ] as const;
 
 /** One wasm module per page and URL. */
@@ -58,13 +61,20 @@ export type TwinEventMap = {
   "twin-error": CustomEvent<Error>;
 };
 
+/** Gives back the WebGL context of a canvas no longer drawn to: browsers keep only a few alive. */
+function releaseContext(canvas: HTMLCanvasElement): void {
+  // Null for a canvas drawn with WebGPU.
+  canvas.getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext();
+}
+
 /**
  * `<digital-twin scene="/scenes/factory.bin">`: the viewer in a canvas that fills the element.
  *
  * Attributes: `scene` (scene file URL, required), `runtime` (runtime stream URL; without it the
  * app feeds the document and signals), `view` (named view), `wasm` (URL of dt_web_bg.wasm when
  * the bundler does not serve it next to the module), `hdr` (Radiance .hdr environment URL),
- * `exposure`.
+ * `exposure`, `backend` (`auto`, the default: WebGPU, or WebGL2 where the browser has no WebGPU;
+ * `webgpu` or `webgl` to use only that one). WebGL2 draws no panels.
  *
  * Events: `twin-event` (detail: a TwinEvent the twin dispatched: part clicks and hovers, panel
  * buttons, keys, camera moves, app events), `twin-ready`, `twin-error` (detail: the Error).
@@ -84,9 +94,10 @@ export class DigitalTwinElement extends HTMLElement {
     "sun",
     "env-intensity",
     "env-yaw",
+    "backend",
   ];
 
-  readonly canvas: HTMLCanvasElement;
+  #canvas: HTMLCanvasElement;
   #viewer: Viewer | null = null;
   #queue: ((v: Viewer) => void)[] = [];
   #frame = 0;
@@ -104,11 +115,17 @@ export class DigitalTwinElement extends HTMLElement {
     style.textContent =
       ":host{display:block;position:relative;overflow:hidden;min-height:120px}" +
       "canvas{position:absolute;inset:0;width:100%;height:100%;display:block;outline:none;touch-action:none}";
-    this.canvas = document.createElement("canvas");
-    this.canvas.tabIndex = 0;
-    root.append(style, this.canvas);
+    this.#canvas = this.#createCanvas();
+    root.append(style, this.#canvas);
     this.#resetReady();
-    this.#bindInput();
+  }
+
+  /**
+   * The canvas the viewer draws into. A restart replaces it and drops listeners added to it; listen
+   * on the element instead.
+   */
+  get canvas(): HTMLCanvasElement {
+    return this.#canvas;
   }
 
   /** Resolves when the viewer draws; rejects with the start error. */
@@ -202,6 +219,14 @@ export class DigitalTwinElement extends HTMLElement {
     return this.#call((v) => decodeParts(v.parts()));
   }
 
+  /**
+   * The graphics API in use. Not named `backend`: React sets a prop as a property when the element
+   * has one of that name, and the attribute would never change.
+   */
+  activeBackend(): Promise<Backend> {
+    return this.#call((v) => decodeBackend(v.backend()));
+  }
+
   camera(): Promise<Camera> {
     return this.#call((v) => decodeCamera(v.camera()));
   }
@@ -277,6 +302,7 @@ export class DigitalTwinElement extends HTMLElement {
     if (!scene) return this.#fail(new Error("<digital-twin> needs a scene attribute"));
     const dpr = window.devicePixelRatio || 1;
     this.#sizeCanvas(this.clientWidth * dpr, this.clientHeight * dpr);
+    const canvas = this.#canvas;
     try {
       const hdrUrl = this.getAttribute("hdr");
       const [bytes, hdr] = await Promise.all([
@@ -303,10 +329,12 @@ export class DigitalTwinElement extends HTMLElement {
         sun: num("sun"),
         envIntensity: num("env-intensity"),
         envYaw: num("env-yaw"),
+        backend: this.getAttribute("backend") ?? undefined,
       };
-      const viewer = await Viewer.create(this.canvas, bytes, JSON.stringify(options), hdr);
+      const viewer = await Viewer.create(canvas, bytes, JSON.stringify(options), hdr);
       if (generation !== this.#generation) {
         viewer.free();
+        releaseContext(canvas);
         return;
       }
       this.#viewer = viewer;
@@ -325,6 +353,7 @@ export class DigitalTwinElement extends HTMLElement {
       this.dispatchEvent(new CustomEvent("twin-ready", { detail: null }));
       this.#loop();
     } catch (e) {
+      if (!this.#viewer || canvas !== this.#canvas) releaseContext(canvas);
       if (generation === this.#generation) this.#fail(e);
     }
   }
@@ -334,8 +363,17 @@ export class DigitalTwinElement extends HTMLElement {
     cancelAnimationFrame(this.#frame);
     this.#resize?.disconnect();
     this.#resize = null;
-    this.#viewer?.free();
-    this.#viewer = null;
+    if (this.#viewer) {
+      this.#viewer.free();
+      this.#viewer = null;
+      releaseContext(this.#canvas);
+    }
+    // A canvas keeps the context type it was first given, and the next start may use the other.
+    const focused = this.shadowRoot?.activeElement === this.#canvas;
+    const canvas = this.#createCanvas();
+    this.#canvas.replaceWith(canvas);
+    this.#canvas = canvas;
+    if (focused) canvas.focus({ preventScroll: true });
     this.#settle?.reject(new Error("<digital-twin> was removed before it was ready"));
     this.#resetReady();
     // A document survives a restart.
@@ -386,8 +424,19 @@ export class DigitalTwinElement extends HTMLElement {
     return [(e.clientX - r.left) * sx, (e.clientY - r.top) * sy];
   }
 
-  #bindInput(): void {
-    const c = this.canvas;
+  /** A canvas with its input bound. */
+  #createCanvas(): HTMLCanvasElement {
+    const c = document.createElement("canvas");
+    c.tabIndex = 0;
+    c.addEventListener("webglcontextlost", () => {
+      if (c !== this.#canvas || !this.#viewer) return;
+      cancelAnimationFrame(this.#frame);
+      this.#report(
+        new Error(
+          "the browser took the WebGL context away; set an attribute or re-add the element to restart",
+        ),
+      );
+    });
     c.addEventListener("pointerdown", (e) => {
       c.focus({ preventScroll: true });
       c.setPointerCapture(e.pointerId);
@@ -417,6 +466,7 @@ export class DigitalTwinElement extends HTMLElement {
       { passive: false },
     );
     c.addEventListener("keydown", (e) => this.#viewer?.key(e.key));
+    return c;
   }
 }
 
