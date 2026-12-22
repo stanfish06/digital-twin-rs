@@ -42,7 +42,7 @@
 | 可执行程序 | 目标 | 职责 |
 |---|---|---|
 | `dt-convert` | 原生 CLI | 将源资产转换为资产包及 COPC 文件。只有该进程链接 CAD 内核。 |
-| `dt-runtime` | 原生 | 提供文档、信号与事件，可选工厂零件模型、刚体接触和离屏渲染。协议适配器尚在规划中。 |
+| `dt-runtime` | 原生 | 提供文档、信号与事件，可选工厂零件模型、刚体接触和离屏渲染。使用 `--study` 时比较文档中产线的各个方案，然后退出（D42）。协议适配器尚在规划中。 |
 | `dt-web` | wasm32 + WebGPU | 在 Web 应用的浏览器画布中渲染，作为 `dt-runtime` 服务端的客户端或由应用直接提供数据（Web 嵌入）。 |
 
 ```mermaid
@@ -493,7 +493,7 @@ flowchart LR
 | `exits` | `id`、`by`、`zone`（零件坐标系中的 `min`、`max`，m）、`after`（在区域内停留的秒数，默认 0） |
 | `sensors` | `id`、`by`、`take`（动态刚体）、`zone`、`signal`（计数的路径） |
 | `stations` | `id`、`each`（`{name}` 的取值组）、`when`、`steps`、`fails`（`after` 为忙碌秒数，`for` 为修复秒数） |
-| `steps` | 以下之一：`set`（信号）、`until`（`signal` 加 `at_least` 或 `below`，以及 `any`、`all`）、`move`（姿态）加 `over`（s）、`for`（s）；`as`：`waiting`、`busy`、`blocked` |
+| `steps` | 以下之一：`set`（信号）、`until`（`signal` 加 `at_least` 或 `below`，以及 `any`、`all`；`blocked_while`）、`move`（姿态）加 `over`（s）、`for`（s）；`as`：`waiting`、`busy`、`blocked` |
 | `poses` | 按姿态名称给出的信号值 |
 | `defaults`、`seed` | 尚无值时写入的信号；随机抽样的种子 |
 | `ignore` | 最多 64 个互不接触的选择对 |

@@ -131,6 +131,10 @@ LINE_DOC ?= crates/dt-runtime/documents/line.json
 LINE_STOCK ?= 24
 LINE := $(RUN) deno run --allow-net --allow-read --allow-write scripts/line.ts --url http://$(LINE_API)
 LINE_SCENE = --parts $(PHYSICS_PARTS) --stock $(LINE_STOCK)
+# Variants the line study compares, the hours each run simulates (the file's when empty) and its folder.
+LINE_STUDY ?= crates/dt-runtime/documents/line-study.json
+LINE_HOURS ?=
+LINE_OUT ?= shots/line-study
 LINE_VIEW = $(LINE_SCENE) --connect ws://$(LINE_API)/v1/stream
 CELL_SHOT = --width 1280 --height 720 --views look --pick 640,360 --frames 30
 PHYSICS_VIEW = --parts $(PHYSICS_PARTS) --connect ws://$(PHYSICS_API)/v1/stream
@@ -297,6 +301,12 @@ line-viewer: ## Interactive line: it runs by itself in a viewer window; click a 
 	$(LINE) --wait; \
 	look=$$($(LINE) --look infeed); \
 	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(ARGS)
+
+.PHONY: line-study
+line-study: ## Compare variants of the line without a window: LINE_STUDY's scenarios over LINE_HOURS simulated hours each; prints parts per hour and where each station's time went, writes runs.csv and stations.csv to LINE_OUT, and passes when a run repeats exactly and only the change at the busiest station raises output
+	$(CARGO) build --release -p dt-runtime
+	$(RUN) ./target/release/dt-runtime --document $(LINE_DOC) $(LINE_SCENE) --study $(LINE_STUDY) $(if $(LINE_HOURS),--hours $(LINE_HOURS)) --repeat --out $(LINE_OUT)
+	$(if $(filter crates/dt-runtime/documents/line-study.json,$(LINE_STUDY)),deno run --allow-read scripts/check-study.ts --dir $(LINE_OUT))
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)

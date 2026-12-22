@@ -34,7 +34,7 @@ use dt_api::server::Hub;
 use dt_data::{
     Action, BodyKind, CONTACTS_SIGNAL, Catalog, Document, EndNow, Event, FORCE_SIGNAL, Flow, ForceNow, Forces, Frame,
     HoldNow, Holds, KindSpec, Model, MotionPart, Motions, Node, POSE_FIELDS, PanelSpec, PhysicsSpec, Rule,
-    SHAPE_SIGNAL, Sample, Sensors, SignalId, Slides, Stations, Store, Subject, Surfaces, Yields, expand,
+    SHAPE_SIGNAL, Sample, Sensors, SignalId, Slides, StationTotals, Stations, Store, Subject, Surfaces, Yields, expand,
 };
 use dt_sim::Scheduler;
 use dt_sim::rigid::{
@@ -124,6 +124,18 @@ struct Line {
     leaving: BTreeMap<(usize, BodyId), f64>,
 }
 
+/// Totals of a line since its start.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Reading {
+    /// Parts through the gates and through the exits.
+    pub entered: u64,
+    pub left: u64,
+    /// Parts on the line now.
+    pub inside: usize,
+    /// By station id, in document order.
+    pub stations: Vec<(String, StationTotals)>,
+}
+
 /// A pool body that went through a gate or an exit.
 struct Passed {
     body: BodyId,
@@ -172,7 +184,7 @@ struct Running {
     problems: Vec<String>,
 }
 
-struct Sim {
+pub(crate) struct Sim {
     hub: Hub,
     model: Arc<Model>,
     link: PhysicsLink,
@@ -249,6 +261,48 @@ impl Sim {
             if let Some(rest) = period.checked_sub(now.elapsed()) {
                 std::thread::sleep(rest);
             }
+        }
+    }
+
+    /// A simulation of its own, with no thread and no server; fails when the document does not run on
+    /// `model` or an entry of it selects nothing.
+    pub(crate) fn headless(document: Document, model: Model) -> Result<Self, String> {
+        let hub = Hub::with_model(document, model)?;
+        let (physics, link) = dt_api::physics::link();
+        let hub = hub.with_physics(physics);
+        let model = hub.model().ok_or("the hub has no model")?;
+        let mut sim = Self::new(hub, model, link);
+        sim.tick(0.0);
+        match &sim.running {
+            None => Err(sim.off.join("; ")),
+            Some(r) if !r.problems.is_empty() => Err(r.problems.join("; ")),
+            Some(_) => Ok(sim),
+        }
+    }
+
+    /// Steps until the simulation time is `time` seconds, without waiting for it.
+    pub(crate) fn run_until(&mut self, time: f64) {
+        while let Some(r) = &self.running
+            && r.world.time() < time - 0.5 / r.spec.rate_hz as f64
+        {
+            let dt = 1.0 / r.spec.rate_hz;
+            self.tick(dt);
+        }
+    }
+
+    /// What passed the gates and exits and what the stations did, since the start.
+    pub(crate) fn reading(&self) -> Reading {
+        let Some(r) = &self.running else {
+            return Reading::default();
+        };
+        let (gates, exits) = r.line.counts.split_at(r.line.flow.gates());
+        Reading {
+            entered: gates.iter().map(|c| c.0).sum(),
+            left: exits.iter().map(|c| c.0).sum(),
+            inside: r.line.inside.len(),
+            stations: (0..r.stations.len())
+                .map(|k| (r.stations.id(k).to_owned(), r.stations.totals(k)))
+                .collect(),
         }
     }
 
@@ -2303,6 +2357,11 @@ mod tests {
             let mut out = Vec::new();
             for _ in 0..SECONDS * 4 {
                 run(sim, 0.25);
+                // Belts hand crates over one by one, so none pushes another.
+                let r = sim.running.as_ref().unwrap();
+                let crates = |b: &BodyId| r.line.inside.contains_key(b);
+                let pushed = r.world.touching().any(|(c, _)| crates(&c.a) && crates(&c.b));
+                assert!(!pushed, "two crates touch at {} s", r.world.time());
                 out.extend(events(rx).into_iter().filter(|e| {
                     ["dt.flow.", "dt.station.", "dt.shape."]
                         .iter()

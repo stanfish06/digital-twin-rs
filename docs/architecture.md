@@ -42,9 +42,11 @@ section "Processes"
   depends D1
   depends D30
   depends D34
+  depends D42
   conclude frame_driver(native, stage)
   conclude frame_driver(browser, stage)
   conclude snapshot_owner(runtime)
+  conclude study_clock(unpaced)
 ```
 
 The target processes share one set of library crates. Today `dt-viewer` owns the native window, `dt-runtime` is the API server with optional offscreen snapshots and rigid-body contacts, and `dt-web` is the browser library; `dt-convert` is planned. A Rust application can also link the crates directly and skip `dt-runtime`.
@@ -52,7 +54,7 @@ The target processes share one set of library crates. Today `dt-viewer` owns the
 | Executable | Target | Role |
 |---|---|---|
 | `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
-| `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model, rigid-body contacts and offscreen rendering. Protocol adapters are planned. |
+| `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model, rigid-body contacts and offscreen rendering. With `--study` it compares variants of the document's line and ends (D42). Protocol adapters are planned. |
 | `dt-web` | wasm32 + WebGPU | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
@@ -656,7 +658,7 @@ flowchart LR
 | `exits` | `id`, `by`, `zone` (`min`, `max` in the part's axes, m), `after` (s in the zone, default 0) |
 | `sensors` | `id`, `by`, `take` (dynamic bodies), `zone`, `signal` (path of the count) |
 | `stations` | `id`, `each` (sets of values for `{name}`), `when`, `steps`, `fails` (`after` busy s, `for` s) |
-| `steps` | One of `set` (signals), `until` (`signal` with `at_least` or `below`, `any`, `all`), `move` (pose) with `over` (s), `for` (s); `as`: `waiting`, `busy`, `blocked` |
+| `steps` | One of `set` (signals), `until` (`signal` with `at_least` or `below`, `any`, `all`; `blocked_while`), `move` (pose) with `over` (s), `for` (s); `as`: `waiting`, `busy`, `blocked` |
 | `poses` | Signal values by pose name |
 | `defaults`, `seed` | Signals to write if they have no value; the start of random draws |
 | `ignore` | Up to 64 selection pairs that never touch |

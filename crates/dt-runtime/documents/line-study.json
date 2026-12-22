@@ -1,0 +1,10 @@
+{
+  "hours": 4,
+  "warmup_minutes": 10,
+  "seeds": [1, 2],
+  "scenarios": [
+    { "name": "Baseline" },
+    { "name": "Faster press", "set": { "press/0/speed": 0.8, "press/0/dwell": 0.5 } },
+    { "name": "Second robot", "set": { "robot/2/on": 1 } }
+  ]
+}

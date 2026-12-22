@@ -59,6 +59,10 @@ pub enum StationStep {
         /// `waiting` when absent.
         #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
         state: Option<StationState>,
+        /// The time counts as `blocked` while this holds, whatever `as` says: a part on its way out
+        /// is work until the belt that takes it stops.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked_while: Option<Condition>,
     },
     /// Moves the signals of a pose from where they are, starting and ending without a jump in speed.
     Move {
@@ -180,7 +184,8 @@ impl Test {
 #[derive(Clone, Debug)]
 enum Step {
     Set(Vec<(String, Value)>),
-    Until(Test, StationState),
+    /// What it waits for, what blocks it meanwhile, and what it does otherwise.
+    Until(Test, Option<Test>, StationState),
     /// Signals to move, each with its goal; none for a step that only takes time.
     Timed(Vec<(String, SignalId, f64)>, Span, StationState),
 }
@@ -247,6 +252,18 @@ pub struct StationTotals {
 }
 
 impl StationTotals {
+    /// What it did after `was`, an earlier reading of the same station.
+    pub fn since(&self, was: &Self) -> Self {
+        let mut seconds = self.seconds;
+        seconds.iter_mut().zip(was.seconds).for_each(|(s, w)| *s -= w);
+        Self {
+            state: self.state,
+            seconds,
+            cycles: self.cycles - was.cycles,
+            failures: self.failures - was.failures,
+        }
+    }
+
     fn spend(&mut self, state: StationState, seconds: f64) {
         self.state = state;
         self.seconds[state as usize] += seconds;
@@ -369,8 +386,17 @@ impl Stations {
                             }
                             Step::Set(to)
                         }
-                        StationStep::Until { until, state } => {
-                            Step::Until(Test::resolve(until, catalog).map_err(fail)?, state.unwrap_or_default())
+                        StationStep::Until {
+                            until,
+                            state,
+                            blocked_while,
+                        } => {
+                            let blocked = blocked_while.as_ref().map(|c| Test::resolve(c, catalog));
+                            Step::Until(
+                                Test::resolve(until, catalog).map_err(fail)?,
+                                blocked.transpose().map_err(fail)?,
+                                state.unwrap_or_default(),
+                            )
                         }
                         StationStep::Move { pose, over, state } => {
                             let goal = (poses.get(pose)).ok_or_else(|| fail(format!("no pose {pose:?}")))?;
@@ -447,7 +473,10 @@ impl Stations {
             for step in &s.steps {
                 match step {
                     Step::Set(to) => ids.extend(to.iter().filter_map(|(_, v)| v.signal())),
-                    Step::Until(test, _) => test.signals(&mut ids),
+                    Step::Until(test, blocked, _) => {
+                        test.signals(&mut ids);
+                        blocked.iter().for_each(|b| b.signals(&mut ids));
+                    }
                     Step::Timed(to, span, _) => ids.extend(to.iter().map(|(_, id, _)| *id).chain(span.signal())),
                 }
             }
@@ -561,15 +590,17 @@ impl Station {
                     }
                     (true, None)
                 }
-                Step::Until(test, state) => {
-                    let fails = self.fails.as_mut().filter(|_| *state == StationState::Busy);
+                Step::Until(test, blocked, state) => {
+                    let blocked = blocked.as_ref().is_some_and(|b| b.holds(store));
+                    let state = if blocked { StationState::Blocked } else { *state };
+                    let fails = self.fails.as_mut().filter(|_| state == StationState::Busy);
                     if let Some((spent, repair)) = fails.and_then(|f| f.wear(rest, t, store)) {
-                        self.totals.spend(*state, spent);
+                        self.totals.spend(state, spent);
                         rest -= spent;
                         (false, Some(repair))
                     } else {
                         // It came true at some time since the last call: that time counts as waited.
-                        self.totals.spend(*state, rest);
+                        self.totals.spend(state, rest);
                         rest = 0.0;
                         (test.holds(store), None)
                     }
@@ -793,6 +824,28 @@ mod tests {
         {"for": 2.005},
         {"until": {"any": [{"signal": "free", "at_least": 1}, {"all": [{"signal": "a", "below": 0}, {"signal": "b", "below": 1}]}]},
          "as": "blocked"}]}]"#;
+
+    #[test]
+    fn a_wait_is_blocked_only_while_its_condition_says_so() {
+        let spec = r#"[{"id": "out", "steps": [
+            {"until": {"signal": "gone", "at_least": 1}, "as": "busy", "blocked_while": {"signal": "belt", "below": 0.01}}],
+            "fails": {"after": 4, "for": 1}}]"#;
+        let mut l = Line::new(spec, 0).unwrap();
+        l.set("belt", 0.5);
+        l.run(2.0);
+        l.set("belt", 0.0);
+        l.run(3.0);
+        l.set("belt", 0.5);
+        l.run(1.0);
+        let s = l.stations.totals(0).seconds;
+        // Blocked time wears nothing.
+        assert!(
+            (s[1] - 3.0).abs() < 1e-6 && (s[2] - 3.0).abs() < 1e-6 && l.failures.is_empty(),
+            "{s:?}"
+        );
+        l.run(1.5);
+        assert_eq!(l.stations.totals(0).state, StationState::Down);
+    }
 
     #[test]
     fn a_station_waits_works_and_is_blocked_and_its_time_adds_up() {
