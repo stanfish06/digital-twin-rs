@@ -81,12 +81,19 @@ All pin wgpu 30; wgpu is at 31.0.1, 2026-12-05 [5].
 - **Color:** the Khronos spec defines splat color as display-referred, requires blending before any transfer-function conversion, and says lighting, exposure and tone mapping generally do not apply [23]. Blend splats in their own encoded-color target and composite after tone mapping. PlayCanvas instead runs splats through its tone curve by default, with an opt-out [25].
 - **Clipping:** cull by splat center against planes/boxes in the preprocess pass, and discard per fragment for a clean cut [U: design inference, no primary source].
 
+## 8. Drawing raw points as surfaces, and the choice of sort
+
+- **Points to disks.** Neighbours of a point give a plane by principal component analysis; the disk lies in it. GARD-GS lifts lidar points this way (k = 30) and reports 19.56 dB PSNR on MatrixCity Aerial, against 27.43 dB for CityGaussianV2 trained on photos [40]. Surfaces that the scanner missed stay empty.
+- **Drawing disks.** Botsch et al. draw opaque disks in three passes: depth, additive accumulation of weighted attributes near that depth, and normalization [41]. It needs no sort, and D38 uses it.
+- **Sorts that wait.** `wgpu_sort` spins on earlier partitions (`while true`) and `web-splat` keeps that lookback [42][33]. Apple and ARM GPUs do not guarantee that a spinning workgroup lets others proceed. PlayCanvas uses its one-sweep sort on NVIDIA only and a multipass 4-bit sort elsewhere, which needs at most 5 storage buffers and no subgroups [39].
+- **Subgroups.** `brush-sort` needs them, and wgpu 30 does not expose them in browsers [U: read in the wgpu 30.0.1 source, not tested].
+
 ## Recommendation
 
 1. **Formats first.** Points: COPC streamed through `copc-streaming` or `copc-reader`; LAS/LAZ and E57 imported with `las`, `laz`, `e57` and converted offline; Potree 2.0 and 3D Tiles later. Splats: PLY, SPZ v4, glTF KHR; SOG later.
 2. **Points:** compute rasterizer on adapters with `SHADER_INT64_ATOMIC_MIN_MAX`, HQS optional; otherwise (all browsers, older GPUs) octree nodes as quads with a smaller budget and EDL.
 3. **Splats:** quads plus GPU radix sort plus LoD-tree budget on both targets, since WebGPU has compute shaders.
-4. **Write the passes in-house.** Every candidate is bound to another frame graph (Bevy, Rerun, Burn) or is a single-model viewer without LoD or streaming, and shared depth, picking IDs, clipping and color handling all reach inside the passes. Port a radix sort from `wgpu-3dgs-viewer` or `brush-sort` (permissive licenses).
+4. **Write the passes in-house.** Every candidate is bound to another frame graph (Bevy, Rerun, Burn) or is a single-model viewer without LoD or streaming, and shared depth, picking IDs, clipping and color handling all reach inside the passes. Port the multipass radix sort of PlayCanvas [39] (MIT; section 8).
 
 **Main risk:** the 1B-point, 60 fps, 4K, mid-range-GPU target has no published measurement behind it. The data points are an RTX 3090 at 2.9 MP and a GTX 1060 limited to 69M points by memory [9], so the point budget must come from a prototype. The browser also gets a second point renderer, which doubles test surface.
 
@@ -139,3 +146,7 @@ All pin wgpu 30; wgpu is at 31.0.1, 2026-12-05 [5].
 36. https://github.com/graphdeco-inria/hierarchical-3d-gaussians
 37. https://github.com/antimatter15/splat ; https://github.com/mkkellogg/GaussianSplats3D
 38. https://developer.chrome.com/docs/web-platform/webgpu/news
+39. https://github.com/playcanvas/engine/tree/main/src/scene/graphics/radix-sort
+40. https://arxiv.org/html/2608.05704
+41. https://diglib.eg.org/server/api/core/bitstreams/ab750d74-9535-4a79-833b-6e99b0d5f8c1/content (Botsch et al. 2005)
+42. https://github.com/KeKsBoTer/wgpu_sort/blob/master/src/radix_sort.wgsl

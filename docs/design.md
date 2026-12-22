@@ -44,6 +44,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
 | D35 | Rigid-body contacts in the runtime with rapier3d and an exact distance check | Contact detection in each viewer |
 | D36 | Named panel looks: Material 3, ordered dither, color ramps and a device face | One instrument style with free fields only |
+| D38 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -235,13 +236,13 @@ Context:
 - The compute rasterizer of Schuetz et al. draws 1B points in 1.9 ms with LOD on an RTX 3090 at 2560x1140. It needs 64-bit atomic min, which wgpu offers on native only. No 4K or mid-range figure exists.
 - Scans are context in a factory scene.
 
-Decision: the first version streams COPC and draws octree nodes as instanced quads with a point budget and eye-dome lighting on both targets.
+Decision: stream COPC and draw octree nodes with a point budget, on both targets, through the disk passes of D38. D38 came first and loads whole scans; it replaced the squares with eye-dome lighting planned here. COPC streaming is not built yet.
 
 Alternatives:
 
 - The compute rasterizer first on native, as the research note recommends: it runs on native only, and a second point renderer doubles the test matrix.
 
-Consequences: one point path to test on both targets. Reverse if gate G2 shows the quad path cannot hold a usable point budget.
+Consequences: one point path to test on both targets. Octree nodes need disks, fitted when a node loads or stored beside the file. Reverse if gate G2 shows the quad path cannot hold a usable point budget.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
 
@@ -254,10 +255,11 @@ Context:
 - Shared depth, picking IDs, clipping and color handling all need changes inside the splat passes.
 - Spark's rule of thumb is 1M to 5M splats on a computer. No 4K figure exists.
 
-Decision: write the splat passes in-house as sorted quads.
+Decision: write the splat passes in-house as sorted quads, for trained splats only; point clouds take the unsorted path of D38. Port the 4-bit multipass radix sort of the PlayCanvas engine (MIT): it needs at most 5 storage buffers, no subgroups and no waiting between workgroups. Not built yet.
 
 Alternatives:
 
+- The radix sorts of `wgpu_sort` and `web-splat`: a workgroup spins until earlier ones finish, which WebGPU does not promise on Apple and ARM GPUs, and they need more workgroup memory than the default limit.
 - Existing Rust implementations: each is tied to another frame graph (Bevy, Burn, Rerun) or is a single-model viewer without LOD or streaming.
 
 Consequences: a GPU radix sort to port (permissive sources exist) and no LOD tree in the first version, which caps scene size at the splat budget that gate G3 measures.
@@ -955,4 +957,34 @@ decision D36
   at crates/dt-ui/src/widgets.rs "fn ramp_fill("
   at crates/dt-ui/src/device.rs "fn plate("
   at crates/dt-viewer/src/present.rs "fn preset_text_reads_on_every_color_its_panel_can_show"
+```
+
+## D38. Point clouds as oriented Gaussian disks, drawn without sorting
+
+Context: a twin has to show laser scans next to the CAD model: they hide each other, a click returns the scanned point, and particles go around scanned objects. Scans arrive as LAS, LAZ, E57 or PLY: points without a surface. Trained Gaussian splats come from photos and need a sort per frame (D9).
+
+Decision: `dt-io` fits each point with a flat Gaussian disk and `dt-renderer` draws the disks in two passes that need no order.
+
+- **Fit.** The 16 nearest neighbours of a point give a plane, a long axis and the local point spacing. The disk lies in that plane with a standard deviation of 0.6 spacings. Points whose spacing is over 4 times that of their neighbours are dropped, and no disk is over 8 times the median. A disk takes 16 bytes; a chunk holds 4,096 of them, coarse to fine, with the length of the prefix that fills each cell size.
+- **Draw.** The first pass writes depth and a disk id. The second moves the disks one radius toward the eye, tests them against that depth and adds weight * color and weight; a full-screen pass divides the two (Botsch et al. 2005). Per chunk the CPU picks the prefix whose cells project to at most 1.5 pixels; past 3M disks all chunks get coarser.
+- **Color.** Scan colors are photos of a lit room. The resolve pass inverts the exposure and the tone curve (D22), so that they show as captured. Intensity, height, class and a solid color are shaded by the disk normal instead.
+- **Document.** `scans` lists a file, a placement (`at`, `pivot`, `yaw`, `up`, `scale`), what colors it, a `visible` value or signal, and `obstacle`. The placement is computed in f64, as georeferenced scans lie millions of meters from their origin. The document only names files below the viewer's own scan folder; names that lead out of it are refused.
+- **Pick.** `dt.scan.click` carries the point's index and coordinates in the source file. The part click of the same press reports no part, so it clears the selection as empty space does.
+- **Particles.** Grid cells of a simulation (D17) that hold enough points of an `obstacle` scan are solid; the points must lie closer together than the cells, and the viewer logs a warning when they do not. Hiding a scan does not change the air.
+
+Alternatives:
+
+- Convert the points to splats and use the splat path of D9: disks of a scan are opaque, so the sort buys nothing, and a converted scan scores 19.56 dB PSNR where a trained model reaches 27.43 dB (GARD-GS, MatrixCity Aerial).
+- Points as squares with eye-dome lighting, as D8 planned: nearby surfaces fall apart into squares, and there are no normals for shading.
+- Mesh reconstruction: it closes openings that the scan left open and drops thin parts such as cables.
+- Automatic alignment with the CAD model: left for later; the placement in the document is set by hand.
+
+Consequences: on an Apple M1 Pro at 1600 x 900, 5.6M points in two scans add 1.9 ms to the median frame seen from outside and 4.7 ms from inside the room. The whole scan is in GPU memory at 16 bytes a point, and the viewer keeps a copy for picks; COPC streaming (D8) is for scans that do not fit. Scans cast no shadows and take no ambient occlusion. A surface that the scanner missed stays open. The embedded viewer (`dt-web`) and the runtime's snapshots do not draw scans yet.
+
+Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
+
+```claim
+decision D38
+  at crates/dt-renderer/src/scan.rs "fn keep"
+  at crates/dt-renderer/src/shaders/scan.wgsl "fn undo_pbr_neutral"
 ```

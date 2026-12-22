@@ -81,12 +81,19 @@
 - **颜色：** Khronos 规范将泼溅颜色定义为显示参考颜色，要求在任何传递函数变换之前混合，并指出通常不应用光照、曝光及色调映射 [23]。在泼溅自己的编码颜色目标中混合，并在色调映射后进行合成。PlayCanvas 默认让泼溅经过其色调曲线，可选择关闭 [25]。
 - **裁剪：** 预处理通道按泼溅中心与平面/盒子的关系剔除，并逐片元丢弃以获得干净的剖切边界 [U：设计推断，无一手来源]。
 
+## 8. 将原始点绘制为表面，以及排序方案的选择
+
+- **从点到圆盘。** 对邻点做主成分分析得到平面，圆盘位于该平面内。GARD-GS 以此方式提升激光雷达点（k = 30），在 MatrixCity Aerial 上报告 PSNR 19.56 dB，而使用照片训练的 CityGaussianV2 为 27.43 dB [40]。扫描仪未采集到的表面保持缺失。
+- **绘制圆盘。** Botsch 等人用三个通道绘制不透明圆盘：深度、在该深度附近累加加权属性、归一化 [41]。该方法无需排序，D38 采用此方法。
+- **需要等待的排序。** `wgpu_sort` 对先前分区自旋等待（`while true`），`web-splat` 保留了该回看机制 [42][33]。Apple 和 ARM GPU 不保证自旋的工作组会让其他工作组继续执行。PlayCanvas 仅在 NVIDIA 上使用单次扫描排序，其他平台使用多通道 4 位排序，最多需要 5 个存储缓冲区，且不需要 subgroup [39]。
+- **Subgroup。** `brush-sort` 需要 subgroup，而 wgpu 30 在浏览器中不提供 [U：阅读 wgpu 30.0.1 源码得出，未测试]。
+
 ## 建议
 
 1. **优先实现格式。** 点云：通过 `copc-streaming` 或 `copc-reader` 流式加载 COPC；使用 `las`、`laz`、`e57` 导入 LAS/LAZ 和 E57，再离线转换；后续支持 Potree 2.0 和 3D Tiles。泼溅：PLY、SPZ v4、glTF KHR，后续支持 SOG。
 2. **点云：** 在支持 `SHADER_INT64_ATOMIC_MIN_MAX` 的适配器上使用计算光栅化器，HQS 可选；其余情况（所有浏览器及较旧 GPU）将八叉树节点绘制为四边形，并采用较小的点数预算和 EDL。
 3. **高斯泼溅：** 两个目标平台均采用四边形、GPU 基数排序与 LOD 树预算，因为 WebGPU 支持计算着色器。
-4. **自研渲染通道。** 各个候选方案均绑定到另一套帧图（Bevy、Rerun、Burn），或为缺少 LOD 与流式加载的单模型查看器；共享深度、拾取 ID、裁剪和颜色处理均需要修改渲染通道的内部实现。可从 `wgpu-3dgs-viewer` 或 `brush-sort` 移植基数排序（宽松许可证）。
+4. **自研渲染通道。** 各个候选方案均绑定到另一套帧图（Bevy、Rerun、Burn），或为缺少 LOD 与流式加载的单模型查看器；共享深度、拾取 ID、裁剪和颜色处理均需要修改渲染通道的内部实现。移植 PlayCanvas 的多通道基数排序 [39]（MIT，见第 8 节）。
 
 **主要风险：** 尚无公开测量支持在中档 GPU 上以 60 fps、4K 分辨率渲染十亿点的目标。现有数据来自 290 万像素下的 RTX 3090 及受内存限制、仅容纳 6900 万点的 GTX 1060 [9]，所以必须通过原型确定点数预算。浏览器还将引入第二套点云渲染器，使测试范围扩大一倍。
 
@@ -139,3 +146,7 @@
 36. https://github.com/graphdeco-inria/hierarchical-3d-gaussians
 37. https://github.com/antimatter15/splat ; https://github.com/mkkellogg/GaussianSplats3D
 38. https://developer.chrome.com/docs/web-platform/webgpu/news
+39. https://github.com/playcanvas/engine/tree/main/src/scene/graphics/radix-sort
+40. https://arxiv.org/html/2608.05704
+41. https://diglib.eg.org/server/api/core/bitstreams/ab750d74-9535-4a79-833b-6e99b0d5f8c1/content (Botsch et al. 2005)
+42. https://github.com/KeKsBoTer/wgpu_sort/blob/master/src/radix_sort.wgsl
