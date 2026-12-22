@@ -410,7 +410,7 @@ async fn render_shots(
             last = t0;
             twin.update();
             twin.upload(&mut renderer, queue);
-            twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
+            twin.animate(&mut renderer, device, queue, clock.elapsed().as_secs_f64());
             twin.sync_panels(&mut ui);
             ui.tick(dt);
             let p0 = web_time::Instant::now();
@@ -445,7 +445,7 @@ async fn render_shots(
         }
         twin.update();
         twin.upload(&mut renderer, queue);
-        twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
+        twin.animate(&mut renderer, device, queue, clock.elapsed().as_secs_f64());
         twin.sync_panels(&mut ui);
         // Without timed frames, settle springs and fade-ins so the shot shows final values.
         ui.tick(if args.frames == 0 {

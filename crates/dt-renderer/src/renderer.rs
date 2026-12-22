@@ -7,7 +7,7 @@ use crate::gpu::{
     bind_group_entries, compute_with_layout, empty_buffer, init_buffer, layout, pipeline_layout, sampler, shader,
     storage, storage_texture, target, texture, uniform, wgsl_section,
 };
-use crate::scene::{CLASS_TRIS, GpuInstance, RenderScene};
+use crate::scene::{CLASS_TRIS, ClusterCost, GpuInstance, RenderScene};
 use crate::shadow::{self, CASCADES};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -206,19 +206,38 @@ impl Default for Lighting {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Capacities {
     work: u32,
     bucket_base: [u32; 4],
     bucket_cap: [u32; 4],
+    /// The visible list has the largest size a binding allows, which the classes share.
+    full: bool,
 }
 
-/// Sizes the work and visible lists from the scene's worst case, within one storage binding.
-fn capacities(scene: &RenderScene, max_binding: u64) -> Capacities {
+impl Capacities {
+    /// Whether lists for `want` would hold more than these. A full list only shifts room from one
+    /// class to another, so there a class must miss 1/16 of its share before that is worth new
+    /// buffers.
+    fn too_small_for(&self, want: &Self) -> bool {
+        let slack = |have: u32| if want.full { have / 16 } else { 0 };
+        want.work > self.work
+            || want
+                .bucket_cap
+                .iter()
+                .zip(self.bucket_cap)
+                .any(|(w, have)| *w > have.saturating_add(slack(have)))
+    }
+}
+
+/// Sizes the work and visible lists for the worst case `need`, within one storage binding.
+fn capacities(need: &ClusterCost, max_binding: u64) -> Capacities {
     let max_entries = (max_binding / 8).min(u32::MAX as u64);
-    let work = scene.worst_case_work().clamp(1, max_entries) as u32;
-    let worst = scene.worst_case_per_class();
+    let work = need.work.clamp(1, max_entries) as u32;
+    let worst = need.classes;
     let total: u64 = worst.iter().sum::<u64>().max(1);
-    let scale = (max_entries as f64 / total as f64).min(1.0);
+    // Leaves an entry per class, for the empty ones.
+    let scale = (max_entries.saturating_sub(4) as f64 / total as f64).min(1.0);
     let mut base = [0u32; 4];
     let mut cap = [0u32; 4];
     let mut next = 0u32;
@@ -231,6 +250,7 @@ fn capacities(scene: &RenderScene, max_binding: u64) -> Capacities {
         work,
         bucket_base: base,
         bucket_cap: cap,
+        full: scale < 1.0,
     }
 }
 
@@ -339,6 +359,10 @@ pub struct Renderer {
     last_view_proj: glam::Mat4,
     /// CPU copy of the instance buffer, so hidden-bit changes upload as a few contiguous writes.
     instances: Vec<GpuInstance>,
+    /// What one instance of each mesh, and what all instances together, can put into the lists.
+    mesh_costs: Vec<ClusterCost>,
+    cost: ClusterCost,
+    max_binding: u64,
     hidden: Vec<bool>,
     overlay: wgpu::RenderPipeline,
     /// One `OverlayQuad` per overlay at `OVERLAY_STRIDE`.
@@ -793,6 +817,21 @@ fn fullscreen_pipeline(
     })
 }
 
+/// The lists of the main view and of the shadow cascades. Both culls run one after the other, so
+/// they share the work scratch buffer, and each keeps full worst-case capacity.
+fn make_lists(
+    device: &wgpu::Device,
+    layouts: &Layouts,
+    buffers: &SceneBuffers,
+    cameras: &wgpu::Buffer,
+    caps: Capacities,
+) -> (Lists, Lists) {
+    let st = wgpu::BufferUsages::STORAGE;
+    let work = empty_buffer(device, "cull work", caps.work as u64 * 8, st);
+    let new = |label| Lists::new(device, layouts, buffers, cameras, &work, caps, label);
+    (new("main"), new("shadow"))
+}
+
 impl Lists {
     fn new(
         device: &wgpu::Device,
@@ -1101,25 +1140,12 @@ impl Renderer {
         );
         let limits = device.limits();
         let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        let main_caps = capacities(scene, max_binding);
-        // Main and shadow culls run sequentially, so both share the work scratch buffer and keep
-        // full worst-case capacity for every shadow cascade.
-        let work = empty_buffer(
-            device,
-            "cull work",
-            main_caps.work as u64 * 8,
-            wgpu::BufferUsages::STORAGE,
-        );
-        let main = Lists::new(device, &layouts, &buffers, &cameras, &work, main_caps, "main");
-        let shadow = Lists::new(
-            device,
-            &layouts,
-            &buffers,
-            &cameras,
-            &work,
-            capacities(scene, max_binding),
-            "shadow",
-        );
+        let mesh_costs = scene.mesh_costs();
+        let mut cost = ClusterCost::default();
+        for i in &scene.instances {
+            cost.add(&mesh_costs[i.mesh as usize]);
+        }
+        let (main, shadow) = make_lists(device, &layouts, &buffers, &cameras, capacities(&cost, max_binding));
 
         let m = |name: &str| shader(device, name, &[&source(name)]);
         let cull_module = m("cull");
@@ -1492,6 +1518,9 @@ impl Renderer {
             last_inv_view_proj: glam::Mat4::IDENTITY,
             last_view_proj: glam::Mat4::IDENTITY,
             instances: scene.instances.clone(),
+            mesh_costs,
+            cost,
+            max_binding,
             hidden: vec![false; scene.instances.len()],
             cull_instances: compute_with_layout(device, &cull_module, "cull_instances", &cull_args),
             prepare: compute_with_layout(device, &cull_module, "prepare_cluster_dispatch", &cull_args),
@@ -2249,16 +2278,30 @@ impl Renderer {
 
     /// Rewrites instances `first..first + instances.len()`: transform, mesh, material and
     /// PartId. Culling reads transforms on the GPU each frame, so this moves parts, shadows
-    /// included. Hidden instances stay hidden.
-    pub fn set_instances(&mut self, queue: &wgpu::Queue, first: usize, instances: &[GpuInstance]) {
+    /// included. Hidden instances stay hidden. An instance may take any mesh of the scene; the
+    /// cull lists grow when the instances' meshes together need more than they hold.
+    pub fn set_instances(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        first: usize,
+        instances: &[GpuInstance],
+    ) {
         if instances.is_empty() {
             return;
         }
+        let mut swapped = false;
         let v = &mut self.instances[first..first + instances.len()];
-        v.copy_from_slice(instances);
-        for (k, inst) in v.iter_mut().enumerate() {
+        for (k, (old, new)) in v.iter_mut().zip(instances).enumerate() {
+            let was = old.mesh & !INSTANCE_HIDDEN;
+            if was != new.mesh {
+                self.cost.remove(&self.mesh_costs[was as usize]);
+                self.cost.add(&self.mesh_costs[new.mesh as usize]);
+                swapped = true;
+            }
+            *old = *new;
             if self.hidden[first + k] {
-                inst.mesh |= INSTANCE_HIDDEN;
+                old.mesh |= INSTANCE_HIDDEN;
             }
         }
         queue.write_buffer(
@@ -2266,6 +2309,12 @@ impl Renderer {
             first as u64 * INSTANCE_BYTES,
             bytemuck::cast_slice(v),
         );
+        if swapped && self.main.caps.too_small_for(&capacities(&self.cost, self.max_binding)) {
+            let caps = capacities(&self.cost.with_room(), self.max_binding);
+            (self.main, self.shadow) = make_lists(device, &self.layouts, &self.buffers, &self.cameras, caps);
+            // The pick pass reads the main view's list.
+            self.rebuild_targets(device);
+        }
     }
 
     /// Writes the styles of instances `first..first + styles.len()`. `STATE_HIDDEN` removes an
@@ -2518,6 +2567,31 @@ mod tests {
         for name in crate::env::SECTIONS {
             validate(name, &wgsl_section(crate::env::ENV_WGSL, name));
         }
+    }
+
+    #[test]
+    fn cull_lists_grow_with_the_meshes_up_to_the_binding_limit() {
+        let cost = |work, classes| ClusterCost { work, classes };
+        let caps = capacities(&cost(10, [4, 0, 6, 0]), 1 << 20);
+        assert_eq!(
+            (caps.work, caps.bucket_cap, caps.bucket_base),
+            (10, [4, 1, 6, 1], [0, 4, 5, 11])
+        );
+        assert!(!caps.too_small_for(&capacities(&cost(9, [4, 1, 5, 0]), 1 << 20)));
+        assert!(caps.too_small_for(&capacities(&cost(9, [5, 0, 4, 0]), 1 << 20)));
+        assert!(caps.too_small_for(&capacities(&cost(11, [4, 0, 6, 0]), 1 << 20)));
+        // 100 entries of 8 bytes, which the classes share by what they need.
+        let full = capacities(&cost(200, [100, 0, 100, 0]), 800);
+        assert_eq!((full.work, full.bucket_cap), (100, [48, 1, 48, 1]));
+        assert!(!full.too_small_for(&capacities(&cost(300, [102, 0, 98, 0]), 800)));
+        assert!(full.too_small_for(&capacities(&cost(300, [200, 0, 100, 0]), 800)));
+        assert!(full.too_small_for(&capacities(&cost(90, [0, 60, 0, 0]), 800)));
+
+        let mut sum = cost(3, [1, 2, 0, 0]);
+        sum.add(&cost(20, [0, 20, 0, 0]));
+        sum.remove(&cost(3, [1, 2, 0, 0]));
+        assert_eq!(sum, cost(20, [0, 20, 0, 0]));
+        assert_eq!(sum.with_room(), cost(23, [0, 23, 0, 0]));
     }
 
     /// GPU-side mirrors: `InstanceStyle` is one vec4<u32>, `OverlayQuad` fits its uniform slot.

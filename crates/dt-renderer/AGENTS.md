@@ -20,5 +20,5 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - `CameraUniform` and `LightingUniform` in `renderer.rs` mirror `Camera` and `Lighting` in `src/shaders/common.wgsl` field for field. Change both together. Cameras sit at a 512-byte stride for dynamic offsets.
 - Materials are object-space procedural patterns with no UVs (D19). Pattern detail fades with the pixel footprint and its lost slope variance goes into roughness; keep that when adding a pattern.
 - Shadow cascades reuse the cluster cull path in orthographic mode (`camera.proj.x = 1`) with their own, smaller list set (D20).
-- `Renderer` keeps a CPU copy of the instance buffer for hidden-bit uploads. Write instance records only through `set_instances` and `set_styles`, which keep the copy in sync.
+- `Renderer` keeps a CPU copy of the instance buffer for hidden-bit uploads. Write instance records only through `set_instances` and `set_styles`, which keep the copy in sync. `set_instances` may give an instance another mesh; it tracks what the instances can put into the cull lists and rebuilds the lists when they are too small.
 - A rendering change is handed over with viewer screenshots of the affected views, native and Chromium (`docs/testing.md` (Rules)).

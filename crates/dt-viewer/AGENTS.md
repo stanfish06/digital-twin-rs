@@ -8,7 +8,7 @@ Development viewer for `dt-renderer` on the generated factory scene: an interact
 - `src/stage.rs`: `Stage`: renderer, panels, twin, orbit camera and pointer, wheel and key handling; `render` draws a frame into a texture view and `wants_frame` says whether one is needed. `Sky` and `environment` build the environment and lighting.
 - `src/main.rs`: arguments, the winit app over `Stage`, `render_shots`, and the wasm32 entry point.
 - `src/prepare.rs`: `prepare`: materials per surface and palette color, the cluster build and `Meta`; native only.
-- `src/twin.rs`: `Twin`: the signal store, document (bindings, panels, rules), open panels, the event bus with the built-in hooks, and the optional runtime connection. `update` runs once a frame before rendering, then `animate` moves the parts of the document's motions (D31).
+- `src/twin.rs`: `Twin`: the signal store, document (bindings, panels, rules), open panels, the event bus with the built-in hooks, and the optional runtime connection. `update` runs once a frame before rendering, then `animate` moves the parts of the document's motions (D31) and gives yielding ones their stage's mesh (`dt_data::Shapes`).
 - `src/present.rs`: document nodes to `dt_ui::Node`s with values and history (`Ctx`), panel styles to `dt_ui::Look`, scene entries to `dt_renderer::Path` ribbons (`marks`).
 - `src/sim.rs`: `SimManager` bridging `Document.sim` to `dt_sim::ParticleSolver`, baking obstacle SDFs from `RenderScene`, stepping GPU solvers before `Renderer::encode`, and writing probe readbacks back into `Twin`.
 - `src/materials.rs`: maps `dt_scenegen::Surface` and the palette color to a `dt_renderer::Material`.

@@ -347,6 +347,7 @@ flowchart LR
 | `dt.contact.end` | 来自运行时：`a`、`b`、`duration`、`sim_time` |
 | `dt.force.over`、`dt.force.clear` | 来自运行时（D37）：`body`、以 N 为单位的 `force` 和 `limit`、`sim_time` |
 | `dt.hold.begin`、`dt.hold.end` | 来自运行时（D38）：`by`、`body`、`limit`、`sim_time`；结束事件另含 `reason`（`release`、`over`、`reset`）和 `force` |
+| `dt.shape.change` | 来自运行时（D39）：`body`、`stage`（0 为零件自身形状）、`mesh`、`force`、`reason`（`yield`、`reset`）、`sim_time` |
 
 ### API
 
@@ -464,16 +465,16 @@ trait Solver {
 
 ### 刚体
 
-以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，把 `forces` 计算为作用于动态刚体的力（D37），驱动传送带表面并夹紧或松开 `holds`（D38），以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对以及超过限值的力转换为事件、规则写入和信号。不需要 GPU；浏览器构建不链接 rapier。
+以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，把 `forces` 计算为作用于动态刚体的力（D37），驱动传送带表面，夹紧或松开 `holds`（D38），驱动 `slides`（D39），以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对以及超过限值的力转换为事件、规则写入和信号。零件所受挤压力超过其 `yields` 条目的某一阶段时，在求解器和所有查看器中换用该阶段的网格。不需要 GPU；浏览器构建不链接 rapier。
 
 ```mermaid
 flowchart LR
   SIG["Hub 信号"] --> W["RigidWorld.step"]
   CMD["冲量、重置"] --> W
-  BTN["dt.ui.button"] -->|"力、传送带和夹持的输入"| SIG
-  W --> EV["dt.contact.*、dt.force.*、dt.hold.*"]
+  BTN["dt.ui.button"] -->|"力、传送带、夹持和滑轨的输入"| SIG
+  W --> EV["dt.contact.*、dt.force.*、dt.hold.*、dt.shape.*"]
   EV --> RU["规则"]
-  W --> OUT["接触计数、力、姿态"]
+  W --> OUT["接触计数、力、姿态、形状"]
   RU --> SIG
   OUT --> SIG
 ```
@@ -484,10 +485,12 @@ flowchart LR
 | `bodies` | `id`、`select`（族、网格名通配、零件 id）、`kind`（`auto`、`static`、`kinematic`、`dynamic`）、`density`、`friction`、`restitution`、`force_limit`（N）、`surface`（零件坐标系中的三个数值，m/s） |
 | `forces` | `id`、`select`（动态刚体），以及以下之一：`push`（`force`、`frame`、`at`）、`spring`（`to` 为 `point` 或 `part`，以及 `at`、`length`、`stiffness`、`damping`）、`drag`（`flow`、`area`、`cd`、`density`） |
 | `holds` | `id`、`by`（夹持者）、`take`（动态刚体）、`when`、`reach`（m，默认 0.02）、`limit`（N）、`load`（信号路径，默认 `physics/{part}/hold`） |
+| `slides` | `id`、`select`（动态刚体）、`axis`、`range`（相对静止位置，m）、`to`（m）、`speed`（m/s）、`force`（N） |
+| `yields` | `id`、`select`（动态刚体）、`axis`（默认 `z`）、`stages`：每项含 `over`（N，递增）和 `mesh`（名称） |
 | `ignore` | 最多 64 个互不接触的选择对 |
 | `rules` | `on`、可选 `select`（主体一方）、`do` 中为 `set` 或 `toggle` |
 
-信号：`physics/{part_id}/contacts`、`physics/{part_id}/force`（其接触法向力之和，N）、每个夹持的 `load`（N），以及动态刚体的 `physics/{part_id}/{x,y,z,qx,qy,qz,qw}`，`Document::all_motions` 将其转换为 `pose` 运动。
+信号：`physics/{part_id}/contacts`、`physics/{part_id}/force`（其接触法向力之和，N）、每个夹持的 `load`（N）、`physics/{part_id}/shape`（屈服零件的阶段），以及动态刚体的 `physics/{part_id}/{x,y,z,qx,qy,qz,qw}`，`Document::all_motions` 将其转换为 `pose` 运动。
 
 ## Web 嵌入
 

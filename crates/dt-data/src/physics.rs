@@ -4,8 +4,9 @@
 //! it builds without the simulation crate.
 
 use crate::force::ForceSpec;
-use crate::handling::HoldSpec;
+use crate::handling::{HoldSpec, SlideSpec};
 use crate::motion::{Drive, MotionPart, MotionSelect, MotionSpec, StepSpec};
+use crate::shape::YieldSpec;
 use crate::ui::{Action, Rule};
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +42,13 @@ pub struct PhysicsSpec {
     /// Grippers that hold dynamic bodies while a signal is on (record D38).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<HoldSpec>,
-    /// Rules the runtime runs on its contact and force events, once for each body of the event
+    /// Guided axes that drive dynamic bodies with a limited force (record D39).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slides: Vec<SlideSpec>,
+    /// Dynamic bodies that change their shape under force (record D39).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub yields: Vec<YieldSpec>,
+    /// Rules the runtime runs on its events, once for each body of the event
     /// that the rule's `select` picks, with that body as the template subject. Only `set` and
     /// `toggle`, which write the runtime's signals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -233,9 +233,9 @@ physics-viewer: ## Interactive rigid bodies: runtime with documents/physics.json
 	$(RUN) ./target/release/dt-viewer $(PHYSICS_VIEW) --look="$$look" $(ARGS)
 
 .PHONY: cell-check
-cell-check: ## Handling cell run: runtime with documents/physics.json and a PHYSICS_PARTS factory with --cell, driven over the API; passes when the belt brings a crate at its speed, the robot puts it on the pallet and its gripper reads the weight, and a crate over the gripper's limit stays on the belt or drops, and a viewer's panel buttons open the gripper and start the belt (shots/cell)
+cell-check: ## Handling cell run: runtime with documents/physics.json and a PHYSICS_PARTS factory with --cell, driven over the API; passes when the belt brings a crate at its speed, the robot puts it on the pallet and its gripper reads the weight, a crate over the gripper's limit stays on the belt or drops, the press flattens a crate only over its force limit, and a viewer's panel buttons open the gripper, start the belt and drive the press (shots/cell)
 	$(CARGO) build --release -p dt-runtime -p dt-viewer
-	@mkdir -p shots/cell/robot shots/cell/belt
+	@mkdir -p shots/cell/robot shots/cell/belt shots/cell/press
 	@set -e; \
 	$(CELL) --free; \
 	$(RUN) ./target/release/dt-runtime --listen $(CELL_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --cell --render & rt=$$!; \
@@ -247,10 +247,12 @@ cell-check: ## Handling cell run: runtime with documents/physics.json and a PHYS
 	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(CELL_SHOT) --press gripper:2.2 --shots shots/cell/robot; \
 	look=$$($(CELL) --look belt); \
 	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(CELL_SHOT) --press belt:1.2 --shots shots/cell/belt; \
+	look=$$($(CELL) --look press); \
+	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(CELL_SHOT) --press press:2.2 --shots shots/cell/press; \
 	$(CELL_VIEWER) --viewer --out shots/cell
 
 .PHONY: cell-viewer
-cell-viewer: ## Interactive handling cell: the cycle repeats in a viewer window; click the robot's base for its gripper's load and limit, a roller for the belt's speed
+cell-viewer: ## Interactive handling cell: the cycle repeats in a viewer window; click the robot's base for its gripper's load and limit, a roller for the belt's speed, the press's grey ram for its force
 	$(CARGO) build --release -p dt-runtime -p dt-viewer
 	@set -e; \
 	$(CELL) --free; \

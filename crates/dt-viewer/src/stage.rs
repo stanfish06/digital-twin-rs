@@ -472,7 +472,12 @@ impl Stage {
         twin.camera(&cam);
         twin.update();
         twin.upload(&mut self.renderer, &self.queue);
-        twin.animate(&mut self.renderer, &self.queue, self.clock.elapsed().as_secs_f64());
+        twin.animate(
+            &mut self.renderer,
+            &self.device,
+            &self.queue,
+            self.clock.elapsed().as_secs_f64(),
+        );
         // A click takes the pick slot before a hover; a busy slot keeps the click for later.
         // The pointer over a panel hovers no part.
         let over_panel = self

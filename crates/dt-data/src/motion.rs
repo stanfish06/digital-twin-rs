@@ -83,7 +83,8 @@ pub enum Axis {
 }
 
 impl Axis {
-    fn vector(&self) -> Result<Vec3, String> {
+    /// Unit vector.
+    pub(crate) fn vector(&self) -> Result<Vec3, String> {
         let v = match self {
             Axis::Named(s) => match s.as_str() {
                 "x" => Vec3::X,

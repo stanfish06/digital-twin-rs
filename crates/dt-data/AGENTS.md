@@ -1,31 +1,31 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events, Rigid bodies) and records D14 to D16, D23, D26, D31 and D33 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events, Rigid bodies) and records D14 to D16, D23, D26, D31 and D33 in `docs/design.md`.
 
 ## Layout
 
 - `src/signal.rs`: `Catalog` (path to dense id), `Store` (struct-of-arrays latest values, dirty list, write epochs), `History` (bounded rings for tracked signals), `Sample`, `Quality`.
 - `src/binding.rs`: `Binding` (the scene-file JSON form), `Selector`, `Mapping` (thresholds, scale), `Target` (color, highlight, visible, outline), `map_color`, and `Bindings` (resolved per signal, applied to dirty signals).
-- `src/state.rs`: `InstanceState` and `InstanceStates` with the written range for upload.
-- `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `Bus` (event queue with hooks, D23), `rfc3339`.
-- `src/motion.rs`: `MotionSpec` (the document's `motions` entries: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31. A `pose` step reads seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` (`POSE_FIELDS`) and replaces the transform once all seven have values.
-- `src/sim.rs`: `SimSpec`, `ParamValue` (constant or signal binding), `SimParamsSpec`, `EmitterSpec`, `ProbeSpec`, `ParticleStyleSpec` (the document's `sim` entries, which `dt-viewer`'s `SimManager` runs).
+- `src/state.rs`: `InstanceState`, `InstanceStates`.
+- `src/event.rs`: `Event`, `Sink` (bounded queue), `Bus` (event queue with hooks, D23), `rfc3339`.
+- `src/motion.rs`: `MotionSpec` (the document's `motions` entries: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31. A `pose` step replaces the transform once all seven `POSE_FIELDS` signals have values.
+- `src/sim.rs`: `SimSpec` and its parts (the document's `sim` entries, which `dt-viewer`'s `SimManager` runs).
 - `src/physics.rs`: `PhysicsSpec` (the document's `physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
 - `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, `evaluate` per step, `signals` that drive it). Amounts are motion `Drive`s.
-- `src/handling.rs`: `Surfaces` (belt speeds) and `HoldSpec` with `Holds` (grippers), resolved and evaluated like `Forces`.
-- `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (the document's `groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).
-- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, theme, groups, physics; `all_motions` adds the physics pose motions), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26), `PanelStyle` with `shape: Option<ShapeSpec>`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
+- `src/handling.rs`: `Surfaces` (belt speeds), `HoldSpec` with `Holds` (grippers) and `SlideSpec` with `Slides` (rams, lifts), resolved and evaluated like `Forces`.
+- `src/shape.rs`: `YieldSpec` and `Yields` (stages of force and mesh, for the runtime), `Shapes` (the mesh each part has now, from `SHAPE_SIGNAL`, for viewers and `Live`).
+- `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model`, `GroupSpec` and `Member` (the document's `groups`), `Graph` (containment edges, one topological order, extents, generation, `subgraph`), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings, motions and shapes evaluated on a copy of the signals).
+- `src/ui.rs`: `Document` (`all_motions` adds the physics pose motions), `PanelSpec` with a `Node` tree (D26), `PanelStyle`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
 
 ## Rules
 
-- `crates/dt-data/Cargo.toml` depends only on math, serialization and time crates. No dependency on the renderer, UI or simulation crates. The viewer converts `InstanceState` to `dt_renderer::InstanceStyle`; the flag bits match.
-- Builds for wasm32: no threads, no I/O, no tokio.
+- `crates/dt-data/Cargo.toml` depends only on math, serialization and time crates. The viewer converts `InstanceState` to `dt_renderer::InstanceStyle`; the flag bits match.
+- Builds for wasm32: no threads, no I/O.
 - Binding templates: `{n}` is the part's position among the selected parts, `{part}` its PartId. Bindings never write signals (D16).
-- Values are f64 for now; booleans are 0 and 1.
+- Values are f64, booleans 0 and 1.
 - Motion templates: `{n}` counts within the part's family as in panels; `{parent.n}` and `{root.n}` are the parent's and the chain root's `{n}`, `{depth}` the number of parents above the part. `Motions` needs parents before children in the part list.
 - Panel and action templates use the binding placeholders plus `{family}`; `{n}` counts within the part's family, which equals a family binding's `{n}`.
 - Draw and pose parts from `Document::all_motions` (viewer, snapshot thread, `Live`); only the physics thread resolves `motions` alone.
-- Values that actions write stay in the local store; they are not signal writes to the runtime (D16).
-- A `Graph` never changes after `build`; a change to the document's groups builds a new one. Node indices are parts first, then the model's groups, then the document's; keys are `part/<PartId>` for parts. The generation hashes everything a walk reports at rest, so add any new static record field to the hash in `Model::new` or `Graph::build`.
-- `Member` is untagged like `Node`: each variant has one key (`node`, `family`, `mesh`, `parts`).
-- `Node` and `SceneSpec` are untagged: each variant is told apart by its one required key (`gauge`, `chart`, `path`, `marker`, ...). Give a new variant a key no other variant has, and keep the order in the enum, since serde tries variants in order.
+- Values that actions write stay in the local store (D16).
+- A `Graph` never changes after `build`. Node indices are parts first, then the model's groups, then the document's. The generation hashes everything a walk reports at rest, so add any new static field to the hash in `Model::new` or `Graph::build`.
+- `Node`, `SceneSpec` and `Member` are untagged: each variant is told apart by its one required key (`gauge`, `chart`, `path`, `marker`, ...). Give a new variant a key no other variant has, and keep the order in the enum, since serde tries variants in order.

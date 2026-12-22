@@ -20,6 +20,7 @@ mod handling;
 mod model;
 mod motion;
 mod physics;
+mod shape;
 mod signal;
 mod sim;
 mod state;
@@ -28,7 +29,7 @@ mod ui;
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
 pub use force::{DragSpec, EndNow, ForceNow, ForceSpec, Forces, Frame, PushSpec, SpringEnd, SpringSpec};
-pub use handling::{HOLD_SIGNAL, HoldNow, HoldSpec, Holds, Surfaces};
+pub use handling::{HOLD_SIGNAL, HoldNow, HoldSpec, Holds, SlideNow, SlideSpec, Slides, Surfaces};
 pub use model::{
     Aabb, Fields, Graph, GroupSpec, Key, KeyList, Live, Member, Model, ModelGroup, ModelInput, ModelMesh, ModelPart,
     NodeRecord, PartRecord, Properties, SignalRecord, StateRecord, Subgraph, Totals, rows,
@@ -38,6 +39,7 @@ pub use physics::{
     Body as PhysicsBody, BodyKind, BodySpec, CONTACTS_SIGNAL, FORCE_SIGNAL, IgnoreSpec, KindSpec, MAX_IGNORE,
     POSE_SIGNAL, PhysicsSpec, Resolved as PhysicsBodies,
 };
+pub use shape::{SHAPE_SIGNAL, Shapes, StageSpec, YieldSpec, Yields};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use sim::{
     EmitterSpec, ParamValue, ParticleColorBySpec, ParticleStyleSpec, ProbeSpec, SimParamsSpec, SimProvenance,
