@@ -223,9 +223,171 @@ impl History {
     }
 }
 
+/// One `Trends::STEP_S` step of a signal.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    /// Time of the step's start in units of `STEP_S` since the Unix epoch.
+    at: i64,
+    min: f64,
+    max: f64,
+    sum: f64,
+    first: f64,
+    last: f64,
+    /// Times of `first` and `last`; samples can arrive out of order.
+    first_ns: i64,
+    last_ns: i64,
+    count: u32,
+}
+
+/// How a signal moved over a time window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trend {
+    pub samples: u64,
+    pub first: f64,
+    pub last: f64,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    /// Seconds from the start of the oldest step to the end of the newest one.
+    pub span_s: f64,
+}
+
+/// The last minutes of every signal in steps of a few seconds, so a reader that asks once can
+/// still learn how a value got where it is. `History` keeps full samples, but only of the
+/// signals that a chart named beforehand.
+///
+/// Memory is bounded: a signal takes at most `STEPS` steps, and signals with an id of
+/// `MAX_SIGNALS` or more are not kept.
+#[derive(Clone, Debug, Default)]
+pub struct Trends {
+    rings: Vec<std::collections::VecDeque<Step>>,
+}
+
+impl Trends {
+    pub const STEP_S: i64 = 2;
+    pub const STEPS: usize = 150;
+    pub const MAX_SIGNALS: usize = 4096;
+    /// Longest window kept, in seconds.
+    pub const WINDOW_S: i64 = Self::STEP_S * Self::STEPS as i64;
+
+    fn step_of(time_ns: i64) -> i64 {
+        time_ns.div_euclid(Self::STEP_S * 1_000_000_000)
+    }
+
+    /// Adds samples to their steps. NaN and samples from before the newest step are left out.
+    pub fn record(&mut self, samples: &[Sample]) {
+        for s in samples {
+            let i = s.id as usize;
+            if i >= Self::MAX_SIGNALS || s.value.is_nan() {
+                continue;
+            }
+            if self.rings.len() <= i {
+                self.rings.resize_with(i + 1, Default::default);
+            }
+            let ring = &mut self.rings[i];
+            let at = Self::step_of(s.time_ns);
+            match ring.back_mut() {
+                Some(b) if at < b.at => {}
+                Some(b) if at == b.at => {
+                    b.min = b.min.min(s.value);
+                    b.max = b.max.max(s.value);
+                    b.sum += s.value;
+                    if s.time_ns >= b.last_ns {
+                        (b.last, b.last_ns) = (s.value, s.time_ns);
+                    }
+                    if s.time_ns < b.first_ns {
+                        (b.first, b.first_ns) = (s.value, s.time_ns);
+                    }
+                    b.count += 1;
+                }
+                _ => {
+                    if ring.len() == Self::STEPS {
+                        ring.pop_front();
+                    }
+                    ring.push_back(Step {
+                        at,
+                        min: s.value,
+                        max: s.value,
+                        sum: s.value,
+                        first: s.value,
+                        last: s.value,
+                        first_ns: s.time_ns,
+                        last_ns: s.time_ns,
+                        count: 1,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The steps of `id` that end after `from_ns`; none when there are no such steps.
+    pub fn since(&self, id: SignalId, from_ns: i64) -> Option<Trend> {
+        let ring = self.rings.get(id as usize)?;
+        let mut steps = ring
+            .iter()
+            .skip(ring.partition_point(|b| b.at < Self::step_of(from_ns)));
+        let a = *steps.next()?;
+        let (mut all, mut end) = (a, a.at);
+        let mut samples = u64::from(a.count);
+        for b in steps {
+            all.min = all.min.min(b.min);
+            all.max = all.max.max(b.max);
+            all.sum += b.sum;
+            all.last = b.last;
+            samples += u64::from(b.count);
+            end = b.at;
+        }
+        Some(Trend {
+            samples,
+            first: all.first,
+            last: all.last,
+            min: all.min,
+            max: all.max,
+            mean: all.sum / samples as f64,
+            span_s: ((end - a.at + 1) * Self::STEP_S) as f64,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trends_summarize_a_window_and_stay_bounded() {
+        let mut t = Trends::default();
+        let s = |id, sec: i64, value| Sample {
+            id,
+            time_ns: sec * 1_000_000_000,
+            quality: Quality::Good,
+            value,
+        };
+        // One sample a second, rising by 1.
+        let rising: Vec<Sample> = (0..1000).map(|k| s(0, k, k as f64)).collect();
+        t.record(&rising);
+        assert_eq!(t.rings[0].len(), Trends::STEPS);
+        let w = t.since(0, 990 * 1_000_000_000).unwrap();
+        assert_eq!(
+            (w.samples, w.first, w.last, w.min, w.max),
+            (10, 990.0, 999.0, 990.0, 999.0)
+        );
+        assert_eq!((w.mean, w.span_s), (994.5, 10.0));
+        let all = t.since(0, i64::MIN).unwrap();
+        assert_eq!((all.first, all.span_s), (700.0, Trends::WINDOW_S as f64));
+        // Late samples, NaN and signals past the limit change nothing.
+        t.record(&[
+            s(0, 5, -1.0),
+            s(0, 999, f64::NAN),
+            s(Trends::MAX_SIGNALS as u32, 1, 1.0),
+        ]);
+        assert_eq!(t.since(0, i64::MIN), Some(all));
+        assert_eq!(t.since(Trends::MAX_SIGNALS as u32, i64::MIN), None);
+        assert_eq!(t.since(0, 2000 * 1_000_000_000), None);
+        // Seconds 2 and 3 share a step: the times order them, not their arrival.
+        t.record(&[s(1, 3, 30.0), s(1, 2, 20.0)]);
+        let w = t.since(1, i64::MIN).unwrap();
+        assert_eq!((w.first, w.last, w.samples), (20.0, 30.0, 2));
+    }
 
     #[test]
     fn history_keeps_tracked_signals_in_bounded_rings() {

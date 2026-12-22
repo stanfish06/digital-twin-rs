@@ -13,9 +13,11 @@
 //!   store.
 //! - [`Model`] and [`Graph`]: parts and groups in a containment graph that external systems
 //!   walk (record D33); [`Live`] evaluates bindings and motions for what the walk reports.
+//! - [`find`]: search over that graph by words, signal values and distance (record D43).
 
 mod binding;
 mod event;
+mod find;
 mod layer;
 mod model;
 mod motion;
@@ -29,6 +31,7 @@ mod ui;
 
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
+pub use find::{Found, Hit, Near, Order, Query, SignalTest, center, find, gap, is_marked, node_box};
 pub use layer::{Form, LayerChange, Layers, LayersSeen, MAX_PATH, SHAPE_SCHEMA, Shape, Values};
 pub use model::{
     Aabb, Fields, Graph, GroupSpec, Key, KeyList, Live, Member, Model, ModelGroup, ModelInput, ModelMesh, ModelPart,
@@ -40,7 +43,7 @@ pub use physics::{
     PhysicsSpec, Resolved as PhysicsBodies,
 };
 pub use scan::{ScanColorSpec, ScanSpec, UpAxis, ramp_stops};
-pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
+pub use signal::{Catalog, History, Quality, Sample, SignalId, Store, Trend, Trends};
 pub use sim::{
     EmitterSpec, ParamValue, ParticleColorBySpec, ParticleStyleSpec, ProbeSpec, SimParamsSpec, SimProvenance,
     SimSolverKind, SimSpec,
