@@ -836,16 +836,29 @@ impl Twin {
     /// Sends `dt.scan.click` and writes the clicked point to `scan/<id>/pick/{x,y,z}` (its
     /// coordinates in the source file) and `scan/<id>/pick/point`, for panels to show.
     pub fn on_scan_click(&mut self, data: serde_json::Value) {
-        if let (Some(id), Some(p)) = (data["scan"].as_str(), data["source_position"].as_array()) {
-            let mut signals: Vec<(String, f64)> = ["x", "y", "z"]
-                .iter()
-                .zip(p)
-                .filter_map(|(axis, v)| Some((format!("scan/{id}/pick/{axis}"), v.as_f64()?)))
-                .collect();
-            signals.extend(data["point"].as_f64().map(|v| (format!("scan/{id}/pick/point"), v)));
-            self.write(signals.iter().map(|(k, v)| (k.as_str(), *v)), crate::sim::unix_now_ns());
-        }
+        self.write_pick("scan", "point", &data);
         self.bus.emit("dt.scan.click", data);
+    }
+
+    /// The same for splats: `dt.splat.click`, `splat/<id>/pick/{x,y,z}` and `splat/<id>/pick/splat`.
+    pub fn on_splat_click(&mut self, data: serde_json::Value) {
+        self.write_pick("splat", "splat", &data);
+        self.bus.emit("dt.splat.click", data);
+    }
+
+    /// `index` names the field of `data` that holds the point's place in the file.
+    fn write_pick(&mut self, kind: &str, index: &str, data: &serde_json::Value) {
+        let id = if kind == "scan" { &data["scan"] } else { &data["splats"] };
+        let (Some(id), Some(p)) = (id.as_str(), data["source_position"].as_array()) else {
+            return;
+        };
+        let mut signals: Vec<(String, f64)> = ["x", "y", "z"]
+            .iter()
+            .zip(p)
+            .filter_map(|(axis, v)| Some((format!("{kind}/{id}/pick/{axis}"), v.as_f64()?)))
+            .collect();
+        signals.extend(data[index].as_f64().map(|v| (format!("{kind}/{id}/pick/{index}"), v)));
+        self.write(signals.iter().map(|(k, v)| (k.as_str(), *v)), crate::sim::unix_now_ns());
     }
 
     /// A click on a panel button at node `path` of panel `key`.

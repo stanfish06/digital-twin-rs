@@ -6,13 +6,13 @@ use crate::binding::parse_color;
 use glam::{DMat3, DVec3};
 use serde::{Deserialize, Serialize};
 
-fn one() -> f64 {
+pub(crate) fn one() -> f64 {
     1.0
 }
 fn one_f32() -> f32 {
     1.0
 }
-fn shown() -> ParamValue {
+pub(crate) fn shown() -> ParamValue {
     ParamValue::Const(1.0)
 }
 
@@ -23,6 +23,30 @@ pub enum UpAxis {
     #[default]
     Z,
     Y,
+    /// Up is toward negative Y, as in most files from splat trainers.
+    #[serde(rename = "-y")]
+    MinusY,
+}
+
+/// (rotation, translation) that take a source point given relative to `origin`, times `scale`, to
+/// `at + turn(yaw) * up_axis_to_z * scale * (p - pivot)`. Computed in f64, so a pivot near a far
+/// origin leaves small, exact numbers.
+pub(crate) fn placement(
+    at: [f64; 3],
+    pivot: [f64; 3],
+    yaw: f64,
+    up: UpAxis,
+    scale: f64,
+    origin: [f64; 3],
+) -> (DMat3, DVec3) {
+    let up = match up {
+        UpAxis::Z => DMat3::IDENTITY,
+        UpAxis::Y => DMat3::from_rotation_x(std::f64::consts::FRAC_PI_2),
+        UpAxis::MinusY => DMat3::from_rotation_x(-std::f64::consts::FRAC_PI_2),
+    };
+    let r = DMat3::from_rotation_z(yaw.to_radians()) * up;
+    let t = DVec3::from(at) + r * ((DVec3::from(origin) - DVec3::from(pivot)) * scale);
+    (r, t)
 }
 
 /// What gives a point its color.
@@ -104,15 +128,9 @@ const VIRIDIS: [[u8; 3]; 8] = [
 
 impl ScanSpec {
     /// (rotation, translation) that take a point given relative to `origin`, times `scale`, to the
-    /// world. Computed in f64, so a pivot near a far origin leaves small, exact numbers.
+    /// world.
     pub fn placement(&self, origin: [f64; 3]) -> (DMat3, DVec3) {
-        let up = match self.up {
-            UpAxis::Z => DMat3::IDENTITY,
-            UpAxis::Y => DMat3::from_rotation_x(std::f64::consts::FRAC_PI_2),
-        };
-        let r = DMat3::from_rotation_z(self.yaw.to_radians()) * up;
-        let t = DVec3::from(self.at) + r * ((DVec3::from(origin) - DVec3::from(self.pivot)) * self.scale);
-        (r, t)
+        placement(self.at, self.pivot, self.yaw, self.up, self.scale, origin)
     }
 
     /// Eight evenly spaced ramp colors. Colors that do not parse are skipped.

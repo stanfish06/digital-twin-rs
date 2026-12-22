@@ -1,10 +1,7 @@
-//! Scans of the document (record D38): loads the point clouds that `Document.scans` names, places
-//! them, hands them to the renderer, and answers what a pick on one hit and where they block
-//! particles.
-//!
-//! The document comes from a runtime and only names files; the folder they lie in is the viewer's
-//! own setting, and names that lead out of it are refused.
+//! Scans of the document (record D38): places the point clouds that `Document.scans` names, hands
+//! them to the renderer, and answers what a pick on one hit and where they block particles.
 
+use crate::assets::{Asset, AssetFolder, Library, unique};
 use crate::twin::Twin;
 use dt_data::{ScanColorSpec, ScanSpec};
 use dt_io::{Scan, ScanMeta};
@@ -12,33 +9,27 @@ use dt_renderer::{Renderer, SCAN_CHUNK_DISKS, ScanBuffers, ScanColorBy, ScanDraw
 use dt_sim::ObstacleBox;
 use glam::{DMat3, DVec3, Mat3, Mat4, Vec3};
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender, channel};
 
 // The renderer holds its own copy of the packed layout.
 const _: () = assert!(dt_io::CHUNK_DISKS == SCAN_CHUNK_DISKS);
 const _: () = assert!(size_of::<dt_io::ScanChunk>() == size_of::<dt_renderer::ScanChunk>());
 
-/// Where scan files are.
-#[derive(Clone, Debug, Default)]
-pub enum ScanFolder {
-    /// Nowhere: scans in a document are reported and not drawn.
-    #[default]
-    None,
-    /// A directory. Files other than `.dtscan` are converted when they load.
+impl Asset for Scan {
     #[cfg(not(target_arch = "wasm32"))]
-    Dir(std::path::PathBuf),
-    /// A URL that holds `.dtscan` files.
+    fn open(path: &std::path::Path) -> anyhow::Result<Self> {
+        dt_io::open(path, &dt_io::FitOptions::default())
+    }
+
     #[cfg(target_arch = "wasm32")]
-    Url(String),
+    fn read(_: &str, bytes: &[u8]) -> anyhow::Result<Self> {
+        Scan::from_bytes(bytes)
+    }
 }
 
-enum File {
-    Loading,
-    Ready { scan: Scan, buffers: ScanBuffers },
-    Failed(String),
+struct Ready {
+    scan: Scan,
+    buffers: ScanBuffers,
 }
-
-type Loaded = (String, Result<Scan, String>);
 
 /// An entry's placement in the renderer's numbers.
 struct Placed {
@@ -48,13 +39,11 @@ struct Placed {
 }
 
 pub struct ScanManager {
-    folder: ScanFolder,
+    files: Library<Scan, Ready>,
     /// The document's entries, and those of them that are used: the first of each id.
     given: Vec<ScanSpec>,
     specs: Vec<ScanSpec>,
     visible: Vec<bool>,
-    files: HashMap<String, File>,
-    inbox: (Sender<Loaded>, Receiver<Loaded>),
     /// Index in `specs` of each placement the renderer draws.
     drawn: Vec<usize>,
     stale: bool,
@@ -62,14 +51,12 @@ pub struct ScanManager {
 }
 
 impl ScanManager {
-    pub fn new(folder: ScanFolder) -> Self {
+    pub fn new(folder: AssetFolder) -> Self {
         Self {
-            folder,
+            files: Library::new(folder),
             given: Vec::new(),
             specs: Vec::new(),
             visible: Vec::new(),
-            files: HashMap::new(),
-            inbox: channel(),
             drawn: Vec::new(),
             stale: false,
             revision: 0,
@@ -81,14 +68,14 @@ impl ScanManager {
     }
 
     pub fn loading(&self) -> bool {
-        self.files.values().any(|f| matches!(f, File::Loading))
+        self.files.loading()
     }
 
     /// A scan that blocks particles is still loading.
     pub fn obstacles_loading(&self) -> bool {
         self.specs
             .iter()
-            .any(|s| s.obstacle && matches!(self.files.get(&s.source), Some(File::Loading)))
+            .any(|s| s.obstacle && self.files.is_loading(&s.source))
     }
 
     /// Changes whenever `obstacles` would.
@@ -104,47 +91,25 @@ impl ScanManager {
         let changed = self.given != twin.world.document.scans;
         if changed {
             self.given = twin.world.document.scans.clone();
-            let specs = unique(&self.given);
+            let specs = unique(&self.given, |s| &s.id);
             if !blocks(&self.specs).eq(blocks(&specs)) {
                 self.revision += 1;
             }
             let gone = self.specs.iter().filter(|a| specs.iter().all(|b| a.id != b.id));
             news.extend(gone.map(|s| (s.id.clone(), 0)));
             self.specs = specs;
-            // A file that failed gets another try: it may be there now.
-            self.files
-                .retain(|name, f| !matches!(f, File::Failed(_)) && self.specs.iter().any(|s| s.source == *name));
-            for s in &self.specs {
-                if !self.files.contains_key(&s.source) {
-                    self.files.insert(s.source.clone(), File::Loading);
-                    request(&self.folder, &s.source, self.inbox.0.clone());
-                }
-            }
+            self.files.want(self.specs.iter().map(|s| s.source.as_str()));
             self.stale = true;
         }
-        let mut arrived = Vec::new();
-        while let Ok((name, result)) = self.inbox.1.try_recv() {
-            // The document can have changed while the file loaded.
-            let Some(slot) = self.files.get_mut(&name) else {
-                continue;
-            };
-            *slot = match result {
-                Ok(scan) => {
-                    log::info!("scan {name}: {} disks, {} chunks", scan.disks.len(), scan.chunks.len());
-                    let buffers = ScanBuffers::new(
-                        device,
-                        bytemuck::cast_slice(&scan.disks),
-                        bytemuck::cast_slice(&scan.chunks),
-                    );
-                    File::Ready { scan, buffers }
-                }
-                Err(e) => {
-                    log::error!("scan {name}: {e}");
-                    File::Failed(e)
-                }
-            };
-            arrived.push(name);
-        }
+        let arrived = self.files.poll(|name, scan| {
+            log::info!("scan {name}: {} disks, {} chunks", scan.disks.len(), scan.chunks.len());
+            let buffers = ScanBuffers::new(
+                device,
+                bytemuck::cast_slice(&scan.disks),
+                bytemuck::cast_slice(&scan.chunks),
+            );
+            Ready { scan, buffers }
+        });
         if !arrived.is_empty() {
             self.stale = true;
             if self.specs.iter().any(|s| s.obstacle && arrived.contains(&s.source)) {
@@ -152,10 +117,7 @@ impl ScanManager {
             }
         }
         for s in self.specs.iter().filter(|s| changed || arrived.contains(&s.source)) {
-            let points = match self.files.get(&s.source) {
-                Some(File::Ready { scan, .. }) => scan.disks.len(),
-                _ => 0,
-            };
+            let points = self.files.get(&s.source).map_or(0, |f| f.scan.disks.len());
             news.push((s.id.clone(), points));
         }
         if !news.is_empty() {
@@ -191,7 +153,7 @@ impl ScanManager {
         self.drawn.clear();
         let mut draws = Vec::new();
         for (i, s) in self.specs.iter().enumerate() {
-            let Some(File::Ready { scan, buffers }) = self.files.get(&s.source) else {
+            let Some(Ready { scan, buffers }) = self.files.get(&s.source) else {
                 continue;
             };
             if !on || !self.visible[i] {
@@ -222,9 +184,7 @@ impl ScanManager {
     /// The `dt.scan.click` event data of a pick.
     pub fn describe(&self, hit: &ScanHit) -> Option<serde_json::Value> {
         let spec = &self.specs[*self.drawn.get(hit.scan)?];
-        let Some(File::Ready { scan, .. }) = self.files.get(&spec.source) else {
-            return None;
-        };
+        let Ready { scan, .. } = self.files.get(&spec.source)?;
         let i = hit.disk as usize;
         let disk = scan.disk(i)?;
         let p = place(spec, &scan.meta);
@@ -255,7 +215,7 @@ impl ScanManager {
     pub fn obstacles(&self, lo: Vec3, hi: Vec3, dims: [u32; 3]) -> Vec<ObstacleBox> {
         let mut out = Vec::new();
         for s in self.specs.iter().filter(|s| s.obstacle) {
-            let Some(File::Ready { scan, .. }) = self.files.get(&s.source) else {
+            let Some(Ready { scan, .. }) = self.files.get(&s.source) else {
                 continue;
             };
             let p = place(s, &scan.meta);
@@ -295,10 +255,10 @@ impl ScanManager {
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let (state, disks, points) = match self.files.get(&s.source) {
-                    Some(File::Ready { scan, .. }) => ("ready", scan.disks.len(), scan.meta.source_points),
-                    Some(File::Failed(e)) => (e.as_str(), 0, 0),
-                    _ => ("loading", 0, 0),
+                let state = self.files.state(&s.source);
+                let (disks, points) = match self.files.get(&s.source) {
+                    Some(Ready { scan, .. }) => (scan.disks.len(), scan.meta.source_points),
+                    None => (0, 0),
                 };
                 serde_json::json!({
                     "id": s.id, "source": s.source, "state": state, "visible": self.visible.get(i),
@@ -322,7 +282,7 @@ impl ScanManager {
         let mut out = vec![None::<f32>; pixels.len()];
         for i in &self.drawn {
             let s = &self.specs[*i];
-            let Some(File::Ready { scan, .. }) = self.files.get(&s.source) else {
+            let Some(Ready { scan, .. }) = self.files.get(&s.source) else {
                 continue;
             };
             let p = place(s, &scan.meta);
@@ -380,19 +340,6 @@ fn heights(p: &Placed, meta: &ScanMeta) -> [f32; 2] {
     ]
 }
 
-/// The entries to use: ids name signals and events, so a second entry with the same one is dropped.
-fn unique(given: &[ScanSpec]) -> Vec<ScanSpec> {
-    let mut out: Vec<ScanSpec> = Vec::with_capacity(given.len());
-    for s in given {
-        if out.iter().any(|o| o.id == s.id) {
-            log::error!("scan {}: a second entry has this id and is ignored", s.id);
-        } else {
-            out.push(s.clone());
-        }
-    }
-    out
-}
-
 /// What decides which grid cells the scans fill: not their color or visibility.
 fn blocks(specs: &[ScanSpec]) -> impl Iterator<Item = impl PartialEq + '_> {
     specs
@@ -410,84 +357,9 @@ fn min_points(cell: Vec3, radius: f32) -> u32 {
     (full * 0.02).clamp(3.0, 1000.0).min((full * 0.5).max(1.0)) as u32
 }
 
-/// Refuses names that lead out of the scan folder. URL parsers drop tabs, line breaks and outer
-/// spaces, so `.\t.` would be `..` in the browser.
-fn check_name(name: &str) -> Result<(), String> {
-    let plain = |part: &str| {
-        !["", ".", ".."].contains(&part)
-            && part == part.trim()
-            && !part.contains(|c: char| c.is_control() || "\\:?#%".contains(c))
-    };
-    if name.split('/').all(plain) {
-        Ok(())
-    } else {
-        Err(format!("{name:?} is not a plain path below the scan folder"))
-    }
-}
-
-/// Loads `name` in the background and sends the result to `tx`.
-fn request(folder: &ScanFolder, name: &str, tx: Sender<Loaded>) {
-    let name = name.to_owned();
-    if let Err(e) = check_name(&name) {
-        let _ = tx.send((name, Err(e)));
-        return;
-    }
-    match folder {
-        ScanFolder::None => {
-            let _ = tx.send((name, Err("this viewer has no scan folder".into())));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        ScanFolder::Dir(dir) => {
-            let path = dir.join(&name);
-            std::thread::spawn(move || {
-                // A reader that panics on a damaged file must not leave the scan loading forever.
-                let result = std::panic::catch_unwind(|| dt_io::open(&path, &dt_io::FitOptions::default()))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the reader failed on this file")))
-                    .map_err(|e| format!("{e:#}"));
-                let _ = tx.send((name, result));
-            });
-        }
-        #[cfg(target_arch = "wasm32")]
-        ScanFolder::Url(base) => {
-            let url = format!("{base}/{name}");
-            wasm_bindgen_futures::spawn_local(async move {
-                let result = match g1_common::web::fetch_bytes(&url).await {
-                    Ok(bytes) => Scan::from_bytes(&bytes).map_err(|e| format!("{e:#}")),
-                    Err(e) => Err(format!("{e}")),
-                };
-                let _ = tx.send((name, result));
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_stay_in_the_folder() {
-        for ok in ["room.dtscan", "tls-smf/stage 2.e57", "a/b/c.laz"] {
-            assert!(check_name(ok).is_ok(), "{ok}");
-        }
-        for bad in [
-            "",
-            "/etc/passwd",
-            "../a",
-            "a/../../b",
-            "a//b",
-            "./a",
-            "C:/a",
-            "a\\..\\b",
-            "%2e%2e/a",
-            "a?b",
-            ".\t./x.dtscan",
-            ".. ",
-            "a/ ../b",
-        ] {
-            assert!(check_name(bad).is_err(), "{bad}");
-        }
-    }
 
     #[test]
     fn colors_fall_back_to_what_the_scan_has() {
@@ -531,6 +403,5 @@ mod tests {
         assert!(blocks(&a).eq(blocks(&b)));
         b[0].at = [1.0, 0.0, 0.0];
         assert!(!blocks(&a).eq(blocks(&b)));
-        assert_eq!(unique(&[a[0].clone(), b[0].clone()]), a);
     }
 }

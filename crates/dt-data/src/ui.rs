@@ -33,6 +33,9 @@ pub struct Document {
     /// Scanned point clouds in the scene (record D38).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scans: Vec<crate::ScanSpec>,
+    /// Trained Gaussian splats in the scene (record D9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splats: Vec<crate::SplatSpec>,
     /// Style every panel starts from; a panel's `style` overrides it field by field.
     #[serde(default)]
     pub theme: PanelStyle,

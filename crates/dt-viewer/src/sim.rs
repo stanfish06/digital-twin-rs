@@ -5,7 +5,7 @@
 //! `Renderer::encode`, binds their GPU particle buffers to `Renderer::set_particle_clouds`, and
 //! writes async probe readbacks back into `Twin`'s local store.
 
-use crate::scan::ScanManager;
+use crate::assets::Assets;
 use crate::twin::Twin;
 use dt_data::{ParticleColorBySpec, SimProvenance, SimSpec};
 use dt_renderer::{ParticleCloud, ParticleColorBy, RenderScene, Renderer};
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 struct SimEntry {
     spec: SimSpec,
     solver: ParticleSolver,
-    /// Grid cells that scans fill.
+    /// Grid cells that scans and splats fill.
     scan_cells: usize,
     scheduler: Scheduler,
     warmed: bool,
@@ -29,8 +29,8 @@ struct SimEntry {
 pub struct SimManager {
     obstacles: Vec<ObstacleBox>,
     specs: Vec<SimSpec>,
-    /// `ScanManager::revision` the solvers were built with.
-    scans: u64,
+    /// `Assets::revision` the solvers were built with.
+    assets: u64,
     entries: Vec<SimEntry>,
     had_clouds: bool,
 }
@@ -48,7 +48,7 @@ impl SimManager {
         Self {
             obstacles,
             specs: Vec::new(),
-            scans: 0,
+            assets: 0,
             entries: Vec::new(),
             had_clouds: false,
         }
@@ -63,16 +63,17 @@ impl SimManager {
         self.entries.iter().any(|e| !e.scheduler.paused)
     }
 
-    /// Rebuilds solvers whenever `Document.sim` or the scans that block particles change; no-op
-    /// otherwise. Waits for scans that still load, so that solvers start once.
-    pub fn sync(&mut self, device: &wgpu::Device, twin: &mut Twin, scans: &ScanManager) {
+    /// Rebuilds solvers whenever `Document.sim` or the scans and splats that block particles
+    /// change; no-op otherwise. Waits for files that still load, so that solvers start once.
+    pub fn sync(&mut self, device: &wgpu::Device, twin: &mut Twin, assets: &Assets) {
         let specs = &twin.world.document.sim;
-        if (self.specs == *specs && self.scans == scans.revision()) || (!specs.is_empty() && scans.obstacles_loading())
+        if (self.specs == *specs && self.assets == assets.revision())
+            || (!specs.is_empty() && assets.obstacles_loading())
         {
             return;
         }
         self.specs = specs.clone();
-        self.scans = scans.revision();
+        self.assets = assets.revision();
         self.entries.clear();
 
         let now = unix_now_ns();
@@ -99,10 +100,10 @@ impl SimManager {
                     })
                     .collect(),
             };
-            let mut obstacles = scans.obstacles(cfg.domain_min, cfg.domain_max, cfg.grid);
+            let mut obstacles = assets.obstacles(cfg.domain_min, cfg.domain_max, cfg.grid);
             let scan_cells = obstacles.len();
             if scan_cells > 0 {
-                log::info!("sim '{}': scans fill {scan_cells} grid cells", spec.id);
+                log::info!("sim '{}': scans and splats fill {scan_cells} grid cells", spec.id);
             }
             obstacles.extend_from_slice(&self.obstacles);
             let solver = ParticleSolver::new(device, cfg, &obstacles);

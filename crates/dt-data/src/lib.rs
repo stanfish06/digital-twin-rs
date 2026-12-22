@@ -21,6 +21,7 @@ mod physics;
 mod scan;
 mod signal;
 mod sim;
+mod splat;
 mod state;
 mod ui;
 
@@ -41,6 +42,7 @@ pub use sim::{
     EmitterSpec, ParamValue, ParticleColorBySpec, ParticleStyleSpec, ProbeSpec, SimParamsSpec, SimProvenance,
     SimSolverKind, SimSpec,
 };
+pub use splat::SplatSpec;
 pub use state::{InstanceState, InstanceStates};
 pub use ui::{
     Action, Align, ArchEdge, BoxSpec, ButtonVariant, Coord, DeviceSpec, DitherSpec, Dock, Document, Finish, GlassKind,

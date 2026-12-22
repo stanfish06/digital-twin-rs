@@ -18,7 +18,10 @@ use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings};
 use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
-use dt_viewer::{Button, Meta, ScanFolder, ScanManager, SimManager, Sky, Stage, Twin, overlays, request_device};
+use dt_viewer::{
+    AssetFolder, Assets, Button, Meta, ScanManager, SimManager, Sky, SplatManager, Stage, Twin, overlays,
+    request_device,
+};
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -80,15 +83,16 @@ struct Args {
     /// 0 lit, 1 albedo, 2 normal, 3 roughness, 4 AO, 5 sun shadow.
     #[arg(long, default_value_t = 0)]
     debug: u32,
-    /// Folder of the point clouds that a document's `scans` name (LAS, LAZ, E57, PLY or .dtscan).
-    /// The browser build loads .dtscan files from ../scans/ instead.
+    /// Folder of the files that a document's `scans` (LAS, LAZ, E57, PLY or .dtscan) and `splats`
+    /// (PLY, SPZ or GLB) name. The browser build loads .dtscan and splat files from ../scans/ instead.
     #[arg(long, default_value = "assets/scans")]
     scans: String,
     /// Adds a named view: NAME:ex,ey,ez,tx,ty,tz (eye and target in meters). Repeatable.
     #[arg(long)]
     camera: Vec<String>,
-    /// With --shots and scans: check a grid of N x N pixels per view against a CPU search over
-    /// every scan point and write DIR/<view>-probe.json.
+    /// With --shots and scans or splats: check a grid of N x N pixels per view against a CPU search
+    /// over every scan point (DIR/<view>-probe.json) and a CPU rendering of every splat
+    /// (DIR/<view>-splat-probe.json).
     #[arg(long, default_value_t = 0)]
     probe: u32,
     /// Runtime stream to join, e.g. ws://127.0.0.1:8320/v1/stream.
@@ -118,11 +122,11 @@ impl Args {
         format!("viewer-{}-s{}-v{}.bin", self.parts, self.seed, self.variety)
     }
 
-    fn scan_folder(&self) -> ScanFolder {
+    fn asset_folder(&self) -> AssetFolder {
         #[cfg(not(target_arch = "wasm32"))]
-        return ScanFolder::Dir(self.scans.clone().into());
+        return AssetFolder::Dir(self.scans.clone().into());
         #[cfg(target_arch = "wasm32")]
-        ScanFolder::Url("../scans".into())
+        AssetFolder::Url("../scans".into())
     }
 
     /// `views` with the --camera ones added.
@@ -342,6 +346,116 @@ async fn probe_scans(
         .collect())
 }
 
+/// The pixels of an RGBA8 texture, row by row.
+async fn read_pixels(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Result<Vec<u8>> {
+    let (w, h) = (tex.width(), tex.height());
+    let pitch = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pixels"),
+        size: pitch as u64 * h as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: None,
+            },
+        },
+        tex.size(),
+    );
+    queue.submit([enc.finish()]);
+    map_read(device, &buffer).await?;
+    let data = buffer.get_mapped_range(..)?;
+    Ok(data
+        .chunks(pitch as usize)
+        .take(h as usize)
+        .flat_map(|row| &row[..(w * 4) as usize])
+        .copied()
+        .collect())
+}
+
+/// For an n x n grid of pixels: the color, depth and splat that the renderer shows, and what a CPU
+/// rendering of every splat over the scene without them gives. Particles are left out of both.
+#[allow(clippy::too_many_arguments)]
+async fn probe_splats(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    splats: &mut SplatManager,
+    cam: &Camera,
+    light: &Lighting,
+    tex: &wgpu::Texture,
+    n: u32,
+) -> Result<serde_json::Value> {
+    let (w, h) = renderer.size();
+    let view = tex.create_view(&Default::default());
+    let pixels: Vec<(u32, u32)> = (0..n * n)
+        .map(|i| ((i % n * 2 + 1) * w / (2 * n), (i / n * 2 + 1) * h / (2 * n)))
+        .collect();
+    renderer.set_particle_clouds(device, queue, &[]);
+    // It mixes neighboring pixels, which the reference does not.
+    renderer.settings.fxaa = false;
+    let forward = (cam.target - cam.eye).normalize();
+    let depth = |p: glam::Vec3| (p - cam.eye).dot(forward);
+    let mut shown = Vec::with_capacity(pixels.len());
+    for p in &pixels {
+        shown.push(pick_pixel(device, queue, renderer, cam, light, &view, *p).await?);
+    }
+    let with = read_pixels(device, queue, tex).await?;
+    splats.show(device, renderer, false);
+    let mut behind = Vec::with_capacity(pixels.len());
+    for p in &pixels {
+        let pick = pick_pixel(device, queue, renderer, cam, light, &view, *p).await?;
+        behind.push(
+            pick.hit
+                .map(|h| depth(h.position))
+                .or(pick.scan.map(|h| depth(h.position))),
+        );
+    }
+    let without = read_pixels(device, queue, tex).await?;
+    splats.show(device, renderer, true);
+    renderer.settings.fxaa = true;
+    renderer.prepare(queue, cam, light);
+    let expected = splats.reference(cam, (w, h), &pixels, &behind);
+    Ok(pixels
+        .iter()
+        .zip(shown)
+        .zip(behind)
+        .zip(expected)
+        .map(|(((pixel, s), behind), e)| {
+            let at = 4 * (pixel.1 * w + pixel.0) as usize;
+            let scene = glam::Vec3::from_array([0, 1, 2].map(|c| without[at + c] as f32 / 255.0));
+            let mixed = (e.color + scene * (1.0 - e.alpha)).clamp(glam::Vec3::ZERO, glam::Vec3::ONE) * 255.0;
+            let weight = |hit: dt_renderer::SplatHit| {
+                let of = e.weights.iter().find(|(k, _)| *k == (hit.draw, hit.splat));
+                of.map_or(0.0, |(_, w)| *w)
+            };
+            serde_json::json!({
+                "pixel": [pixel.0, pixel.1],
+                "shown": if s.splat.is_some() { "splat" } else if s.scan.is_some() { "scan" } else if s.hit.is_some() { "part" } else { "none" },
+                "rgb": &with[at..at + 3],
+                "rgb_without": &without[at..at + 3],
+                "depth": s.splat.map(|h| depth(h.position)),
+                "depth_without": behind,
+                "expected_alpha": e.alpha,
+                "expected_rgb": mixed.to_array(),
+                "expected_depth": e.depth,
+                // What the named splat adds to the pixel, and the most that any splat adds.
+                "named_weight": s.splat.map(weight),
+                "best_weight": e.weights.iter().fold(0.0f32, |m, (_, w)| m.max(*w)),
+                "layers": e.weights.len(),
+                "hidden_layers": e.hidden,
+            })
+        })
+        .collect())
+}
+
 /// Renders each view offscreen and returns (view name, PNG bytes).
 #[allow(clippy::too_many_arguments)]
 async fn render_shots(
@@ -384,19 +498,22 @@ async fn render_shots(
     let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
     let mut ui = dt_ui::Ui::new(device).map_err(anyhow::Error::msg)?;
     ui.set_scale(args.scale);
-    let mut scans = ScanManager::new(args.scan_folder());
-    scans.sync(device, &mut renderer, twin);
+    let mut assets = Assets::new(args.asset_folder());
+    assets.sync(device, queue, &mut renderer, twin);
     let load = web_time::Instant::now();
-    while scans.loading() {
-        anyhow::ensure!(load.elapsed().as_secs() < 120, "scans did not load in 2 minutes");
+    while assets.loading() {
+        anyhow::ensure!(
+            load.elapsed().as_secs() < 120,
+            "scans and splats did not load in 2 minutes"
+        );
         sleep_ms(20).await;
-        scans.sync(device, &mut renderer, twin);
+        assets.sync(device, queue, &mut renderer, twin);
     }
-    if !scans.is_empty() {
-        log::info!("scans ready after {:.1} s", load.elapsed().as_secs_f32());
+    if !assets.scans.is_empty() || !assets.splats.is_empty() {
+        log::info!("scans and splats ready after {:.1} s", load.elapsed().as_secs_f32());
     }
     let mut sims = SimManager::new(scene);
-    sims.sync(device, twin, &scans);
+    sims.sync(device, twin, &assets);
     if args.frames == 0 && !sims.is_empty() {
         sims.warm_steps(device, queue, &mut renderer, twin, 90);
     }
@@ -467,11 +584,9 @@ async fn render_shots(
                 }
             } else {
                 let pick = pick_pixel(device, queue, &mut renderer, &cam, light, &view, (x, y)).await?;
-                log::info!("pick at ({x}, {y}): {:?} {:?}", pick.hit, pick.scan);
+                log::info!("pick at ({x}, {y}): {:?} {:?} {:?}", pick.hit, pick.scan, pick.splat);
                 twin.on_pick(pick, true);
-                if let Some(data) = pick.scan.and_then(|h| scans.describe(&h)) {
-                    twin.on_scan_click(data);
-                }
+                assets.click(&pick, twin);
             }
         }
         // Timed frames: data keeps arriving, springs move, panels repaint.
@@ -492,8 +607,8 @@ async fn render_shots(
             let time = clock.elapsed().as_secs_f32();
             renderer.settings.time = time;
             twin.sync_scene(&mut renderer, device, queue, time);
-            scans.sync(device, &mut renderer, twin);
-            sims.sync(device, twin, &scans);
+            assets.sync(device, queue, &mut renderer, twin);
+            sims.sync(device, twin, &assets);
             renderer.prepare(queue, &cam, light);
             ui.place(renderer.view_proj(), cam.eye, (w, h));
             let mut enc = device.create_command_encoder(&Default::default());
@@ -531,8 +646,8 @@ async fn render_shots(
         let time = clock.elapsed().as_secs_f32();
         renderer.settings.time = time;
         twin.sync_scene(&mut renderer, device, queue, time);
-        scans.sync(device, &mut renderer, twin);
-        sims.sync(device, twin, &scans);
+        assets.sync(device, queue, &mut renderer, twin);
+        sims.sync(device, twin, &assets);
         renderer.prepare(queue, &cam, light);
         ui.place(renderer.view_proj(), cam.eye, (w, h));
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -608,14 +723,26 @@ async fn render_shots(
                 serde_json::to_vec_pretty(&sims.build_report(&sim_samples))?,
             ));
         }
-        if !scans.is_empty() {
+        if !assets.splats.is_empty() {
+            let splats = &mut assets.splats;
+            out.push((
+                format!("{name}-splat.json"),
+                serde_json::to_vec_pretty(&splats.report(&renderer))?,
+            ));
+            if args.probe > 0 {
+                let probe = probe_splats(device, queue, &mut renderer, splats, &cam, light, &tex, args.probe).await?;
+                out.push((format!("{name}-splat-probe.json"), serde_json::to_vec(&probe)?));
+            }
+        }
+        if !assets.scans.is_empty() {
+            let scans = &mut assets.scans;
             out.push((
                 format!("{name}-scan.json"),
                 serde_json::to_vec_pretty(&scans.report(&renderer))?,
             ));
             if args.probe > 0 {
                 let n = args.probe;
-                let probe = probe_scans(device, queue, &mut renderer, &mut scans, &cam, light, &view, &rgba, n).await?;
+                let probe = probe_scans(device, queue, &mut renderer, scans, &cam, light, &view, &rgba, n).await?;
                 out.push((format!("{name}-probe.json"), serde_json::to_vec(&probe)?));
             }
         }
@@ -656,7 +783,7 @@ async fn init_gpu(
     window: Arc<Window>,
     display: OwnedDisplayHandle,
     parts: (RenderScene, EnvImage, Lighting, Meta, Twin, String),
-    scans: ScanFolder,
+    assets: AssetFolder,
     size: (u32, u32),
 ) -> Result<Gpu> {
     let (scene, env, lighting, meta, twin, start) = parts;
@@ -702,7 +829,7 @@ async fn init_gpu(
         view_format,
         size,
     )?;
-    stage.set_scan_folder(scans);
+    stage.set_asset_folder(assets);
     Ok(Gpu { surface, config, stage })
 }
 
@@ -811,7 +938,7 @@ impl ApplicationHandler for App {
             window.clone(),
             event_loop.owned_display_handle(),
             parts,
-            self.args.scan_folder(),
+            self.args.asset_folder(),
             size,
         );
         #[cfg(not(target_arch = "wasm32"))]

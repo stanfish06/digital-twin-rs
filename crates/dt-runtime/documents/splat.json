@@ -1,0 +1,179 @@
+{
+  "splats": [
+    {
+      "id": "shell",
+      "source": "seashell/seashell_v4.spz",
+      "at": [
+        102,
+        68.5,
+        1.35
+      ],
+      "up": "y",
+      "scale": 1.2,
+      "yaw": 0,
+      "visible": {
+        "signal": "local/splat/hidden",
+        "scale": -1,
+        "offset": 1
+      },
+      "obstacle": true
+    },
+    {
+      "id": "sunk",
+      "source": "seashell/seashell_v4.spz",
+      "at": [
+        106,
+        66,
+        0.1
+      ],
+      "up": "y",
+      "scale": 0.7,
+      "yaw": -45
+    }
+  ],
+  "sim": [
+    {
+      "id": "airflow",
+      "kind": "particle_advection",
+      "provenance": "solver",
+      "unit": "m/s",
+      "count": 24576,
+      "dt": 0.0166667,
+      "max_substeps": 4,
+      "domain_min": [
+        91,
+        62.5,
+        0.05
+      ],
+      "domain_max": [
+        113,
+        74.5,
+        4.05
+      ],
+      "sdf_dims": [
+        110,
+        60,
+        20
+      ],
+      "params": {
+        "wind_x": 1.2,
+        "wind_y": 0,
+        "turbulence": 0.35,
+        "gravity": 0,
+        "drag": 2.3,
+        "buoyancy": 0,
+        "ambient_temp": 20,
+        "curl_freq": 0.4,
+        "deflect_radius": 0.35,
+        "noise_speed": 0.2
+      },
+      "emitters": [
+        {
+          "origin": [
+            91.6,
+            68.5,
+            1.6
+          ],
+          "extent": [
+            0.4,
+            5,
+            1.4
+          ],
+          "direction": [
+            1,
+            0,
+            0
+          ],
+          "speed": 1.2,
+          "spread": 0.1,
+          "temperature": 20,
+          "lifetime": 18
+        }
+      ],
+      "probes": [
+        {
+          "name": "inlet",
+          "at": [
+            93,
+            68.5,
+            1.5
+          ]
+        }
+      ],
+      "style": {
+        "radius": 0.004,
+        "stretch": 0.1,
+        "max_streak": 0.25,
+        "opacity": 0.3,
+        "intensity": 0.7,
+        "color_by": "speed",
+        "value_min": 0,
+        "value_max": 2,
+        "stops": [
+          [
+            "#18BCE8",
+            0
+          ],
+          [
+            "#3AE0C0",
+            0.6
+          ],
+          [
+            "#F5B030",
+            1
+          ]
+        ]
+      }
+    }
+  ],
+  "panels": [
+    {
+      "id": "splats",
+      "place": {
+        "hud": "top-left"
+      },
+      "title": "Seashell",
+      "body": {
+        "column": [
+          {
+            "label": "Splats",
+            "signal": "splat/shell/count",
+            "digits": 0
+          },
+          {
+            "label": "Picked splat",
+            "signal": "splat/shell/pick/splat",
+            "digits": 0
+          },
+          {
+            "label": "X",
+            "signal": "splat/shell/pick/x",
+            "digits": 3
+          },
+          {
+            "label": "Y",
+            "signal": "splat/shell/pick/y",
+            "digits": 3
+          },
+          {
+            "label": "Z",
+            "signal": "splat/shell/pick/z",
+            "digits": 3
+          },
+          {
+            "row": [
+              {
+                "button": "Show or hide",
+                "do": [
+                  {
+                    "toggle": "local/splat/hidden"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

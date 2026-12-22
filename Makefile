@@ -99,11 +99,13 @@ CHECK_SCIFI := $(RUN) deno run --allow-read scripts/check-scifi.ts
 CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
 CHECK_STYLES := $(RUN) deno run --allow-read scripts/check-styles.ts
 CHECK_SCAN := $(RUN) deno run --allow-read scripts/check-scan.ts
+CHECK_SPLAT := $(RUN) deno run --allow-read scripts/check-splat.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
 PARTICLES := crates/dt-runtime/documents/particles.json
 STYLES := crates/dt-runtime/documents/styles.json
 SCAN := crates/dt-runtime/documents/scan.json
+SPLAT := crates/dt-runtime/documents/splat.json
 STYLES_WIDGETS := crates/dt-runtime/documents/styles-widgets.json
 # The live checks: the closeup with a click, then the aisle with the AGVs; timed frames fill charts.
 LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 60 --connect $(STREAM) --pick $(PICK)
@@ -152,6 +154,13 @@ define scan_verdict
 	at=$$($(SCAN_CONVERT) $(SCAN_ROOM).e57 --point $$p); \
 	$(CHECK_SCAN) shots/$(1) --document $(SCAN) --views $(SCAN_VIEWS) --point "$$at"
 endef
+# Trained splats (record D9): a seashell in the airflow, seen from afar, close and from right beside it,
+# and a second one that the floor cuts.
+SPLAT_VIEWS ?= front,close,beside,sunk
+SPLAT_CAMERAS = --camera front:97.5,62.5,2.4,102.5,68.3,1.2 --camera close:100.9,66.8,1.9,102,68.5,1.35 --camera beside:101.75,67.35,1.5,102.75,69,1.45 --camera sunk:105.4,65.27,0.72,106,66,0.05
+SPLAT_PICK ?= 760,480
+SPLAT_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(SPLAT_CAMERAS) --views $(SPLAT_VIEWS) --frames 90 --probe 24 --connect $(STREAM) --pick $(SPLAT_PICK)
+SPLAT_SHELL := assets/scans/seashell/seashell_v4.spz
 STYLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 120 --connect $(STREAM) --pick $(PICK)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
@@ -456,6 +465,48 @@ scan-viewer: scan-ready ## Interactive viewer with the two scans: starts runtime
 	./target/release/dt-runtime --listen $(API) --document $(SCAN) & rt=$$!; \
 	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(SCAN_CAMERAS) --view room --connect $(STREAM) $(ARGS)
+
+$(SPLAT_SHELL):
+	@mkdir -p $(@D)
+	curl -fL --retry 3 -o $@.part https://raw.githubusercontent.com/raymondyfei/SharedTestModels/main/seashell_v4.spz && mv $@.part $@
+
+.PHONY: splat-assets
+splat-assets: $(SPLAT_SHELL) ## Download the test splats into assets/scans: a photographed seashell (4 MB, 193,984 splats, CC0)
+
+.PHONY: splat-check
+splat-check: splat-assets ## Trained splats in the factory: runtime with documents/splat.json, native shots with a click; passes when pixels match a CPU rendering, CAD and splats hide each other, the click names the right splat, particles avoid the splats and frames stay in budget (shots/splat-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/splat-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SPLAT) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.splat.click --count 1 --seconds 180 > shots/splat-native/events.jsonl & ev=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(SPLAT_ARGS) --shots shots/splat-native $(ARGS); \
+	wait $$ev; \
+	$(CHECK_SPLAT) shots/splat-native --document $(SPLAT) --views $(SPLAT_VIEWS)
+
+.PHONY: splat-check-web
+splat-check-web: splat-assets web-viewer ## splat-check with the viewer in Chromium (shots/splat-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/splat-web $(WEB)/scans/seashell
+	@ln -f $(SPLAT_SHELL) $(WEB)/scans/seashell/
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SPLAT) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.splat.click --count 1 --seconds 300 > shots/splat-web/events.jsonl & ev=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(SPLAT_ARGS) --shots splat-web $(ARGS)"; \
+	wait $$ev; \
+	$(CHECK_SPLAT) shots/splat-web --document $(SPLAT) --views $(SPLAT_VIEWS)
+
+.PHONY: splat-viewer
+splat-viewer: splat-assets ## Interactive viewer with the two seashells: starts runtime and native viewer (click a splat, hide the first with the panel button)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SPLAT) & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(SPLAT_CAMERAS) --view front --connect $(STREAM) $(ARGS)
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000
