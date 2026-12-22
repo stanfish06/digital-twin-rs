@@ -265,6 +265,10 @@ impl Inner {
 }
 
 impl Models {
+    pub(crate) fn model(&self) -> Arc<Model> {
+        self.model.clone()
+    }
+
     pub(crate) fn new(model: Model, doc: &Document) -> Result<Self, String> {
         let model = Arc::new(model);
         let graph = Graph::build(model.clone(), &doc.groups)?;

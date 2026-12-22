@@ -85,6 +85,16 @@ Snapshots (D34) are checked the same way. `make snapshot-check` starts the runti
 | --- | --- |
 | `make snapshot-check` | `check-snapshot` prints all checks ok and the shot times; `shots/snapshot/robot-0.png` and `robot-1.png` show the robot alone, centered and filling the image, `line-fade.png` line 0 in color in a pale grey hall, `line-top.png` line 0 from above, `motor.png` a motor in its binding color, `closeup.png` the closeup view with panels; `shots/snapshot/snapshot.json` holds rectangles, coverage and times |
 
+### Physics checks
+
+Rigid bodies (D35) have unit tests against analytic cases (`cargo test -p dt-sim --features rigid rigid`: free fall, a kinematic sweep, ignore rules, impulses, bounces, a held overlap, determinism) and in-process runtime tests on the 20 000-part factory (`cargo test -p dt-runtime physics`). `cargo test --release -p dt-runtime loaded_step_times -- --ignored --nocapture` prints loaded step times.
+
+`make physics-check` starts the runtime with `--render` and `documents/physics.json` on its own port (`PHYSICS_API`, default 127.0.0.1:8323) with a `PHYSICS_PARTS` (default `VIEW_PARTS`) factory and runs `scripts/check-physics.ts` through the API, the event stream and snapshots. It passes when crates settle on their pallets; robot 0's levelled arm swung across the fence stays in contact while held, each robot-fence begin has an end, and the rule latches each hit panel's alarm; a pushed crate lands on the floor faster than 3 m/s, rests on the floor only, its pose signals match the model walk, and a reset puts it back; error requests get their codes; and step p95 stays under 8 ms.
+
+| Run | Passes when |
+| --- | --- |
+| `make physics-check` | all checks ok; `shots/physics/robot-at-fence.png` shows the touching link red, the touched panel outlined blue and hit panels orange; `storage-before.png`, `storage-after-fall.png`, `storage-after-reset.png` show the top crate on its pallet, on the floor and back |
+
 ## Embedding checks
 
 `make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium on Linux (headed, WebGPU on Vulkan) or the installed Google Chrome on macOS; `DT_CHROMIUM` names another executable. `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`, and add `?backend=webgl` to force WebGL2. The tests run on three pages: plain HTML and React with WebGPU, and the plain page under the host name `twin.test`, which is not a secure context, so the browser offers no WebGPU and the element falls back to WebGL2. Panel assertions are left out there (D38).

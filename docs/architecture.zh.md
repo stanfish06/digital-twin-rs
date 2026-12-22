@@ -37,12 +37,12 @@
 
 ## 进程
 
-目标进程共用一套库 crate。目前 `dt-viewer` 管理原生窗口，`dt-runtime` 是提供可选离屏截图功能的 API 服务端，`dt-web` 是浏览器库，`dt-convert` 为规划内容。Rust 应用也可以直接链接这些 crate，无需运行 `dt-runtime`。
+目标进程共用一套库 crate。目前 `dt-viewer` 管理原生窗口，`dt-runtime` 是提供可选离屏截图和刚体接触功能的 API 服务端，`dt-web` 是浏览器库，`dt-convert` 为规划内容。Rust 应用也可以直接链接这些 crate，无需运行 `dt-runtime`。
 
 | 可执行程序 | 目标 | 职责 |
 |---|---|---|
 | `dt-convert` | 原生 CLI | 将源资产转换为资产包及 COPC 文件。只有该进程链接 CAD 内核。 |
-| `dt-runtime` | 原生 | 提供文档、信号与事件，可选工厂零件模型和离屏渲染。协议适配器尚在规划中。 |
+| `dt-runtime` | 原生 | 提供文档、信号与事件，可选工厂零件模型、刚体接触和离屏渲染。协议适配器尚在规划中。 |
 | `dt-web` | wasm32 + WebGPU 或 WebGL2 | 在 Web 应用的浏览器画布中渲染，作为 `dt-runtime` 服务端的客户端或由应用直接提供数据（Web 嵌入）。 |
 
 ```mermaid
@@ -303,7 +303,7 @@ stateDiagram-v2
 
 ### 运动
 
-文档的 `motions` 控制零件运动（D31）。每项按零件类别、网格名称 glob 模式或零件 ID 选择零件，列出在零件坐标系中执行的步骤：`rotate`（轴、旋转支点、角度）、`translate`（轴、距离），或在世界空间中指定 `position` 和 `heading`。数值可为常数或 `offset + scale * source`，来源可以是信号（可平滑，速度可积分）、`rate` 或 `wave`。场景实例可能有父节点，零件姿态由父节点运动应用于其静止姿态，再执行自身步骤得到。
+文档的 `motions` 控制零件运动（D31）。每项按零件类别、网格名称 glob 模式或零件 ID 选择零件，列出在零件坐标系中执行的步骤：`rotate`（轴、旋转支点、角度）、`translate`（轴、距离），或在世界空间中指定 `position` 和 `heading`，或 `pose`：由七个信号 `<prefix>/{x,y,z,qx,qy,qz,qw}` 给出的世界姿态，替换此前得到的变换（D35 用它移动自由刚体）。数值可为常数或 `offset + scale * source`，来源可以是信号（可平滑，速度可积分）、`rate` 或 `wave`。场景实例可能有父节点，零件姿态由父节点运动应用于其静止姿态，再执行自身步骤得到。
 
 ```mermaid
 flowchart LR
@@ -343,6 +343,8 @@ flowchart LR
 | `dt.camera.move` | `eye`、`target`，每秒最多 10 次 |
 | `dt.ui.button` | `panel`、`node`（面板主体中的索引路径）、`label`、`part_id`、`instance` |
 | `dt.key.down` | `key`，Escape 关闭弹出的世界空间面板（没有 `at` 的面板） |
+| `dt.contact.begin` | 来自运行时（D35）：`a`、`b`（零件 id、名称、族、`n`、类型，动态刚体另含质量）、`point`、`normal`（由 a 指向 b）、`depth`、`speed`、`sim_time` |
+| `dt.contact.end` | 来自运行时：`a`、`b`、`duration`、`sim_time` |
 
 ### API
 
@@ -359,6 +361,7 @@ flowchart LR
 | `/v1/model`、`/v1/model/nodes` | 已实现：零件模型摘要，整个孪生体或指定 `root` 和 `depth` 的子系统包含图分页遍历，可选实时字段（D33） |
 | `/v1/model/meshes`、`/v1/model/meshes/{name}` | 已实现：带数量和包围盒的网格列表，以及二进制 glTF 格式的单个网格 |
 | `/v1/snapshots` | 已实现：`POST` 渲染带实时状态的命名视角、自适应取景的子系统或指定相机的 PNG，`GET` 列出视角及渲染器状态（D34，运行时以 `--render` 启动） |
+| `/v1/physics`、`/v1/physics/contacts` | 已实现：仿真状态和当前接触的对；`POST /v1/physics:impulse` 和 `:reset` 作用于动态刚体（D35） |
 | `/v1/sinks/{id}` | 事件接收端 |
 | `/v1/commands` | 回写许可列表和请求 |
 | `/v1/stream` | 已实现：为数据面升级为 WebSocket |
@@ -442,7 +445,7 @@ flowchart LR
 ```
 
 - **场。** 元素类型（标量、vec2、vec3）、存储形式（二维网格、稠密三维网格、粒子、场景几何的逐顶点属性）、时间（静态、采样序列、实时）、来源（程序化、求解器、导入、外部模型）及单位。每个场的显示都注明其来源和单位。
-- **求解器。** 任意矢量场中的粒子平流。风采用均匀流加旋度噪声，由障碍物距离场偏转，绑定信号变化时重求质量守恒投影。浅水使用虚拟管道法。为场景文件中带标签的零件使用 rapier3d 实现刚体。信号驱动的机械装置为运动学刚体。
+- **求解器。** 任意矢量场中的粒子平流。风采用均匀流加旋度噪声，由障碍物距离场偏转，绑定信号变化时重求质量守恒投影。浅水使用虚拟管道法。在运行时中为文档 `physics` 条目选中的零件使用 rapier3d 实现刚体（见「刚体」）。信号驱动的机械装置为运动学刚体。
 - **调度器。** 固定 dt 和累加器，限制子步数，逐求解器设置频率，支持暂停、单步及时间缩放。求解器共享每帧时间预算，超出时跳过部分步进。
 - **耦合。** 每个步进前将绑定信号填入参数块。在 GPU 上对探针位置采样，异步回读并发布为带仿真时间戳的信号。
 
@@ -455,7 +458,31 @@ trait Solver {
 }
 ```
 
-三种适配器实现该 trait：GPU（WGSL 计算通道）、CPU（rapier3d 或用户编写的 Rust）及外部求解器（通过 API 读取参数、写入场数据块的进程）。
+三种适配器实现该 trait：GPU（WGSL 计算通道）、CPU（用户编写的 Rust）及外部求解器（通过 API 读取参数、写入场数据块的进程）。
+
+### 刚体
+
+以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对转换为事件、规则写入和信号。不需要 GPU；浏览器构建不链接 rapier。
+
+```mermaid
+flowchart LR
+  SIG["Hub 信号"] --> W["RigidWorld.step"]
+  CMD["冲量、重置"] --> W
+  W --> EV["dt.contact.*"]
+  EV --> RU["规则"]
+  W --> OUT["接触计数、姿态"]
+  RU --> SIG
+  OUT --> SIG
+```
+
+| `physics` 字段 | 含义 |
+|---|---|
+| `rate_hz`、`gravity` | 默认 60 Hz（最多 1000）和 `[0, 0, -9.81]` m/s² |
+| `bodies` | `id`、`select`（族、网格名通配、零件 id）、`kind`（`auto`、`static`、`kinematic`、`dynamic`）、`density`、`friction`、`restitution` |
+| `ignore` | 最多 64 个互不接触的选择对 |
+| `rules` | `on`、可选 `select`（主体一方）、`do` 中为 `set` 或 `toggle` |
+
+信号：`physics/{part_id}/contacts`，以及动态刚体的 `physics/{part_id}/{x,y,z,qx,qy,qz,qw}`，`Document::all_motions` 将其转换为 `pose` 运动。
 
 ## Web 嵌入
 

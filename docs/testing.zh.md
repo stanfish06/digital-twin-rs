@@ -84,6 +84,16 @@ flowchart LR
 | --- | --- |
 | `make snapshot-check` | check-snapshot 输出所有检查通过及截图时间；`shots/snapshot/robot-0.png` 和 `robot-1.png` 显示独立机器人居中并充满图像，`line-fade.png` 显示浅灰厂房内彩色的产线 0，`line-top.png` 为俯视产线 0，`motor.png` 显示绑定色电机，`closeup.png` 为带面板的近视图；`shots/snapshot/snapshot.json` 包含矩形、覆盖率和耗时 |
 
+### 物理检查
+
+刚体（D35）有基于解析解的单元测试（`cargo test -p dt-sim --features rigid rigid`：自由落体、运动学扫掠、忽略规则、冲量、弹跳、保持重叠、确定性），以及在 2 万零件工厂上的进程内运行时测试（`cargo test -p dt-runtime physics`）。`cargo test --release -p dt-runtime loaded_step_times -- --ignored --nocapture` 输出负载下的步进耗时。
+
+`make physics-check` 在独立端口（`PHYSICS_API`，默认 127.0.0.1:8323）以 `--render` 和 `documents/physics.json` 启动运行时，生成 `PHYSICS_PARTS`（默认为 `VIEW_PARTS`）工厂，并通过 API、事件流和快照运行 `scripts/check-physics.ts`。通过条件为：货箱稳定在托盘上；机器人 0 放平的手臂扫过围栏，保持时持续接触，每个机器人-围栏开始事件都有结束事件，规则锁存每个被撞面板的报警；被推出的货箱以超过 3 m/s 的速度落地，只与地面接触，姿态信号与模型遍历一致，重置后回到托盘；错误请求返回相应错误码；步进耗时 p95 低于 8 ms。
+
+| 执行命令 | 通过条件 |
+| --- | --- |
+| `make physics-check` | 所有检查通过；`shots/physics/robot-at-fence.png` 显示接触的连杆为红色、被接触面板带蓝色轮廓、被撞面板为橙色；`storage-before.png`、`storage-after-fall.png`、`storage-after-reset.png` 显示最上层货箱在托盘上、在地面上和回到托盘 |
+
 ## 嵌入检查
 
 `make embed-test` 构建元素（`make web-embed`），对 `examples/embed` 执行类型检查，使用 `factory.json` 启动运行时与信号生成器，然后运行 Playwright 测试：Linux 上使用 Nix Chromium（有界面、Vulkan 上的 WebGPU），macOS 上使用已安装的 Google Chrome，也可通过 `DT_CHROMIUM` 指定其他可执行文件。`make embed-dev` 在 http://127.0.0.1:5173 提供手动检查示例；使用 `dt-browser` 打开，添加 `?backend=webgl` 可强制使用 WebGL2。测试在三个页面上运行：使用 WebGPU 的原生 HTML 页面和 React 页面，以及通过主机名 `twin.test` 打开的原生页面。后者不是安全上下文，浏览器不提供 WebGPU，元素因此回退到 WebGL2，并略去面板断言（D38）。
