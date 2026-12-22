@@ -2,18 +2,22 @@
 //! disk per kept point, fitted to its nearest neighbours and packed into 16 bytes, in chunks the
 //! renderer culls and thins by distance (record D38 in `docs/design.md`).
 //!
-//! The `convert` feature holds the source readers and the fit; browser builds leave it out and
-//! load the packed file that `scan-convert` writes.
+//! Trained Gaussian splats (PLY, SPZ, GLB) become [`splat::Splats`] (record D9).
+//!
+//! The `convert` feature holds the point cloud readers and the fit; browser builds leave it out and
+//! load the packed file that `scan-convert` writes. Splat files need no conversion.
 
 #[cfg(feature = "convert")]
 mod fit;
+mod glb;
 #[cfg(feature = "convert")]
 mod knn;
-#[cfg(feature = "convert")]
 mod ply;
 #[cfg(feature = "convert")]
 mod points;
 mod scan;
+pub mod splat;
+mod spz;
 
 #[cfg(feature = "convert")]
 pub use fit::{FitOptions, fit};
