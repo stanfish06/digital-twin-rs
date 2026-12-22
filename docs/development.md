@@ -227,6 +227,21 @@ To show your own scan, put the file under `assets/scans/` (or pass the viewer `-
 
 `pivot` is the source point that lands on `at`; a georeferenced scan needs one near its middle. `color` is `rgb`, `intensity`, `height`, `class` or `solid`. The native viewer reads the source formats directly; the browser needs the `.dtscan` file under `target/web/scans/`.
 
+## Trained splats
+
+`documents/splat.json` places a photographed seashell twice (D9). `make splat-viewer` downloads it on the first run (4 MB) and opens it.
+
+A document names splat files under `splats`. The browser and the native viewer both read them as they are, from the same folders as scans:
+
+```json
+"splats": [{
+  "id": "pump", "source": "pump/trained.ply", "up": "-y",
+  "at": [102.0, 68.5, 1.35], "yaw": 90.0, "scale": 1.2, "obstacle": true
+}]
+```
+
+The formats are `.ply` as trainers write it, `.spz`, and `.glb` with `KHR_gaussian_splatting` (no compressed extensions). SPZ and glTF have `"up": "y"`; PLY files from trainers mostly stand upright with `"-y"`. `scale` is meters per file unit, which photos alone do not give.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.
@@ -246,6 +261,7 @@ make docs          # agentdoc: structure, mirrors, claims, code pointers, route 
 make live-check    # runtime, signals, native viewer: click, panels, overlays (live-check-web in Chromium)
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
 make scan-check    # scans in the factory: occlusion, picked point, particles, budgets (scan-check-web in Chromium)
+make splat-check   # trained splats: pixels against a CPU rendering, picks, particles, budgets (splat-check-web in Chromium)
 make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
 make styles-page   # render the panel images of docs/design-panel-styles.html again
 make embed-test    # Playwright tests of the element and React component in Chromium

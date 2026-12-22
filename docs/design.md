@@ -255,16 +255,38 @@ Context:
 - Shared depth, picking IDs, clipping and color handling all need changes inside the splat passes.
 - Spark's rule of thumb is 1M to 5M splats on a computer. No 4K figure exists.
 
-Decision: write the splat passes in-house as sorted quads, for trained splats only; point clouds take the unsorted path of D38. Port the 4-bit multipass radix sort of the PlayCanvas engine (MIT): it needs at most 5 storage buffers, no subgroups and no waiting between workgroups. Not built yet.
+Decision: write the splat passes in-house, for trained splats only; point clouds take the unsorted path of D38.
+
+- **Files.** `dt-io` reads all three formats into one 32-byte form, in chunks of 4,096 neighbors that are ordered by what each splat adds to the picture (opacity times area). Color coefficients up to degree 3 take 48 bytes more.
+- **Order.** Each frame a compute pass projects the splats of visible chunks and writes a 20-bit distance key; a 4-bit radix sort ported from the PlayCanvas engine (MIT) orders all placements together. It needs at most 5 storage buffers, no subgroups and no waiting between workgroups.
+- **Color.** Splats blend back to front in display color, as in training, in a target of their own. The result goes over the scene before tone mapping: one pass tone-maps the scene color behind it, mixes, and stores the color that the tone curve (D22) turns into the mix. Bloom, particles and panels then treat splats like any surface.
+- **Depth.** Opaque parts and scans hide splats per pixel. Where splats cover more than half of a pixel, their mean depth hides paths, particles and panels.
+- **Budget.** At most `Settings.splat_budget` splats are drawn, 2M by default. Past it every chunk leaves out the same share, its least visible splats first.
+- **Updates.** `SplatBuffers::write_chunk` replaces one chunk of a placement without touching the others, so that splats can arrive while the scene is on screen.
+- **Document.** `splats` lists a file with the placement of D38, a `visible` value or signal, and `obstacle`: splats at least half opaque fill grid cells of a simulation (D17).
+- **Pick.** `dt.splat.click` names the splat that adds the most light to the pixel, by its index in the source file.
 
 Alternatives:
 
 - The radix sorts of `wgpu_sort` and `web-splat`: a workgroup spins until earlier ones finish, which WebGPU does not promise on Apple and ARM GPUs, and they need more workgroup memory than the default limit.
 - Existing Rust implementations: each is tied to another frame graph (Bevy, Burn, Rerun) or is a single-model viewer without LOD or streaming.
 
-Consequences: a GPU radix sort to port (permissive sources exist) and no LOD tree in the first version, which caps scene size at the splat budget that gate G3 measures.
+- Compositing after tone mapping, planned here at first: particles and panels in front of splats would need a second path after it.
+- One instance of six vertices per splat: 3.9M splats took 63 ms a frame, against 46 ms with indexed batches of 1,024.
+
+Consequences: on an Apple M1 Pro at 1600 x 900 the median frame is 13 ms without splats, 17 ms with 1.0M, 26 ms with 1.9M and 46 ms with 3.9M drawn. The sort takes 3 ms of the last one; vertices and blending take the rest. There is no LOD tree: the budget only drops small splats, so a scene far above it loses detail near the camera too. Splats show the light of their photos, cast no shadows and take none. Views that the photos do not cover show wrong colors.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
+
+```claim
+decision D9
+  at crates/dt-io/src/splat.rs "pub fn sh_basis"
+  at crates/dt-renderer/src/sort.rs "pub(crate) struct RadixSort"
+  at crates/dt-renderer/src/splat.rs "pub fn write_chunk"
+  at crates/dt-renderer/src/shaders/splat.wgsl "fn fs_composite"
+  at crates/dt-data/src/splat.rs "pub struct SplatSpec"
+  at crates/dt-viewer/src/splat.rs "pub fn describe"
+```
 
 ## D10. Own retained UI layer
 
@@ -580,7 +602,7 @@ Sources: [research/renderer-shading.md](research/renderer-shading.md).
 fun tone_mapper() -> algorithm
 decision D22
   infer tone_mapper(pbr_neutral)
-  at crates/dt-renderer/src/shaders/post.wgsl "fn pbr_neutral"
+  at crates/dt-renderer/src/shaders/tone.wgsl "fn pbr_neutral"
 ```
 
 ## D23. One event bus with Rust hooks and document rules
@@ -987,8 +1009,8 @@ Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-sp
 decision D38
   at crates/dt-io/src/fit.rs "fn frame"
   at crates/dt-renderer/src/scan.rs "fn keep"
-  at crates/dt-renderer/src/shaders/scan.wgsl "fn undo_pbr_neutral"
+  at crates/dt-renderer/src/shaders/tone.wgsl "fn undo_pbr_neutral"
   at crates/dt-data/src/scan.rs "pub fn placement"
   at crates/dt-sim/src/obstacle.rs "pub fn occupied_cells"
-  at crates/dt-viewer/src/scan.rs "fn check_name"
+  at crates/dt-viewer/src/assets.rs "fn check_name"
 ```
