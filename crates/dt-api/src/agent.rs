@@ -18,7 +18,7 @@ use dt_data::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 const DEFAULT_LIMIT: usize = 20;
@@ -51,7 +51,7 @@ pub enum Sort {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SignalCondition {
-    /// Words in the signal's path, such as "temp", or a glob over the whole path, such as "line/motor/*/temp".
+    /// Words in the signal's path, such as "temp", a whole path, or a glob over the whole path, such as "line/motor/*/temp".
     pub path: String,
     /// Only values greater than this.
     pub above: Option<f64>,
@@ -87,6 +87,10 @@ pub struct FindRequest {
     pub sort: Sort,
     /// Results to return, 1 to 200. Default 20.
     pub limit: Option<usize>,
+    /// Answers only from this node and what it contains. For the program that runs an agent (D44),
+    /// so the MCP tools do not offer it.
+    #[schemars(skip)]
+    pub scope: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
@@ -102,6 +106,9 @@ pub struct ReadRequest {
     pub relative_to: Option<String>,
     /// Seconds of signal history to summarize, 0 to 300. Default 60.
     pub window_s: Option<u32>,
+    /// As in `FindRequest`. Signals are in scope when they drive a part of it.
+    #[schemars(skip)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -217,7 +224,9 @@ pub struct BindingAnswer {
 pub struct Overview {
     parts: usize,
     groups: usize,
-    bounds: Aabb,
+    /// None for a scope without parts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounds: Option<Aabb>,
     marked: usize,
     /// Group keys with numbers replaced by `*`.
     group_keys: Vec<(String, usize)>,
@@ -282,8 +291,48 @@ fn invalid(code: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code, message)
 }
 
-/// The node with `key`, or an error that names similar ones.
-fn node(g: &Graph, live: &Live, key: &str) -> Result<u32, ApiError> {
+/// The part of the twin that a request may see: a node and all it contains, or everything.
+struct Scope {
+    root: Option<u32>,
+    nodes: Option<HashSet<u32>>,
+}
+
+impl Scope {
+    fn new(g: &Graph, live: &Live, key: Option<&str>) -> Result<Self, ApiError> {
+        let root = key.map(|k| node(g, live, k, None)).transpose()?;
+        let nodes = root.map(|r| g.subgraph(&[r], None).nodes.into_iter().collect());
+        Ok(Self { root, nodes })
+    }
+
+    fn holds(&self, i: u32) -> bool {
+        self.nodes.as_ref().is_none_or(|n| n.contains(&i))
+    }
+
+    fn node(&self, g: &Graph, live: &Live, key: &str) -> Result<u32, ApiError> {
+        let i = node(g, live, key, self.root)?;
+        match self.root {
+            Some(r) if !self.holds(i) => Err(invalid(
+                "OUT_OF_SCOPE",
+                format!("{key:?} is outside {}, which is all that this agent sees", g.key(r)),
+            )),
+            _ => Ok(i),
+        }
+    }
+
+    fn parts(&self, g: &Graph) -> Vec<usize> {
+        (0..g.model().parts()).filter(|&i| self.holds(i as u32)).collect()
+    }
+
+    /// Paths of the signals that drive a part in scope; none when everything is in scope.
+    fn signals<'a>(&self, g: &Graph, live: &'a Live) -> Option<HashSet<&'a str>> {
+        self.root?;
+        let parts = self.parts(g).into_iter();
+        Some(parts.flat_map(|i| live.signals_of(i)).map(|s| s.path).collect())
+    }
+}
+
+/// The node with `key`, or an error that names similar ones in `scope`.
+fn node(g: &Graph, live: &Live, key: &str, scope: Option<u32>) -> Result<u32, ApiError> {
     if let Some(i) = g.find(key) {
         return Ok(i);
     }
@@ -293,6 +342,7 @@ fn node(g: &Graph, live: &Live, key: &str) -> Result<u32, ApiError> {
         live,
         &Query {
             words: &words,
+            scope,
             limit: 3,
             ..Default::default()
         },
@@ -372,8 +422,11 @@ impl Hub {
                 "sort highest and lowest need signal, such as {\"path\": \"temp\"}",
             ));
         }
+        let known = |path: &str| self.signals.lock().expect("signal lock").catalog.get(path).is_some();
+        let exact = r.signal.as_ref().is_some_and(|s| known(&s.path));
         self.models()?.with_live(&self.signals, |g, live, epoch| {
             let m = g.model();
+            let scope = Scope::new(g, live, r.scope.as_deref())?;
             if let Some(f) = &r.family
                 && !m.meshes().iter().any(|x| x.family.eq_ignore_ascii_case(f))
             {
@@ -385,7 +438,7 @@ impl Hub {
                 ));
             }
             let near = match (&r.near, r.at) {
-                (Some(k), _) => Some(Near::Node(node(g, live, k)?)),
+                (Some(k), _) => Some(Near::Node(scope.node(g, live, k)?)),
                 (None, Some(p)) => Some(Near::Point(p)),
                 (None, None) => None,
             };
@@ -393,11 +446,13 @@ impl Hub {
                 words: r.text.as_deref().unwrap_or(""),
                 parts: r.kind.map(|k| k == Kind::Part),
                 family: r.family.as_deref(),
-                under: r.under.as_deref().map(|k| node(g, live, k)).transpose()?,
+                under: r.under.as_deref().map(|k| scope.node(g, live, k)).transpose()?,
+                scope: scope.root,
                 properties: r.properties.as_ref(),
                 marked: r.marked,
                 signal: r.signal.as_ref().map(|s| SignalTest {
                     path: &s.path,
+                    exact,
                     above: s.above,
                     below: s.below,
                 }),
@@ -449,17 +504,19 @@ impl Hub {
         let _updating = overview.then(|| self.updating.lock().expect("document update lock"));
         let bindings = self.subscribe_document().borrow().bindings.clone();
         self.models()?.with_live(&self.signals, |g, live, epoch| {
-            let to = r.relative_to.as_deref().map(|k| node(g, live, k)).transpose()?;
+            let scope = Scope::new(g, live, r.scope.as_deref())?;
+            let to = r.relative_to.as_deref().map(|k| scope.node(g, live, k)).transpose()?;
             let nodes = r
                 .keys
                 .iter()
-                .map(|k| Ok(self.node_answer(g, live, node(g, live, k)?, to, window_s)))
+                .map(|k| Ok(self.node_answer(g, live, scope.node(g, live, k)?, to, window_s)))
                 .collect::<Result<_, ApiError>>()?;
-            let (signals, signals_total) = self.signals_at(&r.signals, window_s)?;
+            let in_scope = scope.signals(g, live);
+            let (signals, signals_total) = self.signals_at(&r.signals, in_scope.as_ref(), window_s)?;
             Ok(ReadAnswer {
                 generation: format!("{:016x}", g.generation()),
                 epoch,
-                overview: overview.then(|| self.overview(g, live, &bindings)),
+                overview: overview.then(|| self.overview(g, live, &bindings, &scope, in_scope.as_ref())),
                 nodes,
                 signals,
                 signals_total,
@@ -552,13 +609,23 @@ impl Hub {
     }
 
     /// The signals whose path is or matches one of `paths`, and how many match in all.
-    fn signals_at(&self, paths: &[String], window_s: u32) -> Result<(Vec<SignalAnswer>, usize), ApiError> {
+    fn signals_at(
+        &self,
+        paths: &[String],
+        in_scope: Option<&HashSet<&str>>,
+        window_s: u32,
+    ) -> Result<(Vec<SignalAnswer>, usize), ApiError> {
         let now = now_ns();
         let s = self.signals.lock().expect("signal lock");
         let mut matching = Vec::new();
         for filter in paths {
             let before = matching.len();
-            matching.extend(s.catalog.entries_from(0).map(|e| e.1).filter(|p| glob(filter, p)));
+            matching.extend(
+                s.catalog
+                    .entries_from(0)
+                    .map(|e| e.1)
+                    .filter(|p| glob(filter, p) && in_scope.is_none_or(|s| s.contains(p))),
+            );
             if matching.len() == before {
                 return Err(ApiError::new(
                     StatusCode::NOT_FOUND,
@@ -579,33 +646,42 @@ impl Hub {
         Ok((answers.collect(), matching.len()))
     }
 
-    fn overview(&self, g: &Graph, live: &Live, bindings: &[Binding]) -> Overview {
+    fn overview(
+        &self,
+        g: &Graph,
+        live: &Live,
+        bindings: &[Binding],
+        scope: &Scope,
+        in_scope: Option<&HashSet<&str>>,
+    ) -> Overview {
         let m = g.model();
+        let parts = scope.parts(g);
+        let groups: Vec<u32> = g
+            .order()
+            .iter()
+            .copied()
+            .filter(|&i| !g.is_part(i) && scope.holds(i) && scope.root != Some(i))
+            .collect();
         // Values each binding reads, by binding id.
         let mut values: HashMap<&str, Vec<Option<f64>>> =
             bindings.iter().map(|b| (b.id.as_str(), Vec::new())).collect();
-        let signals: Vec<_> = (0..m.parts()).flat_map(|i| live.signals_of(i)).collect();
+        let signals: Vec<_> = parts.iter().flat_map(|&i| live.signals_of(i)).collect();
         for s in &signals {
             if let Some(list) = s.via.strip_prefix("binding:").and_then(|id| values.get_mut(id)) {
                 list.push(s.value.filter(|v| !v.is_nan()));
             }
         }
-        let totals = g.totals();
         Overview {
-            parts: totals.parts,
-            groups: totals.groups,
-            bounds: m.bounds(),
-            marked: (0..m.parts()).filter(|&i| is_marked(live.state(i))).count(),
-            group_keys: Tally::new(
-                g.order()
-                    .iter()
-                    .filter(|&&i| !g.is_part(i))
-                    .map(|&i| pattern(&g.key(i).to_string())),
-            )
-            .rows,
-            families: Tally::new((0..m.parts()).map(|i| m.family(i).to_owned())).by_count(),
+            parts: parts.len(),
+            groups: groups.len(),
+            bounds: scope.root.map_or_else(|| Some(m.bounds()), |r| node_box(g, live, r)),
+            marked: parts.iter().filter(|&&i| is_marked(live.state(i))).count(),
+            group_keys: Tally::new(groups.iter().map(|&i| pattern(&g.key(i).to_string()))).rows,
+            families: Tally::new(parts.iter().map(|&i| m.family(i).to_owned())).by_count(),
             bindings: bindings
                 .iter()
+                // In a scope, only those that drive a part in it.
+                .filter(|b| scope.root.is_none() || !values[b.id.as_str()].is_empty())
                 .map(|b| BindingAnswer {
                     id: b.id.clone(),
                     parts: match &b.select {
@@ -625,7 +701,9 @@ impl Hub {
                     .expect("signal lock")
                     .catalog
                     .entries_from(0)
-                    .map(|(_, p)| pattern(p)),
+                    .map(|(_, p)| p)
+                    .filter(|p| in_scope.is_none_or(|s| s.contains(p)))
+                    .map(pattern),
             )
             .rows,
             views: self.snapshots.as_ref().map_or_else(Vec::new, |s| s.view_names()),
@@ -878,15 +956,12 @@ impl NodeAnswer {
 
 impl Overview {
     fn write(&self, s: &mut String) {
-        let b = &self.bounds;
-        let _ = writeln!(
-            s,
-            "{} parts in {} groups, from {} to {} (meters, z up)",
-            self.parts,
-            self.groups,
-            point(&[b[0], b[1], b[2]]),
-            point(&[b[3], b[4], b[5]])
-        );
+        let _ = write!(s, "{} parts in {} groups", self.parts, self.groups);
+        if let Some(b) = &self.bounds {
+            let (from, to) = (point(&[b[0], b[1], b[2]]), point(&[b[3], b[4], b[5]]));
+            let _ = write!(s, ", from {from} to {to} (meters, z up)");
+        }
+        s.push('\n');
         let _ = writeln!(s, "{} parts marked now (highlighted or outlined)", self.marked);
         let _ = writeln!(s, "groups: {}", counted(&self.group_keys, MAX_ROWS));
         let _ = writeln!(s, "families: {}", counted(&self.families, MAX_ROWS));

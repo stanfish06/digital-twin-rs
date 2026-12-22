@@ -217,6 +217,72 @@ fn find_and_read_over_http() {
     assert!(hub.find(&request).unwrap().text().contains("part/12"));
 }
 
+/// A request with a scope answers only about that node and what it contains.
+#[test]
+fn a_scope_hides_the_rest_of_the_twin() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, hub) = start(&rt);
+    let scoped = |route: &str, mut q: Value| {
+        q["scope"] = json!("line/1");
+        post(addr, route, q)
+    };
+
+    let (_, a) = scoped("/v1/model:find", json!({"family": "motor"}));
+    assert_eq!(keys(&a), ["part/13"]);
+    let (_, a) = scoped("/v1/model:find", json!({"marked": true}));
+    assert_eq!(a["total"], 0);
+    for q in [json!({"near": "part/12"}), json!({"under": "line/0"})] {
+        let (s, a) = scoped("/v1/model:find", q);
+        assert_eq!((s, a["error"]["code"].as_str()), (422, Some("OUT_OF_SCOPE")));
+    }
+    for q in [
+        json!({"keys": ["part/12"]}),
+        json!({"keys": ["part/13"], "relative_to": "line/0"}),
+    ] {
+        let (s, a) = scoped("/v1/model:read", q);
+        assert_eq!((s, a["error"]["code"].as_str()), (422, Some("OUT_OF_SCOPE")));
+    }
+
+    let (_, a) = scoped("/v1/model:read", json!({}));
+    let o = &a["overview"];
+    assert_eq!(
+        (&o["parts"], &o["groups"], &o["marked"]),
+        (&json!(2), &json!(0), &json!(0))
+    );
+    assert_eq!(o["families"], json!([["motor", 1], ["pump", 1]]));
+    assert_eq!(o["bounds"], json!([0.0, 50.0, 0.0, 6.0, 51.0, 1.0]));
+
+    // Motor 2 stands in line/0, so its temperature is out of scope, and a battery drives nothing.
+    hub.write(
+        &[("motor/3/temp", 70.0), ("agv/0/battery", 64.0)].map(|(path, value)| WriteSample {
+            path: path.into(),
+            value,
+            time_ns: None,
+            quality: None,
+        }),
+    );
+    let (_, a) = scoped("/v1/model:read", json!({"signals": ["*"]}));
+    assert_eq!(a["signals_total"], 1);
+    assert_eq!(a["signals"][0]["path"], "motor/3/temp");
+    let (s, a) = scoped("/v1/model:read", json!({"signals": ["motor/2/temp"]}));
+    assert_eq!((s, a["error"]["code"].as_str()), (404, Some("NO_SIGNAL")));
+
+    let (_, a) = post(addr, "/v1/model:find", json!({"scope": "part/13"}));
+    assert_eq!(keys(&a), ["part/13"], "a part alone is a scope too");
+    let bindings = |scope: &str| {
+        let (_, a) = post(addr, "/v1/model:read", json!({"scope": scope}));
+        a["overview"]["bindings"].as_array().unwrap().len()
+    };
+    assert_eq!(
+        (bindings("part/13"), bindings("part/14")),
+        (2, 0),
+        "no binding drives the pump"
+    );
+
+    let (s, a) = post(addr, "/v1/model:find", json!({"scope": "line/9"}));
+    assert_eq!((s, a["error"]["code"].as_str()), (404, Some("NO_NODE")));
+}
+
 /// One JSON-RPC request to `/mcp` with the headers of an MCP client.
 fn rpc(addr: SocketAddr, method: &str, params: Value) -> Value {
     let headers = "Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\n";
@@ -251,6 +317,7 @@ fn mcp_serves_the_tools_and_the_skill() {
     for t in tools {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
         assert!(t["inputSchema"]["properties"].is_object(), "{t}");
+        assert!(t["inputSchema"]["properties"].get("scope").is_none(), "{t}");
     }
 
     let found = rpc(
