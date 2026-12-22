@@ -41,6 +41,8 @@ pub(crate) struct Span {
     /// Law and `cv`.
     law: Option<(Law, f64)>,
     rng: Rng,
+    /// `rng` before its first draw.
+    first: Rng,
 }
 
 impl Span {
@@ -73,15 +75,22 @@ impl Span {
         {
             return Err("a time must be finite and not negative".into());
         }
+        let first = Rng::new(seed, name);
         Ok(Self {
             mean: value(mean, parts, part, catalog)?,
             law,
-            rng: Rng::new(seed, name),
+            rng: first.clone(),
+            first,
         })
     }
 
     pub(crate) fn signal(&self) -> Option<SignalId> {
         self.mean.signal()
+    }
+
+    /// Draws the same durations again from the first.
+    pub(crate) fn restart(&mut self) {
+        self.rng = self.first.clone();
     }
 
     /// The next duration in seconds, at least 0; none while its signal has no value.

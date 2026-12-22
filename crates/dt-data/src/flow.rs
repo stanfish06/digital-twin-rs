@@ -267,9 +267,10 @@ impl Flow {
         g.from = if t - due < dt { due } else { t };
     }
 
-    /// Starts every interval over at `t`.
+    /// Starts every interval over at `t`, with the draws of the first run.
     pub fn restart(&mut self, t: f64) {
         for g in &mut self.gates {
+            g.every.restart();
             (g.from, g.wait) = (t, Some(0.0));
         }
     }
@@ -355,6 +356,27 @@ mod tests {
         assert_eq!(f.due(t, 0.1, &store), [0]);
         f.passed(0, t, 0.1);
         assert!(f.due(t + 0.9, 0.1, &store).is_empty());
+    }
+
+    #[test]
+    fn a_restart_repeats_the_random_intervals() {
+        let source = r#""take": {"family": "crate"}, "every": {"law": "exponential", "mean": 5}"#;
+        let mut f = resolve(source, EXIT, &mut Catalog::default()).unwrap();
+        let mut run = |from: usize| -> Vec<usize> {
+            f.restart(from as f64);
+            let mut at = Vec::new();
+            for k in 0..200 {
+                let t = (from + k) as f64;
+                for g in f.due(t, 1.0, &Store::default()) {
+                    f.passed(g, t, 1.0);
+                    at.push(k);
+                }
+            }
+            at
+        };
+        let first = run(0);
+        assert!(first.len() > 20, "{first:?}");
+        assert_eq!(run(1000), first);
     }
 
     #[test]
