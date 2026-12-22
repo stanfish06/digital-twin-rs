@@ -97,6 +97,7 @@ CHECK_PANELS := $(RUN) deno run --allow-read scripts/check-panels.ts
 CHECK_HUD := $(RUN) deno run --allow-read scripts/check-hud.ts
 CHECK_SCIFI := $(RUN) deno run --allow-read scripts/check-scifi.ts
 CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
+COMPARE_SHOTS := $(RUN) deno run --allow-read scripts/compare-shots.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
 PARTICLES := crates/dt-runtime/documents/particles.json
@@ -390,6 +391,16 @@ viewer-web: web-viewer ## Interactive viewer in Chromium (VIEW_PARTS=..., ARGS=.
 .PHONY: viewer-web-shots
 viewer-web-shots: web-viewer ## Render every named view in Chromium to shots/web (VIEW_PARTS=..., ARGS=...)
 	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --shots web $(ARGS)"
+
+.PHONY: webgl-check
+webgl-check: web-viewer ## Render every named view with WebGPU and with WebGL2, natively (the WebGL2 code path on the native API) and in Chromium; passes when each pair is nearly the same picture (shots/webgl)
+	@rm -rf shots/webgl
+	@set -e; for b in webgpu webgl; do \
+	  $(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 1600 --height 900 --backend $$b --shots shots/webgl/native-$$b $(ARGS); \
+	  DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --width 1600 --height 900 --backend $$b --shots webgl/web-$$b $(ARGS)"; \
+	done
+	$(COMPARE_SHOTS) shots/webgl/native-webgpu shots/webgl/native-webgl
+	$(COMPARE_SHOTS) shots/webgl/web-webgpu shots/webgl/web-webgl
 
 .PHONY: g1-summary
 g1-summary: ## Print a Markdown table of all G1 reports in bench/results

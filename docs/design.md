@@ -9,7 +9,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | ID | Decision | Instead of |
 | --- | --- | --- |
 | D1 | Custom renderer on wgpu, not Bevy | Bevy |
-| D2 | One render path on WebGPU core, no WebGL2 | A WebGL2 fallback renderer |
+| D2 | One render path on WebGPU core | A separate WebGL2 renderer |
 | D3 | Cluster vertex pulling and a visibility buffer | Looped indirect draws per mesh LOD |
 | D4 | The wgpu version follows the slowest UI dependency | The latest wgpu release |
 | D5 | Dense scene tables, no ECS | Bevy ECS |
@@ -43,6 +43,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D33 | Part model as a containment graph walked in one topological order | A mount tree walked with per-client server state |
 | D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
 | D35 | Rigid-body contacts in the runtime with rapier3d and an exact distance check | Contact detection in each viewer |
+| D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -77,7 +78,7 @@ decision D1
   at crates/dt-renderer/Cargo.toml "wgpu.workspace = true"
 ```
 
-## D2. One render path on WebGPU core, no WebGL2
+## D2. One render path on WebGPU core
 
 Context:
 
@@ -85,13 +86,13 @@ Context:
 - WebGPU covers 86.7% of global browser usage, plus 3.3% partial (caniuse).
 - Gaps: Firefox stable has no WebGPU on Linux. Chrome on Linux enables it by default only on Intel Gen12+ and NVIDIA GPUs.
 
-Decision: every target runs one render path on WebGPU core features and default limits. A native fast path is added on top only after a measurement shows a gain on a named scene.
+Decision: every target with WebGPU, Vulkan, Metal or DX12 runs one render path on WebGPU core features and default limits. A native fast path is added on top only after a measurement shows a gain on a named scene. This record first ruled out WebGL2 as well; D38 replaces that part.
 
 Alternatives:
 
-- A WebGL2 fallback: without storage buffers and compute it needs a second, CPU-driven renderer.
+- A separate WebGL2 renderer with its own passes and shaders: every material, shadow and overlay change would be made twice.
 
-Consequences: users in those gaps get no browser view.
+Consequences: a new pass must run within WebGPU core limits, and D38 says what it needs to run on WebGL2 too.
 
 Sources: [research/renderer-core.md](research/renderer-core.md).
 
@@ -99,9 +100,8 @@ Sources: [research/renderer-core.md](research/renderer-core.md).
 fun device_limits() -> policy
 decision D2
   infer device_limits(webgpu_default)
-  forbid renderer_backend(webgl2)
-  at crates/dt-viewer/src/stage.rs "required_features: wgpu::Features::empty()"
-  at crates/dt-viewer/src/stage.rs "required_limits: wgpu::Limits::default()"
+  at crates/dt-viewer/src/gpu.rs "required_features: wgpu::Features::empty()"
+  at crates/dt-viewer/src/gpu.rs "device_with(&adapter, wgpu::Limits::default())"
 ```
 
 ## D3. Cluster vertex pulling and a visibility buffer
@@ -528,7 +528,7 @@ decision D20
   infer shadow_cascades(4)
   require shadow_cull(cluster) => mesh_draw_scheme(cluster_vertex_pulling)
   at crates/dt-renderer/src/shadow.rs "CASCADES: usize = 4"
-  at crates/dt-renderer/src/renderer.rs "self.cull(encoder, &self.shadow, k + 1)"
+  at crates/dt-renderer/src/renderer.rs "cull(encoder, k + 1);"
 ```
 
 ## D21. Image-based lighting with the sun extracted from the environment
@@ -918,4 +918,46 @@ decision D35
   at crates/dt-runtime/src/physics.rs "fn run_rules("
   at crates/dt-data/src/physics.rs "pub fn pose_motions"
   at crates/dt-api/src/server.rs ".route(\"/v1/physics:impulse\", axum::routing::post(physics::impulse))"
+```
+
+## D38. WebGL2 fallback with CPU culling over data textures
+
+Context: the viewer and the `<digital-twin>` element failed to start in a browser without WebGPU (the gaps listed in D2, and any page not served over https or from localhost). The owner asked for a WebGL2 fallback: the 3D scene first, panels after it. This replaces the part of D2 that ruled WebGL2 out. WebGL2 has no storage buffers, no compute and no indirect draws, which the cull, the particle solver and the panel painter (vello) use.
+
+Decision: one renderer with two tiers. `Tier::of` reads the tier from the device limits.
+
+- **Tables.** Shaders read instances, meshes, clusters, vertices, triangles, materials and the visible list through `load_*` functions. `Tier::Core` links `fetch_storage.wgsl` (storage buffers), `Tier::WebGl2` `fetch_texture.wgsl` (integer textures 2048 texels wide). The raster, shading and outline shaders are the same source on both.
+- **Culling.** `cull.rs` runs the tests of `select.wgsl` and `cull.wgsl` on the CPU (frustum, minimum size, LOD, cluster frustum) for the camera and every cascade, and writes one visible list. It runs again only when a view or an instance changed. Each pass then draws once per cluster size class.
+- **Other passes.** The environment bake, ambient occlusion and picking are fragment passes on both tiers.
+- **Depth.** wgpu's GL backend gives a depth texture GL's default mipmapped filter, which leaves it incomplete, so `textureLoad` returns 0. Shaders that run on WebGL2 read depth with `textureSampleLevel` through a non-filtering nearest sampler.
+- **Particles.** Without compute, `ParticleSolver` steps at most 16 384 particles on the CPU with a port of `advect.wgsl`. Warm-up is spread over frames at 8 ms each.
+- **Choice of backend.** `dt_viewer::gpu::Gpu::open` takes `auto`, `webgpu` or `webgl`. `auto` tries WebGPU and falls back with a warning in the log. The option is `--backend` in the viewer and the `backend` attribute on the element. A canvas keeps the first context type it is given, so the WebGPU surface is made only after a device exists, and the element makes a new canvas on each restart. Natively `webgl` runs the WebGL2 code path on the platform's API.
+
+Alternatives:
+
+- A second renderer for WebGL2: two sets of material, shadow and overlay shaders to keep equal.
+- One draw per mesh with instancing: draw count grows with meshes and LODs, and the cluster shading path could not be shared.
+- Uniform buffers for the tables: WebGL2 guarantees 16 KB per binding, 256 instances.
+- Transform feedback for particles: wgpu does not expose it.
+- A second wasm module with only WebGL2: saves WebGPU users the download below, but both builds have to be published and picked before loading.
+
+Consequences: UI panels are not drawn on WebGL2 and `panels()` returns an empty list; their painter needs a replacement without compute. The overlay shader still reads depth with `textureLoad` and has to follow the depth rule then. The dt-web module grows from 9.2 to 13.3 MB (2.4 to 3.6 MB gzipped) for every browser. On the development machine (Apple M1 Pro, Chrome, camera orbiting, so the CPU culls every frame) the median frame at 1920x1080 is 8.3 ms at 20 000 parts and 8.7 ms at 100 000, the same as WebGPU within 0.2 ms. At 3840x2160 it is 30 and 34 ms, against 24 and 28 ms with WebGPU. The cull takes about 1 ms of CPU time a frame at 20 000 parts and 4 ms at 100 000. GL maps clip depth from [-1, 1], which loses most of the reverse-Z precision far away: by calculation a recovered distance is off by up to 5 mm at 100 m and 84 mm at 400 m, so surfaces closer together than that can flicker and picked positions carry the same error. `make webgl-check` compares the named views: at most 0.02% of pixels differ by more than 8 of 255 from WebGPU.
+
+```claim
+fun cull_processor(tier) -> processor
+fun scene_table(tier) -> storage
+decision D38
+  infer cull_processor(core, gpu)
+  infer cull_processor(webgl2, cpu)
+  infer scene_table(core, storage_buffer)
+  infer scene_table(webgl2, data_texture)
+  infer browser_fallback(webgl2)
+  infer cpu_particle_limit(16384)
+  forbid panel_painter(webgl2)
+  at crates/dt-renderer/src/table.rs "pub fn of(device: &wgpu::Device) -> Self"
+  at crates/dt-renderer/src/cull.rs "pub struct CpuCull"
+  at crates/dt-renderer/src/renderer.rs "fn shaders_translate_for_webgl2"
+  at crates/dt-sim/src/particles.rs "pub const MAX_CPU_PARTICLES: u32 = 16_384"
+  at crates/dt-viewer/src/gpu.rs "drawing with WebGL2"
+  at packages/web/src/element.ts "this.getAttribute(\"backend\")"
 ```

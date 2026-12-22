@@ -47,7 +47,7 @@ struct Quad {
 @group(0) @binding(0) var<uniform> quad: Quad;
 @group(0) @binding(1) var panel: texture_2d<f32>;
 @group(0) @binding(2) var lin: sampler;
-@group(0) @binding(3) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var scene_depth: texture_2d<f32>;
 // Half-resolution blurred frame with a mip chain; level L has texels of 2^(L + 1) target pixels.
 @group(0) @binding(4) var backdrop: texture_2d<f32>;
 // Per-panel R16Float signed distance field (in texture pixels) for custom silhouettes.
@@ -409,7 +409,7 @@ fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> {
     if (in.depth_z > 0.0) {
         let size = vec2<i32>(textureDimensions(scene_depth));
         let p = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), size - 1);
-        if (textureLoad(scene_depth, p, 0) > in.depth_z) {
+        if (textureLoad(scene_depth, p, 0).x > in.depth_z) {
             a *= quad.occluded_alpha;
         }
     }
