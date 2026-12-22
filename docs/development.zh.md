@@ -211,6 +211,7 @@ make particles-check      # 四个视角的计时帧，输出到 shots/particles
 
 ```sh
 make scan-viewer                          # 运行 runtime 和原生查看器，显示两个扫描
+make hall-viewer                          # 工厂旁以 1 亿个点扫描的厅
 make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转为源文件旁的 .dtscan
 ```
 
@@ -225,7 +226,9 @@ make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转�
 }]
 ```
 
-`pivot` 是落在 `at` 处的源坐标点；带地理坐标的扫描需要在其中部附近指定一个。`color` 可为 `rgb`、`intensity`、`height`、`class` 或 `solid`。原生查看器直接读取源格式；浏览器需要 `target/web/scans/` 下的 `.dtscan` 文件。
+`pivot` 是落在 `at` 处的源坐标点；带地理坐标的扫描需要在其中部附近指定一个。`color` 可为 `rgb`、`intensity`、`height`、`class` 或 `solid`。原生查看器直接读取源格式，并抽稀至 2,000 万个点；浏览器需要 `target/web/scans/` 下的 `.dtscan` 文件。
+
+`.dtscan` 文件可以大于内存：查看器只读取相机所需的部分（D8）。它每点占 23 字节；转换超过 1,200 万个点的点云时，运行期间每点还需 25 字节磁盘空间。托管该文件的 Web 服务器必须支持 HTTP 范围请求；`python3 -m http.server` 不支持。`make hall-viewer` 首先在生成的工厂中模拟激光扫描仪并转换其点云：耗时 2 分钟，在 `assets/scans/hall` 中占 2.5 GB；使用 `HALL_POINTS=10000000` 可减小。
 
 ## 训练得到的泼溅
 
@@ -277,6 +280,7 @@ make docs          # agentdoc：结构、语言镜像、声明、源码指针、
 make live-check    # 运行时、信号、原生查看器：点击、面板、叠加层（浏览器版 live-check-web）
 make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
 make scan-check    # 工厂中的扫描：遮挡、拾取点、粒子与预算（浏览器版 scan-check-web）
+make hall-check    # 1 亿个点的扫描：同上，另查加载时间与读取的文件比例（浏览器版 hall-check-web）
 make splat-check   # 训练得到的泼溅：像素与 CPU 渲染对照、拾取、粒子与预算（浏览器版 splat-check-web）
 make layers-check  # 脚本智能体发送的形状：像素与光线追踪对照、点击与回应、快照（浏览器版 layers-check-web）
 make styles-check  # 面板外观：颜色、对比度、抖动单元与预算（浏览器版 styles-check-web）

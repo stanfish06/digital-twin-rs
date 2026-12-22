@@ -148,12 +148,26 @@ SCAN_PICK ?= 735,512
 SCAN_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(SCAN_CAMERAS) --views $(SCAN_VIEWS) --frames 90 --probe 20 --connect $(STREAM) --pick $(SCAN_PICK)
 SCAN_ROOM := assets/scans/tls-smf/stage2_no_wall
 SCAN_SITE := assets/scans/pdal/stadium-utm
+# A hall scanned from 24 places, 100 million points by default, beside the factory: seen from inside,
+# across the border to the factory, from above, and at the end of a flight through it.
+HALL_POINTS ?= 100000000
+HALL_VIEWS ?= station,border,above,flight
+HALL_CAMERAS = --camera station:246,46,2,212,45,1.2 --camera border:198,52,3.5,160,46,0.5 --camera above:140,-35,45,255,55,0 --camera flight:150,40,6,190,45,3/215,46,2.5,245,46,1.5/270,50,2.5,300,52,1.5/320,66,3,290,90,1
+HALL_PICK ?= 800,600
+HALL_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(HALL_CAMERAS) --views $(HALL_VIEWS) --frames 600 --probe 20 --connect $(STREAM) --pick $(HALL_PICK)
+SCAN_HALL := assets/scans/hall/hall
+HALL := crates/dt-runtime/documents/scan-hall.json
 SCAN_CONVERT = $(CARGO) run -q --release -p dt-io --features convert --bin scan-convert --
 # Reads the clicked point of events.jsonl in shots/$(1) from the source file and checks the run.
 define scan_verdict
 	p=$$(sed -n 's/.*"point":\([0-9]*\).*/\1/p' shots/$(1)/events.jsonl | head -1); \
 	at=$$($(SCAN_CONVERT) $(SCAN_ROOM).e57 --point $$p); \
 	$(CHECK_SCAN) shots/$(1) --document $(SCAN) --views $(SCAN_VIEWS) --point "$$at"
+endef
+define hall_verdict
+	p=$$(sed -n 's/.*"point":\([0-9]*\).*/\1/p' shots/$(1)/events.jsonl | head -1); \
+	at=$$($(SCAN_CONVERT) $(SCAN_HALL).laz --point $$p); \
+	$(CHECK_SCAN) shots/$(1) --document $(HALL) --reference shots/hall-native --views $(HALL_VIEWS) --most-read 0.6 --contested 5 --point "$$at"
 endef
 # Trained splats (record D9): a seashell in the airflow, seen from afar, close and from right beside it,
 # and a second one that the floor cuts.
@@ -472,6 +486,51 @@ scan-check-web: scan-ready web-viewer ## scan-check with the viewer in Chromium 
 	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(SCAN_ARGS) --shots scan-web $(ARGS)"; \
 	wait $$ev; \
 	$(call scan_verdict,scan-web)
+
+# Large scans that load as the camera needs them (record D8).
+$(SCAN_HALL).laz:
+	$(CARGO) run --release -p dt-scenegen --features scan --bin scene-scan -- $@ --points $(HALL_POINTS) --parts $(VIEW_PARTS)
+
+$(SCAN_HALL).dtscan: $(SCAN_HALL).laz
+	$(SCAN_CONVERT) $<
+
+.PHONY: hall-ready
+hall-ready: $(SCAN_HALL).dtscan ## Make the large test scan with a simulated laser scanner in the generated factory: HALL_POINTS points (100 million: 2 minutes, 2.5 GB in assets/scans/hall, 5 GB more while it converts); delete the folder to make it anew
+
+.PHONY: hall-check
+hall-check: hall-ready ## A scan of 100 million points beside the factory: runtime with documents/scan-hall.json, native shots with a click and a flight; passes like scan-check, when no view loads for more than 3 s and at most 60% of the file is read (shots/hall-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/hall-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(HALL) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.scan.click --count 1 --seconds 120 > shots/hall-native/events.jsonl & ev=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(HALL_ARGS) --shots shots/hall-native $(ARGS); \
+	wait $$ev; \
+	$(call hall_verdict,hall-native)
+
+.PHONY: hall-check-web
+hall-check-web: hall-ready web-viewer $(if $(wildcard shots/hall-native/flight-probe.json),,hall-check) ## hall-check with the viewer in Chromium, which reads parts of the file over HTTP (shots/hall-web); compares pixels with the points that hall-check found in them and runs that first when it has not run
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/hall-web $(WEB)/scans/hall
+	@ln -f $(SCAN_HALL).dtscan $(WEB)/scans/hall/
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(HALL) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.scan.click --count 1 --seconds 240 > shots/hall-web/events.jsonl & ev=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(HALL_ARGS) --shots hall-web $(ARGS)"; \
+	wait $$ev; \
+	$(call hall_verdict,hall-web)
+
+.PHONY: hall-viewer
+hall-viewer: hall-ready ## Interactive viewer with the scan of 100 million points: starts runtime and native viewer (fly in with the right mouse button and the wheel)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(HALL) & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(HALL_CAMERAS) --view station --connect $(STREAM) $(ARGS)
 
 .PHONY: scan-viewer
 scan-viewer: scan-ready ## Interactive viewer with the two scans: starts runtime and native viewer (click a scan point, hide the room with the panel button)

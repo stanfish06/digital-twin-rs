@@ -211,6 +211,7 @@ make particles-check      # four views with timed frames to shots/particles-nati
 
 ```sh
 make scan-viewer                          # runtime and native viewer with the two scans
+make hall-viewer                          # a hall scanned with 100 million points, beside the factory
 make scan-convert SRC=path/to/cloud.e57   # .e57, .las, .laz or .ply to .dtscan, beside the source
 ```
 
@@ -225,7 +226,9 @@ To show your own scan, put the file under `assets/scans/` (or pass the viewer `-
 }]
 ```
 
-`pivot` is the source point that lands on `at`; a georeferenced scan needs one near its middle. `color` is `rgb`, `intensity`, `height`, `class` or `solid`. The native viewer reads the source formats directly; the browser needs the `.dtscan` file under `target/web/scans/`.
+`pivot` is the source point that lands on `at`; a georeferenced scan needs one near its middle. `color` is `rgb`, `intensity`, `height`, `class` or `solid`. The native viewer reads the source formats directly, thinned to 20M points; the browser needs the `.dtscan` file under `target/web/scans/`.
+
+A `.dtscan` file can be larger than memory: the viewer reads the parts that the camera needs (D8). It takes 23 bytes a point, and converting a cloud of over 12M points takes 25 bytes a point more on disk for as long as it runs. A web server that hosts it has to answer HTTP range requests; `python3 -m http.server` does not. `make hall-viewer` first simulates a laser scanner in the generated factory and converts its cloud: 2 minutes, 2.5 GB in `assets/scans/hall`, or less with `HALL_POINTS=10000000`.
 
 ## Trained splats
 
@@ -277,6 +280,7 @@ make docs          # agentdoc: structure, mirrors, claims, code pointers, route 
 make live-check    # runtime, signals, native viewer: click, panels, overlays (live-check-web in Chromium)
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
 make scan-check    # scans in the factory: occlusion, picked point, particles, budgets (scan-check-web in Chromium)
+make hall-check    # a scan of 100 million points: the same, load times and share of the file read (hall-check-web in Chromium)
 make splat-check   # trained splats: pixels against a CPU rendering, picks, particles, budgets (splat-check-web in Chromium)
 make layers-check  # shapes from a scripted agent: pixels against a ray tracer, click and answer, snapshot (layers-check-web in Chromium)
 make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
