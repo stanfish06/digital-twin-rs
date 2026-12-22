@@ -1,0 +1,27 @@
+[package]
+name = "dt-io"
+description = "Asset readers: point clouds (LAS, LAZ, E57, PLY) fitted with oriented disks, and the packed scan file"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "scan-convert"
+path = "src/main.rs"
+required-features = ["convert"]
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { workspace = true, optional = true }
+e57 = { version = "0.11.15", optional = true }
+las = { version = "0.11.3", features = ["laz-parallel"], optional = true }
+rayon = { version = "1.12", optional = true }
+
+[features]
+# Source readers and disk fitting (native). Without it the crate reads packed scan files only.
+convert = ["dep:clap", "dep:e57", "dep:las", "dep:rayon"]
