@@ -2935,6 +2935,7 @@ dependencies = [
  "glam 0.33.12",
  "log",
  "meshopt",
+ "pollster",
  "serde",
  "serde_json",
  "wgpu",

@@ -212,24 +212,6 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32>
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-// Scene color that `pbr_neutral` in post.wgsl maps to `c`. Scan colors are photos of a lit scene:
-// they show as captured, whatever the exposure.
-fn undo_pbr_neutral(c_in: vec3<f32>) -> vec3<f32> {
-    let start = 0.8 - 0.04;
-    let desat = 0.15;
-    let d = 1.0 - start;
-    // White lies at infinity; stay below it.
-    var c = min(c_in, vec3<f32>(0.985));
-    let peak_out = max(c.r, max(c.g, c.b));
-    if (peak_out >= start) {
-        let peak = d * d / (1.0 - peak_out) - d + start;
-        let g = 1.0 - 1.0 / (desat * (peak - peak_out) + 1.0);
-        c = max((c - peak_out * g) / (1.0 - g), vec3<f32>(0.0)) * peak / peak_out;
-    }
-    let x = min(c.r, min(c.g, c.b));
-    return c + select(0.04, 0.4 * sqrt(x) - x, x < 0.04);
-}
-
 @fragment
 fn fs_resolve(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(frag.xy);
