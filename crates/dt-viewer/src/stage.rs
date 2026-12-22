@@ -2,6 +2,7 @@
 //! browser embedding (`dt-web`) drive the same `Stage` with pointer, wheel and key input and call
 //! `render` on the surface texture of each frame.
 
+use crate::scan::{ScanFolder, ScanManager};
 use crate::sim::SimManager;
 use crate::twin::Twin;
 use anyhow::{Context, Result};
@@ -242,6 +243,7 @@ pub struct Stage {
     pub ui: dt_ui::Ui,
     pub twin: Twin,
     pub sims: SimManager,
+    pub scans: ScanManager,
     pub orbit: Orbit,
     pub lighting: Lighting,
     pub views: Vec<View>,
@@ -306,6 +308,7 @@ impl Stage {
             ui,
             twin,
             sims,
+            scans: ScanManager::new(ScanFolder::None),
             orbit,
             lighting,
             views,
@@ -321,6 +324,12 @@ impl Stage {
             animating: false,
             dirty: true,
         })
+    }
+
+    /// Sets where the document's scans are loaded from.
+    pub fn set_scan_folder(&mut self, folder: ScanFolder) {
+        self.scans = ScanManager::new(folder);
+        self.dirty = true;
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
@@ -474,6 +483,7 @@ impl Stage {
             || self.animating
             || !self.twin.world.document.scene.is_empty()
             || self.twin.animating()
+            || self.scans.loading()
             || self.sims.has_active()
             || !self.twin.world.document.sim.is_empty()
     }
@@ -504,6 +514,8 @@ impl Stage {
         } else if self.hover_moved
             && self.drag.is_none()
             && !over_panel
+            // A click that the renderer has to repeat goes first.
+            && !(self.awaiting_pick && self.picking_click)
             && let Some((x, y)) = self.cursor
             && self.renderer.request_pick(&self.queue, x as u32, y as u32)
         {
@@ -523,7 +535,8 @@ impl Stage {
         let time = self.clock.elapsed().as_secs_f32();
         self.renderer.settings.time = time;
         twin.sync_scene(&mut self.renderer, &self.device, &self.queue, time);
-        self.sims.sync(&self.device, twin);
+        self.scans.sync(&self.device, &mut self.renderer, twin);
+        self.sims.sync(&self.device, twin, &self.scans);
         self.renderer.prepare(&self.queue, &cam, &self.lighting);
         self.ui.place(self.renderer.view_proj(), cam.eye, self.renderer.size());
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -544,6 +557,11 @@ impl Stage {
         if let Some(p) = self.renderer.take_pick() {
             self.awaiting_pick = false;
             self.twin.on_pick(p, self.picking_click);
+            if self.picking_click
+                && let Some(data) = p.scan.and_then(|h| self.scans.describe(&h))
+            {
+                self.twin.on_scan_click(data);
+            }
         }
     }
 }

@@ -988,4 +988,7 @@ decision D38
   at crates/dt-io/src/fit.rs "fn frame"
   at crates/dt-renderer/src/scan.rs "fn keep"
   at crates/dt-renderer/src/shaders/scan.wgsl "fn undo_pbr_neutral"
+  at crates/dt-data/src/scan.rs "pub fn placement"
+  at crates/dt-sim/src/obstacle.rs "pub fn occupied_cells"
+  at crates/dt-viewer/src/scan.rs "fn check_name"
 ```

@@ -18,7 +18,7 @@ use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings};
 use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
-use dt_viewer::{Button, Meta, SimManager, Sky, Stage, Twin, overlays, request_device};
+use dt_viewer::{Button, Meta, ScanFolder, ScanManager, SimManager, Sky, Stage, Twin, overlays, request_device};
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -80,10 +80,21 @@ struct Args {
     /// 0 lit, 1 albedo, 2 normal, 3 roughness, 4 AO, 5 sun shadow.
     #[arg(long, default_value_t = 0)]
     debug: u32,
+    /// Folder of the point clouds that a document's `scans` name (LAS, LAZ, E57, PLY or .dtscan).
+    /// The browser build loads .dtscan files from ../scans/ instead.
+    #[arg(long, default_value = "assets/scans")]
+    scans: String,
+    /// Adds a named view: NAME:ex,ey,ez,tx,ty,tz (eye and target in meters). Repeatable.
+    #[arg(long)]
+    camera: Vec<String>,
+    /// With --shots and scans: check a grid of N x N pixels per view against a CPU search over
+    /// every scan point and write DIR/<view>-probe.json.
+    #[arg(long, default_value_t = 0)]
+    probe: u32,
     /// Runtime stream to join, e.g. ws://127.0.0.1:8320/v1/stream.
     #[arg(long)]
     connect: Option<String>,
-    /// With --shots: click pixel X,Y in the first view, then also write <view>-picked.png and
+    /// With --shots: click pixel X,Y in the first view (a panel button, a part or a scan), then also write <view>-picked.png and
     /// <view>-moved.png (the camera turned 25 degrees) with their UI trees.
     #[arg(long)]
     pick: Option<String>,
@@ -105,6 +116,34 @@ struct Args {
 impl Args {
     fn scene_file(&self) -> String {
         format!("viewer-{}-s{}-v{}.bin", self.parts, self.seed, self.variety)
+    }
+
+    fn scan_folder(&self) -> ScanFolder {
+        #[cfg(not(target_arch = "wasm32"))]
+        return ScanFolder::Dir(self.scans.clone().into());
+        #[cfg(target_arch = "wasm32")]
+        ScanFolder::Url("../scans".into())
+    }
+
+    /// `views` with the --camera ones added.
+    fn add_views(&self, views: &mut Vec<View>) -> Result<()> {
+        for c in &self.camera {
+            let (name, numbers) = c.split_once(':').context("--camera takes NAME:ex,ey,ez,tx,ty,tz")?;
+            let n = numbers
+                .split(',')
+                .map(|v| v.trim().parse::<f32>())
+                .collect::<Result<Vec<_>, _>>()
+                .with_context(|| format!("--camera {c:?}"))?;
+            let [ex, ey, ez, tx, ty, tz] = n[..] else {
+                anyhow::bail!("--camera {c:?} needs six numbers");
+            };
+            views.push(View {
+                name: name.into(),
+                keys: vec![([ex, ey, ez], [tx, ty, tz])],
+                fov_y_deg: 60.0,
+            });
+        }
+        Ok(())
     }
 
     fn sky(&self) -> Sky {
@@ -215,6 +254,94 @@ async fn map_read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<()> {
     }
 }
 
+/// Renders frames of `cam` into `view` until the pick at (x, y) lands.
+#[allow(clippy::too_many_arguments)]
+async fn pick_pixel(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    cam: &Camera,
+    light: &Lighting,
+    view: &wgpu::TextureView,
+    (x, y): (u32, u32),
+) -> Result<dt_renderer::Pick> {
+    renderer.prepare(queue, cam, light);
+    renderer.request_pick(queue, x, y);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.encode(&mut enc, view);
+    queue.submit([enc.finish()]);
+    renderer.after_submit();
+    loop {
+        #[cfg(not(target_arch = "wasm32"))]
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        if let Some(p) = renderer.take_pick() {
+            return Ok(p);
+        }
+        sleep_ms(1).await;
+    }
+}
+
+/// For an n x n grid of pixels: what the renderer shows (part or scan, and how far), what it shows
+/// without the scans, and the nearest scan point in the pixel found on the CPU.
+#[allow(clippy::too_many_arguments)]
+async fn probe_scans(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    scans: &mut ScanManager,
+    cam: &Camera,
+    light: &Lighting,
+    view: &wgpu::TextureView,
+    shot: &[u8],
+    n: u32,
+) -> Result<serde_json::Value> {
+    let (w, h) = renderer.size();
+    let pixels: Vec<(u32, u32)> = (0..n * n)
+        .map(|i| ((i % n * 2 + 1) * w / (2 * n), (i / n * 2 + 1) * h / (2 * n)))
+        .collect();
+    let mut shown = Vec::with_capacity(pixels.len());
+    for p in &pixels {
+        shown.push(pick_pixel(device, queue, renderer, cam, light, view, *p).await?);
+    }
+    let points = scans.nearest(renderer.view_proj(), cam.eye, (w, h), &pixels);
+    scans.show(device, renderer, false);
+    let mut parts = Vec::with_capacity(pixels.len());
+    for p in &pixels {
+        parts.push(pick_pixel(device, queue, renderer, cam, light, view, *p).await?);
+    }
+    scans.show(device, renderer, true);
+    renderer.prepare(queue, cam, light);
+    Ok(pixels
+        .iter()
+        .zip(shown)
+        .zip(parts)
+        .zip(points)
+        .map(|(((pixel, s), p), point)| {
+            let far = |v: glam::Vec3| v.distance(cam.eye);
+            let named = s.scan.and_then(|h| scans.describe(&h));
+            let at = |d: &serde_json::Value| -> Option<glam::Vec3> {
+                Some(glam::Vec3::from_array(
+                    serde_json::from_value(d["position"].clone()).ok()?,
+                ))
+            };
+            let texel = 4 * (pixel.1 * w + pixel.0) as usize;
+            serde_json::json!({
+                "pixel": [pixel.0, pixel.1],
+                "shown": if s.scan.is_some() { "scan" } else if s.hit.is_some() { "part" } else { "none" },
+                "distance": s.scan.map(|h| far(h.position)).or(s.hit.map(|h| far(h.position))),
+                // The point the renderer names: how far it lies from the surface in the pixel, its
+                // color in the file, and the color of the pixel in the shot.
+                "point_off": s.scan.zip(named.as_ref().and_then(at)).map(|(h, p)| p.distance(h.position)),
+                "scan": named.as_ref().map(|d| d["scan"].clone()),
+                "rgb": named.as_ref().and_then(|d| d.get("rgb").cloned()),
+                "pixel_rgb": &shot[texel..texel + 3],
+                "part_distance": p.hit.map(|h| far(h.position)),
+                "nearest_point": point,
+            })
+        })
+        .collect())
+}
+
 /// Renders each view offscreen and returns (view name, PNG bytes).
 #[allow(clippy::too_many_arguments)]
 async fn render_shots(
@@ -257,8 +384,19 @@ async fn render_shots(
     let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
     let mut ui = dt_ui::Ui::new(device).map_err(anyhow::Error::msg)?;
     ui.set_scale(args.scale);
+    let mut scans = ScanManager::new(args.scan_folder());
+    scans.sync(device, &mut renderer, twin);
+    let load = web_time::Instant::now();
+    while scans.loading() {
+        anyhow::ensure!(load.elapsed().as_secs() < 120, "scans did not load in 2 minutes");
+        sleep_ms(20).await;
+        scans.sync(device, &mut renderer, twin);
+    }
+    if !scans.is_empty() {
+        log::info!("scans ready after {:.1} s", load.elapsed().as_secs_f32());
+    }
     let mut sims = SimManager::new(scene);
-    sims.sync(device, twin);
+    sims.sync(device, twin, &scans);
     if args.frames == 0 && !sims.is_empty() {
         sims.warm_steps(device, queue, &mut renderer, twin, 90);
     }
@@ -321,22 +459,20 @@ async fn render_shots(
             fov_y_deg: v.fov_y_deg,
         };
         if picked && let Some((x, y)) = pick_at {
-            renderer.prepare(queue, &cam, light);
-            renderer.request_pick(queue, x, y);
-            let mut enc = device.create_command_encoder(&Default::default());
-            renderer.encode(&mut enc, &view);
-            queue.submit([enc.finish()]);
-            renderer.after_submit();
-            let pick = loop {
-                #[cfg(not(target_arch = "wasm32"))]
-                device.poll(wgpu::PollType::wait_indefinitely())?;
-                if let Some(p) = renderer.take_pick() {
-                    break p;
+            // Panels take the click before the scene, as in `Stage::pointer_up`.
+            if let Some(hit) = ui.hit(x as f32, y as f32) {
+                log::info!("click at ({x}, {y}): panel {}, button {:?}", hit.key, hit.button);
+                if let Some(path) = hit.button {
+                    twin.press(&hit.key, &path);
                 }
-                sleep_ms(5).await;
-            };
-            log::info!("pick at ({x}, {y}): {:?}", pick.hit);
-            twin.on_pick(pick, true);
+            } else {
+                let pick = pick_pixel(device, queue, &mut renderer, &cam, light, &view, (x, y)).await?;
+                log::info!("pick at ({x}, {y}): {:?} {:?}", pick.hit, pick.scan);
+                twin.on_pick(pick, true);
+                if let Some(data) = pick.scan.and_then(|h| scans.describe(&h)) {
+                    twin.on_scan_click(data);
+                }
+            }
         }
         // Timed frames: data keeps arriving, springs move, panels repaint.
         let mut timing: Vec<(f64, f64)> = Vec::new();
@@ -356,7 +492,8 @@ async fn render_shots(
             let time = clock.elapsed().as_secs_f32();
             renderer.settings.time = time;
             twin.sync_scene(&mut renderer, device, queue, time);
-            sims.sync(device, twin);
+            scans.sync(device, &mut renderer, twin);
+            sims.sync(device, twin, &scans);
             renderer.prepare(queue, &cam, light);
             ui.place(renderer.view_proj(), cam.eye, (w, h));
             let mut enc = device.create_command_encoder(&Default::default());
@@ -394,7 +531,8 @@ async fn render_shots(
         let time = clock.elapsed().as_secs_f32();
         renderer.settings.time = time;
         twin.sync_scene(&mut renderer, device, queue, time);
-        sims.sync(device, twin);
+        scans.sync(device, &mut renderer, twin);
+        sims.sync(device, twin, &scans);
         renderer.prepare(queue, &cam, light);
         ui.place(renderer.view_proj(), cam.eye, (w, h));
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -470,6 +608,17 @@ async fn render_shots(
                 serde_json::to_vec_pretty(&sims.build_report(&sim_samples))?,
             ));
         }
+        if !scans.is_empty() {
+            out.push((
+                format!("{name}-scan.json"),
+                serde_json::to_vec_pretty(&scans.report(&renderer))?,
+            ));
+            if args.probe > 0 {
+                let n = args.probe;
+                let probe = probe_scans(device, queue, &mut renderer, &mut scans, &cam, light, &view, &rgba, n).await?;
+                out.push((format!("{name}-probe.json"), serde_json::to_vec(&probe)?));
+            }
+        }
         out.push((format!("{name}.png"), png_bytes));
     }
     // Let the socket send the events before the caller exits.
@@ -507,6 +656,7 @@ async fn init_gpu(
     window: Arc<Window>,
     display: OwnedDisplayHandle,
     parts: (RenderScene, EnvImage, Lighting, Meta, Twin, String),
+    scans: ScanFolder,
     size: (u32, u32),
 ) -> Result<Gpu> {
     let (scene, env, lighting, meta, twin, start) = parts;
@@ -540,7 +690,7 @@ async fn init_gpu(
         present_mode: wgpu::PresentMode::AutoVsync,
     };
     surface.configure(&device, &config);
-    let stage = Stage::new(
+    let mut stage = Stage::new(
         device,
         queue,
         &scene,
@@ -552,6 +702,7 @@ async fn init_gpu(
         view_format,
         size,
     )?;
+    stage.set_scan_folder(scans);
     Ok(Gpu { surface, config, stage })
 }
 
@@ -656,7 +807,13 @@ impl ApplicationHandler for App {
         } else {
             (self.args.width, self.args.height)
         };
-        let init = init_gpu(window.clone(), event_loop.owned_display_handle(), parts, size);
+        let init = init_gpu(
+            window.clone(),
+            event_loop.owned_display_handle(),
+            parts,
+            self.args.scan_folder(),
+            size,
+        );
         #[cfg(not(target_arch = "wasm32"))]
         match pollster::block_on(init) {
             Ok(gpu) => {
@@ -757,7 +914,7 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
     let args = Args::parse();
-    let (scene, meta) = build_scene(&args);
+    let (scene, mut meta) = build_scene(&args);
     if let Some(dir) = &args.export_scene {
         let path = std::path::Path::new(dir).join(args.scene_file());
         std::fs::create_dir_all(dir)?;
@@ -765,6 +922,7 @@ fn main() -> Result<()> {
         println!("scene: {}", path.display());
         return Ok(());
     }
+    args.add_views(&mut meta.views)?;
     let hdr = match &args.hdr {
         Some(p) => Some(std::fs::read(p).with_context(|| format!("reading {p}"))?),
         None => None,
@@ -804,7 +962,8 @@ fn main() {
             let url = format!("../scenes/{}", args.scene_file());
             let bytes = g1_common::web::fetch_bytes(&url).await.map_err(anyhow::Error::msg)?;
             let (meta, scene) = RenderScene::from_bytes(&bytes).with_context(|| format!("parsing {url}"))?;
-            let meta = parse_meta(&meta)?;
+            let mut meta = parse_meta(&meta)?;
+            args.add_views(&mut meta.views)?;
             let hdr = match &args.hdr {
                 Some(name) => Some(
                     g1_common::web::fetch_bytes(&format!("../env/{name}"))

@@ -3009,6 +3009,7 @@ dependencies = [
  "clap",
  "dt-api",
  "dt-data",
+ "dt-io",
  "dt-renderer",
  "dt-scenegen",
  "dt-sim",

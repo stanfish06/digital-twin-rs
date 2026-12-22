@@ -205,6 +205,28 @@ make particles-viewer     # 运行 runtime、signal-gen --mode particles 和原�
 make particles-check      # 四个视角的计时帧，输出到 shots/particles-native
 ```
 
+## 点云
+
+`documents/scan.json` 将一个激光扫描的房间和一个激光雷达体育场放入工厂（D38）。`make scan-viewer` 首次运行时下载并转换它们（77 MB）。
+
+```sh
+make scan-viewer                          # 运行 runtime 和原生查看器，显示两个扫描
+make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转为源文件旁的 .dtscan
+```
+
+若要显示自己的扫描，将文件放在 `assets/scans/` 下（或向查看器传入 `--scans DIR`），并在文档中指定：
+
+```json
+"scans": [{
+  "id": "hall", "source": "hall/ground-floor.dtscan",
+  "at": [102.0, 68.5, 0.0], "pivot": [1.8, 0.25, -1.0], "yaw": 90.0,
+  "color": "rgb", "obstacle": true,
+  "visible": { "signal": "local/scan/hidden", "scale": -1.0, "offset": 1.0 }
+}]
+```
+
+`pivot` 是落在 `at` 处的源坐标点；带地理坐标的扫描需要在其中部附近指定一个。`color` 可为 `rgb`、`intensity`、`height`、`class` 或 `solid`。原生查看器直接读取源格式；浏览器需要 `target/web/scans/` 下的 `.dtscan` 文件。
+
 ## Web 嵌入
 
 `packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。
@@ -223,6 +245,7 @@ make check         # rustfmt、clippy、oxfmt、oxlint、单元测试；每次�
 make docs          # agentdoc：结构、语言镜像、声明、源码指针、阅读预算
 make live-check    # 运行时、信号、原生查看器：点击、面板、叠加层（浏览器版 live-check-web）
 make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
+make scan-check    # 工厂中的扫描：遮挡、拾取点、粒子与预算（浏览器版 scan-check-web）
 make styles-check  # 面板外观：颜色、对比度、抖动单元与预算（浏览器版 styles-check-web）
 make styles-page   # 重新渲染 docs/design-panel-styles.html 的面板图像
 make embed-test    # 元素和 React 组件在 Chromium 中的 Playwright 测试

@@ -833,6 +833,21 @@ impl Twin {
         }
     }
 
+    /// Sends `dt.scan.click` and writes the clicked point to `scan/<id>/pick/{x,y,z}` (its
+    /// coordinates in the source file) and `scan/<id>/pick/point`, for panels to show.
+    pub fn on_scan_click(&mut self, data: serde_json::Value) {
+        if let (Some(id), Some(p)) = (data["scan"].as_str(), data["source_position"].as_array()) {
+            let mut signals: Vec<(String, f64)> = ["x", "y", "z"]
+                .iter()
+                .zip(p)
+                .filter_map(|(axis, v)| Some((format!("scan/{id}/pick/{axis}"), v.as_f64()?)))
+                .collect();
+            signals.extend(data["point"].as_f64().map(|v| (format!("scan/{id}/pick/point"), v)));
+            self.write(signals.iter().map(|(k, v)| (k.as_str(), *v)), crate::sim::unix_now_ns());
+        }
+        self.bus.emit("dt.scan.click", data);
+    }
+
     /// A click on a panel button at node `path` of panel `key`.
     pub fn press(&mut self, key: &str, path: &[usize]) {
         let w = &self.world;

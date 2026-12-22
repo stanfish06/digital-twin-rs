@@ -8,12 +8,14 @@ mod materials;
 #[cfg(not(target_arch = "wasm32"))]
 mod prepare;
 pub mod present;
+pub mod scan;
 pub mod sim;
 pub mod stage;
 pub mod twin;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use prepare::prepare;
+pub use scan::{ScanFolder, ScanManager};
 pub use sim::SimManager;
 pub use stage::{Button, Meta, Orbit, Sky, Stage, environment, overlays, parse_meta, request_device};
 pub use twin::Twin;

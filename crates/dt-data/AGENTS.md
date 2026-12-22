@@ -8,15 +8,16 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/binding.rs`: `Binding` (the scene-file JSON form), `Selector`, `Mapping` (thresholds, scale), `Target` (color, highlight, visible, outline), `map_color`, and `Bindings` (resolved per signal, applied to dirty signals).
 - `src/state.rs`: `InstanceState` and `InstanceStates` with the written range for upload.
 - `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `Bus` (event queue with hooks, D23), `rfc3339`.
-- `src/motion.rs`: `MotionSpec` (the document's `motions` entries: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31. A `pose` step reads seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` (`POSE_FIELDS`) and replaces the transform once all seven have values.
-- `src/sim.rs`: `SimSpec`, `ParamValue` (constant or signal binding), `SimParamsSpec`, `EmitterSpec`, `ProbeSpec`, `ParticleStyleSpec` (the document's `sim` entries, which `dt-viewer`'s `SimManager` runs).
-- `src/physics.rs`: `PhysicsSpec` (the document's `physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
-- `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (the document's `groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).
-- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, theme, groups, physics; `all_motions` adds the physics pose motions), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26), `PanelStyle` with `shape: Option<ShapeSpec>`, `Preset`, `DitherSpec`, `DeviceSpec`, `ramp` and `layered`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
+- `src/motion.rs`: `MotionSpec` (`motions`: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms, parents first), D31. A `pose` step reads seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` (`POSE_FIELDS`) and replaces the transform once all seven have values.
+- `src/sim.rs`: `SimSpec` and its parts (`sim`), `ParamValue` (constant or signal binding).
+- `src/scan.rs`: `ScanSpec`.
+- `src/physics.rs`: `PhysicsSpec` (`physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
+- `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (`groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).
+- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, scans, theme, groups, physics; `all_motions` adds the physics pose motions), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26), `PanelStyle` with `shape: Option<ShapeSpec>`, `Preset`, `DitherSpec`, `DeviceSpec`, `ramp` and `layered`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
 
 ## Rules
 
-- `crates/dt-data/Cargo.toml` depends only on math, serialization and time crates. No dependency on the renderer, UI or simulation crates. The viewer converts `InstanceState` to `dt_renderer::InstanceStyle`; the flag bits match.
+- `crates/dt-data/Cargo.toml` depends only on math, serialization and time crates, never on the renderer, UI or simulation. The viewer converts `InstanceState` to `dt_renderer::InstanceStyle`; the flag bits match.
 - Builds for wasm32: no threads, no I/O, no tokio.
 - Binding templates: `{n}` is the part's position among the selected parts, `{part}` its PartId. Bindings never write signals (D16).
 - Values are f64 for now; booleans are 0 and 1.
