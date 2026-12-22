@@ -242,6 +242,22 @@ make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转�
 
 支持的格式为训练程序写出的 `.ply`、`.spz`，以及带 `KHR_gaussian_splatting` 的 `.glb`（不支持压缩扩展）。SPZ 和 glTF 使用 `"up": "y"`；训练程序写出的 PLY 文件大多需要 `"-y"` 才能直立。`scale` 为文件中每单位对应的米数，仅凭照片无法得到。
 
+## 实时图层
+
+程序（例如 AI 智能体）向运行时发送形状，即可在运行中的孪生里绘图（D41）。`make layers-viewer` 展示一个脚本智能体：点击形状后它会作出回应。在它或 `make runtime` 运行时，可发送自己的形状：
+
+```sh
+curl -X PUT http://127.0.0.1:8320/v1/layers/plan -H 'content-type: application/json' -d '{ "shapes": [
+  { "id": "zone", "form": { "box": { "size": [2, 2, 1.5] } }, "at": [102.5, 71, 0.8], "color": "#FF453A", "opacity": 0.2 },
+  { "id": "route", "form": { "tube": { "points": [[0, 0, 0], [2, 1, 0], [4, 0, 0]], "radius": 0.05, "smooth": true, "arrow": true } },
+    "at": [100, 71, 0.3], "color": "#0072BD" }
+] }'
+curl http://127.0.0.1:8320/v1/layers:schema        # 全部形式和字段，可用作智能体的工具定义
+curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
+```
+
+使用 `PATCH` 和 `{ "set": [...], "remove": ["zone"] }` 修改单个形状。对于运动，通过 `/v1/stream` 发送 `{ "type": "layer", "change": { "layer": "plan", "set": [...] } }`，`dt.layer.click` 事件也从该连接到达。颜色可跟随信号：`"values": { "of": [{ "signal": "line/temp" }], "range": [20, 90] }`。
+
 ## Web 嵌入
 
 `packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。
@@ -262,6 +278,7 @@ make live-check    # 运行时、信号、原生查看器：点击、面板、�
 make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
 make scan-check    # 工厂中的扫描：遮挡、拾取点、粒子与预算（浏览器版 scan-check-web）
 make splat-check   # 训练得到的泼溅：像素与 CPU 渲染对照、拾取、粒子与预算（浏览器版 splat-check-web）
+make layers-check  # 脚本智能体发送的形状：像素与光线追踪对照、点击与回应、快照（浏览器版 layers-check-web）
 make styles-check  # 面板外观：颜色、对比度、抖动单元与预算（浏览器版 styles-check-web）
 make styles-page   # 重新渲染 docs/design-panel-styles.html 的面板图像
 make embed-test    # 元素和 React 组件在 Chromium 中的 Playwright 测试

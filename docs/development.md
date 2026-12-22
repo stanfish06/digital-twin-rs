@@ -242,6 +242,22 @@ A document names splat files under `splats`. The browser and the native viewer b
 
 The formats are `.ply` as trainers write it, `.spz`, and `.glb` with `KHR_gaussian_splatting` (no compressed extensions). SPZ and glTF have `"up": "y"`; PLY files from trainers mostly stand upright with `"-y"`. `scale` is meters per file unit, which photos alone do not give.
 
+## Live layers
+
+A program, such as an AI agent, draws in a running twin by sending shapes to the runtime (D41). `make layers-viewer` shows a scripted agent at work: click a shape and it answers. With that or `make runtime` running, send your own:
+
+```sh
+curl -X PUT http://127.0.0.1:8320/v1/layers/plan -H 'content-type: application/json' -d '{ "shapes": [
+  { "id": "zone", "form": { "box": { "size": [2, 2, 1.5] } }, "at": [102.5, 71, 0.8], "color": "#FF453A", "opacity": 0.2 },
+  { "id": "route", "form": { "tube": { "points": [[0, 0, 0], [2, 1, 0], [4, 0, 0]], "radius": 0.05, "smooth": true, "arrow": true } },
+    "at": [100, 71, 0.3], "color": "#0072BD" }
+] }'
+curl http://127.0.0.1:8320/v1/layers:schema        # every form and field, for an agent's tool definition
+curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
+```
+
+`PATCH` with `{ "set": [...], "remove": ["zone"] }` changes single shapes. For motion, send `{ "type": "layer", "change": { "layer": "plan", "set": [...] } }` over `/v1/stream`, where `dt.layer.click` events arrive too. A color can follow signals: `"values": { "of": [{ "signal": "line/temp" }], "range": [20, 90] }`.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.
@@ -262,6 +278,7 @@ make live-check    # runtime, signals, native viewer: click, panels, overlays (l
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
 make scan-check    # scans in the factory: occlusion, picked point, particles, budgets (scan-check-web in Chromium)
 make splat-check   # trained splats: pixels against a CPU rendering, picks, particles, budgets (splat-check-web in Chromium)
+make layers-check  # shapes from a scripted agent: pixels against a ray tracer, click and answer, snapshot (layers-check-web in Chromium)
 make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
 make styles-page   # render the panel images of docs/design-panel-styles.html again
 make embed-test    # Playwright tests of the element and React component in Chromium
