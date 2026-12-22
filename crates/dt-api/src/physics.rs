@@ -57,6 +57,8 @@ pub enum CommandError {
     UnknownBody(u64),
     /// The body is static or kinematic.
     NotDynamic(u64),
+    /// The body is out of the line (record D40).
+    Out(u64),
     /// The document has no physics entry, or it was refused.
     NotRunning(String),
 }
@@ -238,6 +240,11 @@ async fn send(hub: &Hub, command: Command) -> Result<StatusCode, ApiError> {
             format!("part {id} is not a physics body"),
         )),
         Err(CommandError::NotDynamic(id)) => Err(bad(format!("part {id} is not a dynamic body"))),
+        Err(CommandError::Out(id)) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "BODY_OUT",
+            format!("part {id} is out of the line: no source has put it in"),
+        )),
         Err(CommandError::NotRunning(m)) => Err(ApiError::new(StatusCode::CONFLICT, "PHYSICS_OFF", m)),
     }
 }

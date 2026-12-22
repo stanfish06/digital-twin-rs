@@ -39,6 +39,11 @@ pub struct MotionSelect {
     pub mesh: Option<String>,
     #[serde(default)]
     pub parts: Option<Vec<u64>>,
+    /// Glob on the key of a group of the scene the part is in, directly or through other groups or
+    /// the part it is mounted on, e.g. "line/0" or "line/*/press". Groups the document adds do not
+    /// count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// One step. Exactly one of `rotate` (with `angle` in degrees about `pivot`), `translate`
@@ -149,6 +154,8 @@ pub struct MotionPart<'a> {
     pub n: usize,
     /// Index of the parent part; parents come before their children.
     pub parent: Option<usize>,
+    /// Keys of the scene's groups it is in (`GroupKeys::of`).
+    pub groups: &'a [String],
 }
 
 #[derive(Clone, Debug)]
@@ -364,6 +371,7 @@ impl MotionSelect {
         self.family.as_deref().is_none_or(|f| f == p.family)
             && self.mesh.as_deref().is_none_or(|g| glob(g, p.mesh))
             && self.parts.as_ref().is_none_or(|ids| ids.contains(&p.part_id))
+            && (self.group.as_deref()).is_none_or(|g| p.groups.iter().any(|key| glob(g, key)))
     }
 }
 
@@ -557,6 +565,7 @@ mod tests {
                 mesh: "robot_base_300",
                 n: 0,
                 parent: None,
+                groups: &[],
             },
             MotionPart {
                 part_id: 1,
@@ -564,6 +573,7 @@ mod tests {
                 mesh: "robot_link_800_140",
                 n: 1,
                 parent: Some(0),
+                groups: &[],
             },
             MotionPart {
                 part_id: 2,
@@ -571,6 +581,7 @@ mod tests {
                 mesh: "bolt_m8x20",
                 n: 0,
                 parent: Some(1),
+                groups: &[],
             },
             MotionPart {
                 part_id: 3,
@@ -578,6 +589,7 @@ mod tests {
                 mesh: "roller_d60x780",
                 n: 0,
                 parent: None,
+                groups: &[],
             },
         ]
     }

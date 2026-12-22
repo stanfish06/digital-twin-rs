@@ -432,7 +432,7 @@ const flat = await massNow(small);
 check(Math.abs(flat / mass - 1) < 0.001, "the flat crate has its mass", [flat, mass]);
 // The belt takes it on and brings the large one, whose first limit is higher.
 await bring(large, ram.rest[0]);
-const gone = ((await pose(small, "x")) ?? 0) - ram.rest[0];
+const gone = ((await pose(small, "x")) ?? 0) - ((await pose(large, "x")) ?? 0);
 const apart = small.rest[3] - large.rest[3];
 check(Math.abs(gone - apart) < 0.1, "the belt carries the flat crate on", [gone, apart]);
 await squeeze(large, PRESS[1], "crate_600_p450", 0.45, [crushed(large, 1, "crate_600_p450")], "10-press-large");

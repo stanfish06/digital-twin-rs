@@ -1,0 +1,432 @@
+{
+  "bindings": [],
+  "panels": [
+    {
+      "id": "infeed",
+      "title": "Infeed",
+      "rows": [
+        {
+          "label": "Crates in",
+          "signal": "physics/{part}/count",
+          "digits": 0
+        },
+        {
+          "label": "One every",
+          "signal": "infeed/every",
+          "unit": "s",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "Stop",
+              "do": [
+                {
+                  "set": {
+                    "signal": "infeed/on",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "8 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "infeed/every",
+                    "value": 8
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "infeed/on",
+                    "value": 1
+                  }
+                }
+              ]
+            },
+            {
+              "button": "15 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "infeed/every",
+                    "value": 15
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "infeed/on",
+                    "value": 1
+                  }
+                }
+              ]
+            },
+            {
+              "button": "30 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "infeed/every",
+                    "value": 30
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "infeed/on",
+                    "value": 1
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    },
+    {
+      "id": "outfeed",
+      "title": "Outfeed",
+      "rows": [
+        {
+          "label": "Crates out",
+          "signal": "physics/{part}/count",
+          "digits": 0
+        }
+      ]
+    },
+    {
+      "id": "belt",
+      "title": "Conveyor",
+      "rows": [
+        {
+          "label": "Speed",
+          "signal": "belt/speed",
+          "unit": "m/s",
+          "digits": 2
+        },
+        {
+          "row": [
+            {
+              "button": "Stop",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "0.25 m/s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0.25
+                  }
+                }
+              ]
+            },
+            {
+              "button": "0.5 m/s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0.5
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    },
+    {
+      "id": "press",
+      "title": "Press {n}",
+      "rows": [
+        {
+          "label": "Force",
+          "signal": "physics/{part}/force",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "label": "Limit",
+          "signal": "press/{n}/force",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "Raise",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "800 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 800
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            },
+            {
+              "button": "3 kN",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 3000
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            },
+            {
+              "button": "8 kN",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 8000
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "infeed"
+      },
+      "do": [
+        {
+          "open": "infeed"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "outfeed"
+      },
+      "do": [
+        {
+          "open": "outfeed"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "roller"
+      },
+      "do": [
+        {
+          "open": "belt"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "ram"
+      },
+      "do": [
+        {
+          "open": "press"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
+    }
+  ],
+  "physics": {
+    "rate_hz": 60,
+    "seed": 1,
+    "defaults": {
+      "belt/speed": 0.5,
+      "infeed/on": 1,
+      "infeed/every": 15
+    },
+    "bodies": [
+      {
+        "id": "floor",
+        "select": {
+          "mesh": "plate_10000x10000x200"
+        }
+      },
+      {
+        "id": "conveyor-rails",
+        "select": {
+          "mesh": "channel_3000x*",
+          "group": "line/0"
+        }
+      },
+      {
+        "id": "rollers",
+        "select": {
+          "family": "roller",
+          "group": "line/0"
+        },
+        "surface": [
+          {
+            "signal": "belt/speed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "press-frame",
+        "select": {
+          "family": "press",
+          "group": "line/0"
+        }
+      },
+      {
+        "id": "press-ram",
+        "select": {
+          "family": "ram",
+          "group": "line/0"
+        },
+        "kind": "dynamic",
+        "density": 2700
+      },
+      {
+        "id": "crates",
+        "select": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "kind": "dynamic",
+        "density": 250,
+        "friction": 0.5,
+        "restitution": 0.05
+      }
+    ],
+    "sources": [
+      {
+        "id": "infeed",
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "by": {
+          "family": "infeed"
+        },
+        "every": {
+          "signal": "infeed/every"
+        },
+        "when": {
+          "signal": "infeed/on"
+        }
+      }
+    ],
+    "exits": [
+      {
+        "id": "outfeed",
+        "by": {
+          "family": "outfeed"
+        },
+        "zone": {
+          "min": [
+            -0.1,
+            -0.7,
+            -0.1
+          ],
+          "max": [
+            0.6,
+            0.7,
+            0.8
+          ]
+        }
+      }
+    ],
+    "slides": [
+      {
+        "id": "press-ram",
+        "select": {
+          "family": "ram"
+        },
+        "axis": "z",
+        "range": [
+          -0.7,
+          0
+        ],
+        "to": {
+          "signal": "press/{n}/to"
+        },
+        "speed": 0.15,
+        "force": {
+          "signal": "press/{n}/force"
+        }
+      }
+    ],
+    "yields": [
+      {
+        "id": "small-crates",
+        "select": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "stages": [
+          {
+            "over": 2000,
+            "mesh": "crate_400_p300"
+          },
+          {
+            "over": 4500,
+            "mesh": "crate_400_p200"
+          }
+        ]
+      }
+    ]
+  }
+}

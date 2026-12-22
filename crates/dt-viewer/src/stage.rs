@@ -18,6 +18,8 @@ pub struct Meta {
     pub meshes: Vec<String>,
     /// Index of the instance each instance is mounted on, for motion; empty when no part has one.
     pub parents: Vec<Option<u32>>,
+    /// Groups each instance is in, for selectors; empty in older scene files.
+    pub groups: dt_data::GroupKeys,
 }
 
 pub fn parse_meta(v: &serde_json::Value) -> Result<Meta> {
@@ -26,6 +28,7 @@ pub fn parse_meta(v: &serde_json::Value) -> Result<Meta> {
         families: serde_json::from_value(v["families"].clone()).context("scene file has no mesh families")?,
         meshes: serde_json::from_value(v["meshes"].clone()).unwrap_or_default(),
         parents: serde_json::from_value(v["parents"].clone()).unwrap_or_default(),
+        groups: serde_json::from_value(v["groups"].clone()).unwrap_or_default(),
     })
 }
 

@@ -14,8 +14,11 @@
 //!   walk (record D33); [`Live`] evaluates bindings and motions for what the walk reports.
 
 mod binding;
+mod chance;
 mod event;
+mod flow;
 mod force;
+mod groups;
 mod handling;
 mod model;
 mod motion;
@@ -27,8 +30,11 @@ mod state;
 mod ui;
 
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
+pub use chance::{Law, RandomSpec, TimeSpec};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
+pub use flow::{COUNT_SIGNAL, ExitSpec, Flow, SourceSpec, ZoneSpec};
 pub use force::{DragSpec, EndNow, ForceNow, ForceSpec, Forces, Frame, PushSpec, SpringEnd, SpringSpec};
+pub use groups::GroupKeys;
 pub use handling::{HOLD_SIGNAL, HoldNow, HoldSpec, Holds, SlideNow, SlideSpec, Slides, Surfaces};
 pub use model::{
     Aabb, Fields, Graph, GroupSpec, Key, KeyList, Live, Member, Model, ModelGroup, ModelInput, ModelMesh, ModelPart,

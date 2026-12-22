@@ -16,6 +16,7 @@
 //! walk's optional `pose`, `state` and `signals` fields.
 
 use crate::binding::{Bindings, PartInfo};
+use crate::groups::GroupKeys;
 use crate::motion::{MotionPart, Motions};
 use crate::shape::Shapes;
 use crate::signal::{Catalog, Sample, SignalId, Store};
@@ -183,6 +184,7 @@ pub struct Model {
     group_names: Vec<String>,
     group_props: Vec<Properties>,
     group_index: HashMap<String, u32>,
+    keys_of: GroupKeys,
     property_sets: Vec<Properties>,
     /// (container, member) node indices: group members, then mounts.
     edges: Vec<(u32, u32)>,
@@ -315,6 +317,10 @@ impl Model {
         for s in &property_sets {
             h.str(&serde_json::to_string(s).unwrap_or_default());
         }
+        let keys_of = GroupKeys::new(
+            &mounts,
+            (groups.iter()).map(|g| (g.key.as_str(), g.groups.as_slice(), g.parts.as_slice())),
+        );
         let (group_keys, group_names, group_props) =
             groups
                 .into_iter()
@@ -341,6 +347,7 @@ impl Model {
             group_names,
             group_props,
             group_index,
+            keys_of,
             property_sets,
             edges,
             triangles,
@@ -356,6 +363,11 @@ impl Model {
     /// Number of the source's groups.
     pub fn groups(&self) -> usize {
         self.group_keys.len()
+    }
+
+    /// Keys of the source's groups part `i` is in, for selectors.
+    pub fn groups_of(&self, i: usize) -> &[String] {
+        self.keys_of.of(i)
     }
 
     pub fn meshes(&self) -> &[ModelMesh] {
@@ -1104,6 +1116,7 @@ impl Live {
                 mesh: model.mesh_name(i),
                 n: model.ordinals[i] as usize,
                 parent: model.mounts[i].map(|m| m as usize),
+                groups: model.groups_of(i),
             })
             .collect();
         let motions = match Motions::resolve(&doc.all_motions(), &parts, &mut catalog) {

@@ -21,6 +21,9 @@ struct Args {
     /// Add the handling cell to line 0.
     #[arg(long)]
     cell: bool,
+    /// Add a stock of this many crates, an infeed, a press and an outfeed to line 0.
+    #[arg(long, default_value_t = 0)]
+    stock: u32,
 }
 
 fn main() {
@@ -32,6 +35,7 @@ fn main() {
         detail: a.detail,
         variety: a.variety,
         cell: a.cell,
+        stock: a.stock,
     });
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let size = s.bounds.1 - s.bounds.0;

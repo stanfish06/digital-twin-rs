@@ -42,6 +42,9 @@ struct Args {
     /// Add the handling cell to line 0, as dt-runtime's --cell does.
     #[arg(long)]
     cell: bool,
+    /// Add a stock of this many crates to line 0, as dt-runtime's --stock does.
+    #[arg(long, default_value_t = 0)]
+    stock: u32,
     /// Window or screenshot size.
     #[arg(long, default_value_t = 1920)]
     width: u32,
@@ -114,7 +117,14 @@ struct Args {
 impl Args {
     fn scene_file(&self) -> String {
         let cell = if self.cell { "-cell" } else { "" };
-        format!("viewer-{}-s{}-v{}{cell}.bin", self.parts, self.seed, self.variety)
+        let stock = match self.stock {
+            0 => String::new(),
+            n => format!("-stock{n}"),
+        };
+        format!(
+            "viewer-{}-s{}-v{}{cell}{stock}.bin",
+            self.parts, self.seed, self.variety
+        )
     }
 
     /// Adds the --look camera to the named views and starts there.
@@ -159,6 +169,7 @@ fn meta_json(meta: &Meta, parts: usize) -> serde_json::Value {
         "families": meta.families,
         "meshes": meta.meshes,
         "parents": meta.parents,
+        "groups": meta.groups,
     })
 }
 
@@ -170,6 +181,7 @@ fn build_scene(args: &Args) -> (RenderScene, Meta) {
         seed: args.seed,
         variety: args.variety,
         cell: args.cell,
+        stock: args.stock,
         ..Default::default()
     });
     let (g, meta) = dt_viewer::prepare(&scene);
