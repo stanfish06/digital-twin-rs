@@ -1,6 +1,6 @@
 # crates/dt-api
 
-The data-plane protocol and both ends of it: wire types, Arrow IPC signal batches, a WebSocket client with one interface natively and in the browser, and the REST and WebSocket server behind the `server` feature. Read `docs/architecture.md` (API, Rigid bodies) and records D12, D33, D34 and D35 in `docs/design.md`.
+The data-plane protocol and both ends of it: wire types, Arrow IPC signal batches, a WebSocket client with one interface natively and in the browser, and the REST and WebSocket server behind the `server` feature. Read `docs/architecture.md` (API, Rigid bodies) and records D12 and D33 to D35 in `docs/design.md`.
 
 ## Layout
 
@@ -10,13 +10,15 @@ The data-plane protocol and both ends of it: wire types, Arrow IPC signal batche
 - `src/model_api.rs`: the model routes (D33): `GET /v1/model`, `/v1/model/nodes` (walk pages with cursors), `/v1/model/meshes` and `/v1/model/meshes/{name}` (GLB). `Models` holds the current graph, earlier generations, the subsystem walk cache and `Live`.
 - `src/snapshot.rs`: the snapshot routes (D34): request checks (`Shot`, `Aim`, `Others`), subjects resolved to part ids through the walk, response headers, and `queue`, which pairs the hub's `Snapshots` with the render thread's `ShotQueue` (8 waiting shots).
 - `src/physics.rs`: the physics routes (D35): `GET /v1/physics` (`Status`), `/v1/physics/contacts` (`ContactNow`), `POST /v1/physics:impulse` and `:reset`. `link` pairs the hub's `Physics` (command sender, last status and contacts) with the thread's `PhysicsLink` (command receiver, `publish`); a command waits at most 2 s for its reply.
+- `src/layers.rs`: the live layer routes. `Hub::layer_changes` hands changes to connections and the render thread.
+- `tests/layers.rs`: layer changes over REST and the stream, a late viewer, a first frame over 16 MB, refused shapes.
 - `tests/stream.rs`: producer, viewer and monitor over a real socket.
 - `tests/model.rs`: summary, walks, live fields, meshes, errors and a generation change over a real socket.
 - `tests/snapshot.rs`: the snapshot routes with a stub renderer: subjects, aims, headers, errors and the full queue.
 
 ## Rules
 
-- A connection starts with `hello` (role, signal filter, event patterns, maximum rate). Viewers get the document (bindings, panels, rules) first; catalog additions always precede batches that use their ids.
+- A connection starts with `hello` (role, signal filter, event patterns, maximum rate). Viewers get the document (bindings, panels, rules) first, then the live layers; catalog additions always precede batches that use their ids.
 - The server conflates signals per connection to its rate and fans events out through one bounded `Sink` per connection.
 - No authentication yet: the runtime listens on 127.0.0.1 by default. The `hello` token in `docs/architecture.md` (API) is still to do.
 - The client must build for wasm32; keep tokio and axum behind the `server` feature in `crates/dt-api/Cargo.toml`.

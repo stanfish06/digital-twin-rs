@@ -5,6 +5,7 @@
 //! - `POST /v1/signals:write`: `{"samples": [{"path", "value", "time_ns"?, "quality"?}]}`.
 //! - `GET /v1/document`, `PUT /v1/document`: the document (bindings, panels, rules); a PUT reaches
 //!   every viewer.
+//! - `/v1/layers`, `/v1/layers/{id}`: shapes drawn while the twin runs (`crate::layers`).
 //! - `GET /v1/stream`: the WebSocket data plane (`ClientMsg`, `ServerMsg`, signal batches).
 //! - `GET /v1/model`, `/v1/model/nodes`, `/v1/model/meshes`, `/v1/model/meshes/{name}`: the part
 //!   model and its containment graph, when the hub has a model (`crate::model_api`).
@@ -16,17 +17,20 @@
 //! latest value of each signal written since its previous tick. Events fan out through a
 //! broadcast channel into one bounded `Sink` per connection, flushed on the same tick.
 
+use crate::layers;
 use crate::model_api::{self, ApiError, Models};
 use crate::physics::{self, Physics};
 use crate::snapshot::{self, Snapshots};
 use crate::wire::{ClientMsg, Role, ServerMsg, WriteSample, decode_batch, encode_batch};
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use dt_data::{Catalog, Document, Event, Model, Quality, Sample, SignalId, Sink, Store};
+use dt_data::{
+    Catalog, Document, Event, LayerChange, Layers, LayersSeen, Model, Quality, Sample, Shape, SignalId, Sink, Store,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,6 +48,7 @@ pub(crate) struct Signals {
 pub struct Hub {
     pub(crate) signals: Arc<Mutex<Signals>>,
     document: watch::Sender<Document>,
+    pub(crate) layers: Arc<Mutex<Layers>>,
     events: broadcast::Sender<Event>,
     written: Arc<Notify>,
     pub(crate) models: Option<Arc<Models>>,
@@ -67,6 +72,7 @@ impl Hub {
         Self {
             signals: Default::default(),
             document: watch::channel(document).0,
+            layers: Default::default(),
             events: broadcast::channel(4 * EVENT_QUEUE).0,
             written: Arc::new(Notify::new()),
             models: None,
@@ -137,6 +143,18 @@ impl Hub {
         }
     }
 
+    /// Changes a live layer and returns how many shapes it has then (record D41). An error leaves it
+    /// as it was. A layer lasts until it is emptied or the process ends.
+    pub fn change_layer(&self, change: LayerChange) -> Result<usize, String> {
+        self.layers.lock().expect("layer lock").apply(change)
+    }
+
+    /// What changed in the live layers since `seen`: what a viewer's connection sends, for a reader
+    /// in the same process.
+    pub fn layer_changes(&self, seen: &mut LayersSeen) -> Vec<LayerChange> {
+        self.layers.lock().expect("layer lock").changes(seen)
+    }
+
     /// Writes samples by path, adding new paths to the catalog.
     pub fn write(&self, samples: &[WriteSample]) {
         let now = now_ns();
@@ -195,6 +213,16 @@ impl Hub {
             .route("/v1/signals", get(list_signals))
             .route("/v1/signals:write", axum::routing::post(write_signals))
             .route("/v1/document", get(get_document).put(put_document))
+            .route("/v1/layers", get(layers::list))
+            .route("/v1/layers:schema", get(layers::schema))
+            .route(
+                "/v1/layers/{id}",
+                get(layers::read)
+                    .put(layers::put)
+                    .patch(layers::patch)
+                    .delete(layers::delete)
+                    .layer(DefaultBodyLimit::max(layers::MAX_BODY)),
+            )
             .route("/v1/stream", get(stream))
             .route("/v1/model", get(model_api::summary))
             .route("/v1/model/nodes", get(model_api::nodes))
@@ -287,6 +315,24 @@ async fn send_msg(socket: &mut WebSocket, m: &ServerMsg) -> Result<(), String> {
 }
 
 /// One client. Waits for `hello`, sends the starting state, then serves until either side closes.
+/// Bytes from which a frame is read on a thread of its own.
+const LARGE_FRAME: usize = 64 << 10;
+
+/// Runs work that can take a while when it is `large`, away from the async workers then.
+async fn off_worker<T: Send + 'static>(large: bool, work: impl FnOnce() -> T + Send + 'static) -> T {
+    if large {
+        tokio::task::spawn_blocking(work)
+            .await
+            .expect("the work does not panic")
+    } else {
+        work()
+    }
+}
+
+async fn read_frame(text: axum::extract::ws::Utf8Bytes) -> serde_json::Result<ClientMsg> {
+    off_worker(text.len() > LARGE_FRAME, move || serde_json::from_str(&text)).await
+}
+
 async fn connection(hub: Hub, mut socket: WebSocket) -> Result<(), String> {
     let hello = loop {
         match socket.recv().await {
@@ -316,9 +362,13 @@ async fn connection(hub: Hub, mut socket: WebSocket) -> Result<(), String> {
     let mut sink = Sink::new(EVENT_QUEUE);
     let mut catalog_sent = 0usize;
     let mut epoch_sent = 0u64;
+    let mut layers_sent = LayersSeen::default();
     if role == Role::Viewer {
         let d = document.borrow_and_update().clone();
         send_msg(&mut socket, &ServerMsg::Document { document: Box::new(d) }).await?;
+        // Also without any layer, so that a viewer knows when it has them all.
+        let changes = hub.layer_changes(&mut layers_sent);
+        send_msg(&mut socket, &ServerMsg::Layers { changes }).await?;
     }
     let period = Duration::from_secs_f32(1.0 / max_rate_hz.clamp(0.1, 1000.0));
     let mut tick = tokio::time::interval(period);
@@ -326,9 +376,16 @@ async fn connection(hub: Hub, mut socket: WebSocket) -> Result<(), String> {
     loop {
         tokio::select! {
             msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(t))) => match serde_json::from_str::<ClientMsg>(&t) {
+                Some(Ok(Message::Text(t))) => match read_frame(t).await {
                     Ok(ClientMsg::Write { samples }) => hub.write(&samples),
                     Ok(ClientMsg::Event { event }) => hub.publish(event),
+                    Ok(ClientMsg::Layer { change }) => {
+                        let hub = hub.clone();
+                        let large = change.set.iter().map(Shape::elements).sum::<usize>() > LARGE_FRAME / 16;
+                        if let Err(message) = off_worker(large, move || hub.change_layer(change)).await {
+                            send_msg(&mut socket, &ServerMsg::Error { message }).await?;
+                        }
+                    }
                     Ok(ClientMsg::Hello { .. }) => {}
                     Err(e) => send_msg(&mut socket, &ServerMsg::Error { message: format!("bad frame: {e}") }).await?,
                 },
@@ -355,6 +412,12 @@ async fn connection(hub: Hub, mut socket: WebSocket) -> Result<(), String> {
             _ = tick.tick() => {
                 while let Some(e) = sink.pop() {
                     send_msg(&mut socket, &ServerMsg::Event { event: e }).await?;
+                }
+                if role == Role::Viewer {
+                    let changes = hub.layer_changes(&mut layers_sent);
+                    if !changes.is_empty() {
+                        send_msg(&mut socket, &ServerMsg::Layers { changes }).await?;
+                    }
                 }
                 let Some(filter) = &filter else { continue };
                 // Catalog additions first, so every id in the batch is known to the client.
