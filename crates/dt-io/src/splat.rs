@@ -12,8 +12,9 @@ use half::f16;
 
 /// Splats of every chunk but the last.
 pub const CHUNK_SPLATS: usize = 4096;
-/// Most splats in one file, about 1.3 GB when packed.
-pub const MAX_SPLATS: usize = 1 << 24;
+/// Most splats in one file. Browsers have 4 GB of memory for everything, and reading takes about
+/// 250 bytes per splat.
+pub const MAX_SPLATS: usize = if cfg!(target_arch = "wasm32") { 1 << 22 } else { 1 << 24 };
 /// Highest degree of the spherical harmonics that is kept.
 pub const MAX_DEGREE: u32 = 3;
 /// Coefficients per color channel above degree 0, at `MAX_DEGREE`.
@@ -210,6 +211,22 @@ impl Splats {
         Ok(builder.finish(name))
     }
 
+    /// The color that the screen shows for a color of these splats.
+    pub fn display(&self, color: Vec3) -> Vec3 {
+        let encode = |v: f32| {
+            if v <= 0.003_130_8 {
+                v * 12.92
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        if self.linear {
+            Vec3::from_array(color.max(Vec3::ZERO).to_array().map(encode))
+        } else {
+            color
+        }
+    }
+
     pub fn unpack(&self, i: usize) -> Splat {
         let p = &self.splats[i];
         let f = |v: [u16; 3]| Vec3::from_array(v.map(|v| f16::from_bits(v).to_f32()));
@@ -231,7 +248,7 @@ impl Splats {
     }
 }
 
-/// Packs splats as a reader hands them over, so that the unpacked file never sits in memory.
+/// Packs splats as a reader hands them over.
 pub struct Builder {
     degree: u32,
     antialiased: bool,

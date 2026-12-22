@@ -404,3 +404,21 @@ fn reads_the_seashell() {
     }
     assert_eq!((s.source_count, s.degree), (193_984, 3));
 }
+
+#[test]
+fn linear_colors_are_encoded_for_display() {
+    let of = |linear| dt_io::splat::Builder::new(0, false, linear).finish("a");
+    let gray = glam::Vec3::splat(0.214);
+    assert!((of(true).display(gray).x - 0.5).abs() < 0.001);
+    assert_eq!(of(false).display(gray), gray);
+}
+
+#[test]
+fn endless_ply_headers_are_refused() {
+    let many: String = (0..5000).map(|k| format!("property char f_rest_{k}\n")).collect();
+    let file = format!("ply\nformat binary_little_endian 1.0\nelement vertex 1\n{many}end_header\n");
+    let e = dt_io::splat::Splats::from_bytes("a.ply", file.as_bytes())
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("properties"), "{e}");
+}

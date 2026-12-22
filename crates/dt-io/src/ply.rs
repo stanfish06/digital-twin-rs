@@ -85,6 +85,9 @@ struct Vertices<'a> {
     body: &'a [u8],
 }
 
+/// Splats of degree 4 have 87. Looking up names is quadratic in this.
+const MAX_PROPERTIES: usize = 1024;
+
 fn parse(bytes: &[u8]) -> Result<Vertices<'_>> {
     let mut at = 0;
     let mut line = || -> Result<&str> {
@@ -129,6 +132,10 @@ fn parse(bytes: &[u8]) -> Result<Vertices<'_>> {
                 let kind = w.next().unwrap_or_default();
                 ensure!(kind != "list", "PLY vertices with list properties");
                 let kind = Kind::parse(kind)?;
+                ensure!(
+                    props.len() < MAX_PROPERTIES,
+                    "more than {MAX_PROPERTIES} properties per PLY vertex"
+                );
                 props.push(Property {
                     name: w.next().unwrap_or_default().to_ascii_lowercase(),
                     kind,

@@ -216,6 +216,9 @@ fn chunks(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((json.context("GLB file without JSON")?, bin.unwrap_or_default()))
 }
 
+/// Most placed splat primitives in a file.
+const MAX_PRIMITIVES: usize = 65_536;
+
 pub fn read(bytes: &[u8]) -> Result<Builder> {
     let (json, bin) = chunks(bytes)?;
     let gltf: Gltf = serde_json::from_slice(json).context("glTF JSON")?;
@@ -241,6 +244,11 @@ pub fn read(bytes: &[u8]) -> Result<Builder> {
         let Some(mesh) = node.mesh else { continue };
         for p in &gltf.meshes.get(mesh).context("missing mesh")?.primitives {
             if let Some(e) = p.extensions.get(EXTENSION) {
+                // Many nodes can name one mesh, so a small file can ask for any number of them.
+                ensure!(
+                    found.len() < MAX_PRIMITIVES,
+                    "more than {MAX_PRIMITIVES} splat primitives"
+                );
                 found.push((p, SplatExtension::deserialize(e).context(EXTENSION)?, world));
             }
         }
