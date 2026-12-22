@@ -75,6 +75,9 @@ const SLIDE_DAMPING: f32 = 1e4;
 /// A slide farther than this (m) from where it is driven stays awake, so it moves on when what
 /// blocks it goes away.
 const SLIDE_REST: f32 = 1e-3;
+/// A contact on a moving surface that leans at most this far (sine of the angle, 53 degrees)
+/// along the way it moves pushes square to it. A steeper one is a hit on the end of the surface.
+const MAX_LEAN: f32 = 0.8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BodyId(pub u32);
@@ -209,6 +212,15 @@ struct Body {
     reported: Pose,
 }
 
+/// A moving surface, in the body's own frame.
+#[derive(Clone, Copy)]
+struct Surface {
+    /// m/s.
+    velocity: Vec3,
+    /// Unit vector it moves along, or last moved along when it stands.
+    along: Vec3,
+}
+
 /// Pair filter: ignore rules and mounted pairs, contacts without impulses between non-dynamic
 /// bodies.
 #[derive(Default)]
@@ -217,8 +229,8 @@ struct Hooks {
     pairs: HashSet<(u32, u32)>,
     /// Per body: ignore bit sets and whether it is dynamic.
     bodies: Vec<((u64, u64), bool)>,
-    /// Surface velocities in the bodies' own frames, m/s, for bodies that have one.
-    surfaces: HashMap<u32, Vec3>,
+    /// For bodies whose surface moves or did.
+    surfaces: HashMap<u32, Surface>,
 }
 
 impl Hooks {
@@ -244,16 +256,26 @@ impl PhysicsHooks for Hooks {
         })
     }
 
-    /// Friction pulls a contact toward the speed of the surfaces in it.
+    /// Friction pulls a contact toward the speed of the surfaces in it, and such a surface pushes
+    /// square to the way it moves: a box sinks a little between two rollers, and its front edge
+    /// would otherwise meet the flank of the next one, which throws the box up and back.
     fn modify_solver_contacts(&self, c: &mut ContactModificationContext) {
         let surface = |h| {
             let c = c.colliders.get(h)?;
-            let v = self.surfaces.get(&(c.user_data as u32))?;
-            Some(c.position().rotation * vector(*v))
+            let s = self.surfaces.get(&(c.user_data as u32))?;
+            let turn = c.position().rotation;
+            Some((turn * vector(s.velocity), turn * vector(s.along)))
         };
+        let (a, b) = (surface(c.collider1), surface(c.collider2));
         // The solver aims for this velocity of body 2 relative to body 1.
-        let v = surface(c.collider1).unwrap_or(Vector::ZERO) - surface(c.collider2).unwrap_or(Vector::ZERO);
+        let v = a.map_or(Vector::ZERO, |s| s.0) - b.map_or(Vector::ZERO, |s| s.0);
         if let Some(m) = c.rigid_mut() {
+            for (_, along) in [a, b].into_iter().flatten() {
+                let lean = m.normal.dot(along);
+                if lean.abs() < MAX_LEAN {
+                    *m.normal = (*m.normal - along * lean).normalize();
+                }
+            }
             let along = v - *m.normal * v.dot(*m.normal);
             for s in m.solver_contacts.iter_mut() {
                 s.tangent_velocity = along;
@@ -554,11 +576,13 @@ impl RigidWorld {
         if b.kind == BodyKind::Dynamic {
             return false;
         }
-        if self.hooks.surfaces.get(&id.0).copied().unwrap_or(Vec3::ZERO) == v {
+        let was = self.hooks.surfaces.get(&id.0).copied();
+        if was.map_or(Vec3::ZERO, |s| s.velocity) == v {
             return true;
         }
+        let along = v.normalize_or(was.map_or(Vec3::ZERO, |s| s.along));
         // A stopped surface stays listed, so its contacts are set back to 0.
-        self.hooks.surfaces.insert(id.0, v);
+        self.hooks.surfaces.insert(id.0, Surface { velocity: v, along });
         for &c in self.world.bodies[b.handle].colliders() {
             if let Some(c) = self.world.colliders.get_mut(c) {
                 c.set_active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::MODIFY_SOLVER_CONTACTS);
@@ -1094,7 +1118,7 @@ impl RigidWorld {
         }
         self.run_slides();
         if !self.hooks.surfaces.is_empty() {
-            self.wake_touching(|w, b| w.hooks.surfaces.get(&b.0).is_some_and(|v| *v != Vec3::ZERO));
+            self.wake_touching(|w, b| w.hooks.surfaces.get(&b.0).is_some_and(|s| s.velocity != Vec3::ZERO));
         }
         // Only moving bodies are visited, so a step costs in proportion to what moves: bodies
         // stirred from outside and dynamic bodies awake before or after the step. Kinematic
@@ -1968,6 +1992,43 @@ mod tests {
         let p = w.pose(c).translation;
         assert!((p.x - 0.25 - 2.5).abs() < 0.05, "{p}");
         assert!(p.y.abs() < 0.01 && (p.z - 0.2).abs() < 0.005, "{p}");
+    }
+
+    #[test]
+    fn a_box_meets_no_roller_with_its_front_edge() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        let r = 0.03;
+        let ring: Vec<Vec3> = (0..24)
+            .flat_map(|i| {
+                let a = i as f32 / 24.0 * std::f32::consts::TAU;
+                [-0.4, 0.4].map(|y| Vec3::new(r * a.cos(), y, r * a.sin()))
+            })
+            .collect();
+        let s = w.add_hull(&ring);
+        let rollers: Vec<BodyId> = (0..120)
+            .map(|i| w.add_body(body(BodyKind::Static, s, Vec3::new(i as f32 * 0.1, 0.0, -r))))
+            .collect();
+        let c = cube(&mut w, 0.2);
+        let c = w.add_body(body(BodyKind::Dynamic, c, Vec3::new(0.25, 0.0, 0.2)));
+        let run = |w: &mut RigidWorld, speed: f32, steps: usize| {
+            for &b in &rollers {
+                w.set_surface(b, Vec3::X * speed);
+            }
+            let from = w.pose(c).translation.x;
+            for _ in 0..steps {
+                w.step();
+                let (up, z) = (w.velocity(c).z, w.pose(c).translation.z);
+                assert!(up.abs() < 0.1 && (z - 0.2).abs() < 0.005, "{up} m/s, {z} m");
+            }
+            w.pose(c).translation.x - from
+        };
+        run(&mut w, 1.0, 60);
+        let way = run(&mut w, 1.0, 300);
+        assert!((way - 5.0).abs() < 0.05, "{way}");
+        // It slides over standing rollers the same way.
+        run(&mut w, 2.0, 60);
+        let way = run(&mut w, 0.0, 60);
+        assert!(way > 0.2, "{way}");
     }
 
     #[test]
