@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 # The REST and WebSocket server; native only.
-server = ["dep:axum", "dep:tokio", "dep:log"]
+server = ["dep:axum", "dep:tokio", "dep:log", "dep:rmcp", "dep:schemars"]
 
 [dependencies]
 arrow-array.workspace = true
@@ -20,6 +20,8 @@ serde_json.workspace = true
 axum = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
+rmcp = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tungstenite.workspace = true

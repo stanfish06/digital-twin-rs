@@ -139,6 +139,12 @@ pub struct Snapshots {
     status: Arc<Mutex<Status>>,
 }
 
+impl Snapshots {
+    pub(crate) fn view_names(&self) -> Vec<String> {
+        self.views.iter().map(|v| v.name.clone()).collect()
+    }
+}
+
 /// The render thread's end: takes jobs and reports the status.
 pub struct ShotQueue {
     pub jobs: Receiver<Job>,
