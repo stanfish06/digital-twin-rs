@@ -484,6 +484,8 @@ impl Stage {
             || !self.twin.world.document.scene.is_empty()
             || self.twin.animating()
             || self.assets.loading()
+            // The last frame lacked parts of a scan, which the next one requests.
+            || self.renderer.scan_stats().wanted > 0
             || self.sims.has_active()
             || !self.twin.world.document.sim.is_empty()
     }
@@ -538,7 +540,7 @@ impl Stage {
         let sun = self.lighting.sun_direction;
         self.assets
             .sync(&self.device, &self.queue, &mut self.renderer, twin, sun);
-        self.sims.sync(&self.device, twin, &self.assets);
+        self.sims.sync(&self.device, twin, &mut self.assets);
         self.renderer.prepare(&self.queue, &cam, &self.lighting);
         self.ui.place(self.renderer.view_proj(), cam.eye, self.renderer.size());
         let mut enc = self.device.create_command_encoder(&Default::default());

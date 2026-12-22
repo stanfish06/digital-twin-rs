@@ -86,7 +86,8 @@ struct Args {
     /// (PLY, SPZ or GLB) name. The browser build loads .dtscan and splat files from ../scans/ instead.
     #[arg(long, default_value = "assets/scans")]
     scans: String,
-    /// Adds a named view: NAME:ex,ey,ez,tx,ty,tz (eye and target in meters). Repeatable.
+    /// Adds a named view: NAME:ex,ey,ez,tx,ty,tz (eye and target in meters). More of these after a
+    /// slash each make a path: --frames flies along it and the shot is taken at its end. Repeatable.
     #[arg(long)]
     camera: Vec<String>,
     /// With --shots and scans or splats: check a grid of N x N pixels per view against a CPU search
@@ -109,6 +110,13 @@ struct Args {
     /// their timings to DIR/<view>-timing.json.
     #[arg(long, default_value_t = 0)]
     frames: u32,
+    /// With --frames: take the shot as the last frame looked, without waiting for missing parts of
+    /// scans.
+    #[arg(long)]
+    no_wait: bool,
+    /// Most points of scans drawn in one frame; views that need more show coarser ones.
+    #[arg(long, default_value_t = dt_renderer::Settings::default().scan_budget)]
+    scan_budget: usize,
     /// Device pixels per logical pixel of the panels in --shots.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -133,17 +141,21 @@ impl Args {
     fn add_views(&self, views: &mut Vec<View>) -> Result<()> {
         for c in &self.camera {
             let (name, numbers) = c.split_once(':').context("--camera takes NAME:ex,ey,ez,tx,ty,tz")?;
-            let n = numbers
-                .split(',')
-                .map(|v| v.trim().parse::<f32>())
-                .collect::<Result<Vec<_>, _>>()
-                .with_context(|| format!("--camera {c:?}"))?;
-            let [ex, ey, ez, tx, ty, tz] = n[..] else {
-                anyhow::bail!("--camera {c:?} needs six numbers");
-            };
+            let mut keys = Vec::new();
+            for key in numbers.split('/') {
+                let n = key
+                    .split(',')
+                    .map(|v| v.trim().parse::<f32>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .with_context(|| format!("--camera {c:?}"))?;
+                let [ex, ey, ez, tx, ty, tz] = n[..] else {
+                    anyhow::bail!("--camera {c:?} needs six numbers for each place");
+                };
+                keys.push(([ex, ey, ez], [tx, ty, tz]));
+            }
             views.push(View {
                 name: name.into(),
-                keys: vec![([ex, ey, ez], [tx, ty, tz])],
+                keys,
                 fov_y_deg: 60.0,
             });
         }
@@ -307,7 +319,9 @@ async fn probe_scans(
     for p in &pixels {
         shown.push(pick_pixel(device, queue, renderer, cam, light, view, *p).await?);
     }
-    let points = scans.nearest(renderer.view_proj(), cam.eye, (w, h), &pixels);
+    let points = scans.nearest(renderer.view_proj(), cam.eye, (w, h), &pixels).await?;
+    let searched = points.is_some();
+    let points = points.unwrap_or_else(|| vec![None; pixels.len()]);
     scans.show(device, renderer, false);
     let mut parts = Vec::with_capacity(pixels.len());
     for p in &pixels {
@@ -341,6 +355,8 @@ async fn probe_scans(
                 "pixel_rgb": &shot[texel..texel + 3],
                 "part_distance": p.hit.map(|h| far(h.position)),
                 "nearest_point": point,
+                // Whether the scans were small enough to look for it.
+                "searched": searched,
             })
         })
         .collect())
@@ -499,6 +515,33 @@ async fn probe_layers(
     }))
 }
 
+/// Runs frames without drawing until every part of the scans that `cam` needs is on the GPU. Returns
+/// how long that took, in ms.
+async fn settle(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    assets: &mut Assets,
+    twin: &mut Twin,
+    cam: &Camera,
+    light: &Lighting,
+) -> Result<f64> {
+    let start = web_time::Instant::now();
+    loop {
+        assets.sync(device, queue, renderer, twin, light.sun_direction);
+        renderer.prepare(queue, cam, light);
+        // Uploads pile up until a submit.
+        queue.submit([]);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = device.poll(wgpu::PollType::Poll);
+        if !assets.loading() && renderer.scan_stats().wanted == 0 {
+            return Ok(start.elapsed().as_secs_f64() * 1e3);
+        }
+        anyhow::ensure!(start.elapsed().as_secs() < 120, "the view did not load in 2 minutes");
+        sleep_ms(4).await;
+    }
+}
+
 /// Renders each view offscreen and returns (view name, PNG bytes).
 #[allow(clippy::too_many_arguments)]
 async fn render_shots(
@@ -538,7 +581,11 @@ async fn render_shots(
     // A validation error (e.g. a shader the browser's compiler rejects) fails the run instead of
     // writing blank images.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
+    let settings = Settings {
+        scan_budget: args.scan_budget,
+        ..Settings::default()
+    };
+    let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), settings);
     let mut ui = dt_ui::Ui::new(device).map_err(anyhow::Error::msg)?;
     ui.set_scale(args.scale);
     let mut assets = Assets::new(args.asset_folder());
@@ -556,7 +603,18 @@ async fn render_shots(
         log::info!("scans and splats ready after {:.1} s", load.elapsed().as_secs_f32());
     }
     let mut sims = SimManager::new(scene);
-    sims.sync(device, twin, &assets);
+    // What blocks particles loads on its own, whatever the camera sees.
+    let mut waited = 0;
+    loop {
+        sims.sync(device, twin, &mut assets);
+        if !sims.is_empty() || twin.world.document.sim.is_empty() {
+            break;
+        }
+        anyhow::ensure!(waited < 120_000, "the simulation's obstacles did not load in 2 minutes");
+        sleep_ms(20).await;
+        waited += 20;
+        assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
+    }
     if args.frames == 0 && !sims.is_empty() {
         sims.warm_steps(device, queue, &mut renderer, twin, 90);
     }
@@ -611,13 +669,16 @@ async fn render_shots(
         jobs.insert(2, (format!("{name}-moved"), v, 25.0, false));
     }
     for (name, v, yaw, picked) in jobs {
-        let (eye, target) = v.pose(0.0);
-        let eye = target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target);
-        let cam = Camera {
-            eye,
-            target,
-            fov_y_deg: v.fov_y_deg,
+        let at = |t: f32| {
+            let (eye, target) = v.pose(t);
+            Camera {
+                eye: target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target),
+                target,
+                fov_y_deg: v.fov_y_deg,
+            }
         };
+        let cam = at(0.0);
+        let before_ms = settle(device, queue, &mut renderer, &mut assets, twin, &cam, light).await?;
         if picked && let Some((x, y)) = pick_at {
             // Panels take the click before the scene, as in `Stage::pointer_up`.
             if let Some(hit) = ui.hit(x as f32, y as f32) {
@@ -635,7 +696,11 @@ async fn render_shots(
         // Timed frames: data keeps arriving, springs move, panels repaint.
         let mut timing: Vec<(f64, f64)> = Vec::new();
         let mut last = web_time::Instant::now();
-        for _ in 0..args.frames {
+        // Frames that showed some part of a scan coarser than the view asks for.
+        let mut drawn_coarse = 0;
+        // CPU time to load and choose what is drawn.
+        let mut choosing = Vec::new();
+        for i in 0..args.frames {
             let t0 = web_time::Instant::now();
             let dt = (t0 - last).as_secs_f32();
             last = t0;
@@ -650,9 +715,13 @@ async fn render_shots(
             let time = clock.elapsed().as_secs_f32();
             renderer.settings.time = time;
             twin.sync_scene(&mut renderer, device, queue, time);
+            let c0 = web_time::Instant::now();
             assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
-            sims.sync(device, twin, &assets);
+            sims.sync(device, twin, &mut assets);
+            let cam = at((i + 1) as f32 / args.frames as f32);
             renderer.prepare(queue, &cam, light);
+            choosing.push(c0.elapsed().as_secs_f64() * 1e3);
+            drawn_coarse += (renderer.scan_stats().wanted > 0) as u32;
             ui.place(renderer.view_proj(), cam.eye, (w, h));
             let mut enc = device.create_command_encoder(&Default::default());
             sims.step(device, queue, &mut enc, &mut renderer, twin, dt.max(1.0 / 60.0));
@@ -675,6 +744,12 @@ async fn render_shots(
                 serde_json::to_vec_pretty(&timing_summary(&timing))?,
             ));
         }
+        let cam = at(if args.frames > 0 { 1.0 } else { 0.0 });
+        let after_ms = if args.no_wait {
+            0.0
+        } else {
+            settle(device, queue, &mut renderer, &mut assets, twin, &cam, light).await?
+        };
         twin.update();
         twin.upload(&mut renderer, queue);
         twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
@@ -694,7 +769,7 @@ async fn render_shots(
         while assets.layers.working() {
             assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
         }
-        sims.sync(device, twin, &assets);
+        sims.sync(device, twin, &mut assets);
         renderer.prepare(queue, &cam, light);
         ui.place(renderer.view_proj(), cam.eye, (w, h));
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -792,10 +867,15 @@ async fn render_shots(
         }
         if !assets.scans.is_empty() {
             let scans = &mut assets.scans;
-            out.push((
-                format!("{name}-scan.json"),
-                serde_json::to_vec_pretty(&scans.report(&renderer))?,
-            ));
+            let mut report = scans.report(&renderer);
+            // Waiting time before the first frame and after the last one, for the parts that were
+            // still missing then.
+            report["load_ms"] = serde_json::json!({ "before": before_ms, "after": after_ms });
+            report["coarse_frames"] = drawn_coarse.into();
+            if !choosing.is_empty() {
+                report["choose_ms"] = percentiles(choosing);
+            }
+            out.push((format!("{name}-scan.json"), serde_json::to_vec_pretty(&report)?));
             if args.probe > 0 {
                 let n = args.probe;
                 let probe = probe_scans(device, queue, &mut renderer, scans, &cam, light, &view, &rgba, n).await?;
@@ -814,17 +894,18 @@ async fn render_shots(
     Ok(out)
 }
 
+fn percentiles(mut v: Vec<f64>) -> serde_json::Value {
+    v.sort_by(f64::total_cmp);
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    serde_json::json!({ "p50": at(0.5), "p95": at(0.95), "max": at(1.0) })
+}
+
 /// Percentiles of (frame ms, UI paint ms) for `--frames`.
 fn timing_summary(t: &[(f64, f64)]) -> serde_json::Value {
-    let stats = |mut v: Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
-        serde_json::json!({ "p50": at(0.5), "p95": at(0.95), "max": at(1.0) })
-    };
     serde_json::json!({
         "frames": t.len(),
-        "frame_ms": stats(t.iter().map(|x| x.0).collect()),
-        "ui_paint_ms": stats(t.iter().map(|x| x.1).collect()),
+        "frame_ms": percentiles(t.iter().map(|x| x.0).collect()),
+        "ui_paint_ms": percentiles(t.iter().map(|x| x.1).collect()),
     })
 }
 

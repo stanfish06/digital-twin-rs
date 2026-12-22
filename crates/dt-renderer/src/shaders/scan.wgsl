@@ -16,7 +16,7 @@ struct ScanParams {
     solid: vec4<f32>,
     // Ramp colors (linear rgb) at even steps.
     stops: array<vec4<f32>, 8>,
-    // x: id of the part's first disk.
+    // x: id of the first disk in the buffer.
     first_id: vec4<u32>,
 }
 
@@ -34,13 +34,14 @@ struct ScanChunk {
 // 16-byte disks, layout in `PackedDisk` of dt-io.
 @group(0) @binding(2) var<storage, read> disks: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> chunks: array<ScanChunk>;
-// Per chunk: edge of the cells that hold one of this frame's disks each, 0 when all are drawn.
+// Per slot: edge of the cells that hold one of this frame's disks each, 0 when all are drawn.
 @group(0) @binding(4) var<storage, read> fill: array<f32>;
 @group(0) @binding(5) var<uniform> light: Lighting;
 
 // Extent of a disk in standard deviations. Scan points lie at random: with a radius of 0.6 point
 // spacings, a cut at 1.5 leaves 8% of a surface open, at 2 it is 1%.
 const REACH: f32 = 2.0;
+// Disks per slot of the pool, as a power of two.
 const CHUNK_SHIFT: u32 = 12u;
 // Disk radius over the cell edge it fills: the disk then reaches past the cell's far corner.
 const FILL: f32 = 0.7;

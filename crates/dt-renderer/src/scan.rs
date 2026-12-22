@@ -1,22 +1,31 @@
-//! Scanned surfaces: the passes that draw oriented Gaussian disks into the HDR target, and the
-//! per-frame choice of chunks and disk counts (record D38 in `docs/design.md`).
+//! Scanned surfaces: the passes that draw oriented Gaussian disks into the HDR target, the pool of
+//! chunks on the GPU, and the per-frame choice of chunks and disk counts (records D38 and D8 in
+//! `docs/design.md`).
+//!
+//! A scan is a tree of chunks; children show the surface of their parent in more detail. Each frame
+//! walks down until the disks are dense enough on screen. Where children are not in the pool yet,
+//! their parent is drawn and they go on the list of wanted chunks, which the caller loads.
 
 use crate::gpu::{
     bind_group_entries, empty_buffer, init_buffer, layout, pipeline_layout, storage, target, texture, uniform,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3, Vec4};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Disks per chunk; `CHUNK_SHIFT` in `scan.wgsl` is its logarithm.
+/// Most disks in a chunk, and disks per slot of the pool; `CHUNK_SHIFT` in `scan.wgsl` is its
+/// logarithm.
 pub const SCAN_CHUNK_DISKS: usize = 4096;
-/// Chunks per buffer: 16-byte disks up to the 128 MiB a WebGPU storage binding holds by default.
-const PART_CHUNKS: usize = (128 << 20) / 16 / SCAN_CHUNK_DISKS;
+/// Slots per buffer: 16-byte disks up to the 128 MiB a WebGPU storage binding holds by default.
+const PART_SLOTS: usize = (128 << 20) / 16 / SCAN_CHUNK_DISKS;
 /// Detail levels per chunk.
 pub const SCAN_LEVELS: usize = 12;
 
-/// A chunk of `SCAN_CHUNK_DISKS` disks; mirrors `ScanChunk` in `scan.wgsl` and in dt-io.
+/// A chunk of up to `SCAN_CHUNK_DISKS` disks; mirrors `ScanChunk` in `scan.wgsl` and in dt-io.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct ScanChunk {
@@ -30,49 +39,28 @@ pub struct ScanChunk {
     pub levels: [u16; SCAN_LEVELS],
 }
 
-/// Disks on the GPU. Several placements can draw the same buffers.
-#[derive(Clone, Debug)]
-pub struct ScanBuffers {
-    parts: Vec<PartBuffers>,
-    disks: usize,
+/// Place of a chunk in its scan's tree. Node 0 is the root.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScanNode {
+    /// Edge of the cells that hold one disk each here; 0 in a leaf.
+    pub spacing: f32,
+    /// First child; the others follow it. Children come after their parent.
+    pub first: u32,
+    pub children: u32,
 }
 
-#[derive(Clone, Debug)]
-struct PartBuffers {
-    disks: wgpu::Buffer,
-    chunks: wgpu::Buffer,
-    table: Vec<ScanChunk>,
+/// Bounds and detail of every chunk of a scan. The disks come later, with
+/// `Renderer::load_scan_chunk`.
+#[derive(Debug)]
+pub struct ScanTree {
+    /// Tells scans apart; no two may have the same one.
+    pub id: u64,
+    pub chunks: Vec<ScanChunk>,
+    pub nodes: Vec<ScanNode>,
 }
 
-impl ScanBuffers {
-    /// Uploads `disks` (the 16-byte records of dt-io's `PackedDisk`) with their chunks. Every
-    /// chunk but the last must hold `SCAN_CHUNK_DISKS` disks.
-    pub fn new(device: &wgpu::Device, disks: &[[u32; 4]], chunks: &[ScanChunk]) -> Self {
-        assert_eq!(
-            chunks.len(),
-            disks.len().div_ceil(SCAN_CHUNK_DISKS),
-            "one chunk per run of disks"
-        );
-        let st = wgpu::BufferUsages::STORAGE;
-        let parts = disks
-            .chunks(PART_CHUNKS * SCAN_CHUNK_DISKS)
-            .zip(chunks.chunks(PART_CHUNKS))
-            .map(|(d, c)| PartBuffers {
-                disks: init_buffer(device, "scan disks", bytemuck::cast_slice(d), st),
-                chunks: init_buffer(device, "scan chunks", bytemuck::cast_slice(c), st),
-                table: c.to_vec(),
-            })
-            .collect();
-        Self {
-            parts,
-            disks: disks.len(),
-        }
-    }
-
-    pub fn disk_count(&self) -> usize {
-        self.disks
-    }
-}
+/// A chunk of a scan: `ScanTree::id` and the node number.
+pub type ScanKey = (u64, u32);
 
 /// What gives a disk its color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,7 +79,8 @@ pub enum ScanColorBy {
 /// One placement of a scan in the scene.
 #[derive(Clone, Copy, Debug)]
 pub struct ScanDraw<'a> {
-    pub buffers: &'a ScanBuffers,
+    /// Several placements can show the same scan.
+    pub tree: &'a Arc<ScanTree>,
     /// Scan to world: rotation, uniform scale, translation.
     pub rotation: Mat3,
     pub scale: f32,
@@ -109,13 +98,19 @@ pub struct ScanDraw<'a> {
     pub size: f32,
 }
 
-/// Disks drawn in the last prepared frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The last prepared frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScanStats {
-    pub disks: usize,
     pub drawn_disks: usize,
-    pub chunks: usize,
     pub drawn_chunks: usize,
+    /// Chunks in the pool, and the most it holds.
+    pub loaded_chunks: usize,
+    pub slots: usize,
+    /// Chunks that the view needs and the pool lacks.
+    pub wanted: usize,
+    /// Most pixels between neighbouring disks that the view asks for: `Settings::scan_spacing_px`, or
+    /// more when the budget or the pool cannot hold that.
+    pub spacing_px: f32,
 }
 
 #[repr(C)]
@@ -130,19 +125,89 @@ struct Params {
 }
 const PARAMS_SIZE: u64 = size_of::<Params>() as u64;
 
+/// One buffer of the pool.
 struct Part {
-    /// Per chunk: the cell edge that this frame's disks have to fill.
+    disks: wgpu::Buffer,
+    /// `ScanChunk` of each slot.
+    chunks: wgpu::Buffer,
+    slots: Range<u32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    key: Option<ScanKey>,
+    /// Last frame that drew the chunk or one below it.
+    used: u64,
+}
+
+/// Which chunks are on the GPU. When all slots are taken, the chunk that no frame needed for the
+/// longest time makes room.
+#[derive(Default)]
+struct Pool {
+    slots: Vec<Slot>,
+    place: HashMap<ScanKey, u32>,
+}
+
+impl Pool {
+    /// A slot for a new chunk and the chunk that had it. None when frames from `keep` on used all of
+    /// them.
+    fn take(&mut self, key: ScanKey, keep: u64) -> Option<(u32, Option<ScanKey>)> {
+        let free = |s: &Slot| s.key.is_none();
+        // Roots stay: every view of a scan starts there.
+        let old = |s: &Slot| s.used < keep && s.key.is_some_and(|k| k.1 != 0);
+        let (i, slot) = (self.slots.iter().enumerate())
+            .filter(|(_, s)| free(s) || old(s))
+            .min_by_key(|(_, s)| if free(s) { 0 } else { s.used + 1 })?;
+        let gone = slot.key;
+        if let Some(k) = gone {
+            self.place.remove(&k);
+        }
+        // Counts as used in the frame it came for.
+        self.slots[i] = Slot {
+            key: Some(key),
+            used: keep,
+        };
+        self.place.insert(key, i as u32);
+        Some((i as u32, gone))
+    }
+
+    fn touch(&mut self, key: ScanKey, frame: u64) {
+        if let Some(i) = self.place.get(&key) {
+            self.slots[*i as usize].used = frame;
+        }
+    }
+
+    fn has(&self, key: ScanKey) -> bool {
+        self.place.contains_key(&key)
+    }
+}
+
+/// A scan at a place in the scene.
+struct Placement {
+    tree: Arc<ScanTree>,
+    matrix: Mat3,
+    translation: Vec3,
+    scale: f32,
+    size: f32,
+    /// One per buffer of the pool.
+    parts: Vec<PlacedPart>,
+}
+
+struct PlacedPart {
+    /// Per slot: the cell edge that this frame's disks have to fill.
     fill: wgpu::Buffer,
     bg: wgpu::BindGroup,
-    source: PartBuffers,
-    /// World bounding sphere of each chunk.
-    bounds: Vec<Vec4>,
-    scale: f32,
-    /// (chunk, disks) drawn this frame.
+    /// (slot in the part, disks) drawn this frame.
     draws: Vec<(u32, u32)>,
-    /// Placement this part belongs to, and the index of its first disk there.
-    scan: usize,
-    first: u32,
+}
+
+impl Placement {
+    fn bounds(&self, i: u32) -> Vec4 {
+        let c = &self.tree.chunks[i as usize];
+        let half = c.size * 0.5;
+        let center = self.matrix * (Vec3::from(c.origin) + Vec3::splat(half)) + self.translation;
+        center.extend((half * 3f32.sqrt() + 2.0 * c.radius * self.size) * self.scale)
+    }
 }
 
 struct Targets {
@@ -158,6 +223,15 @@ pub(crate) struct ScanPass {
     color: wgpu::RenderPipeline,
     resolve: wgpu::RenderPipeline,
     parts: Vec<Part>,
+    pool: Pool,
+    placements: Vec<Placement>,
+    /// Chunks of all scans placed.
+    tree_chunks: usize,
+    /// Chunks the last frame lacked, the most missed first.
+    wanted: Vec<ScanKey>,
+    frame: u64,
+    /// First frame whose chunks have to stay: a pick waits for its answer, and ids name slots.
+    pinned: Option<u64>,
     /// Allocated while there are scans to draw.
     targets: Option<Targets>,
     /// Stands in for the id target in the pick pass when there are no scans: one zero texel.
@@ -175,27 +249,116 @@ fn keep(c: &ScanChunk, spacing: f32) -> (u32, f32) {
     }
 }
 
-/// Smallest spacing in pixels, from `min_px` up, at which `chunks` (each with its size of a pixel
-/// in scan units) stay within `budget` disks.
-fn fit_budget(chunks: &[(&ScanChunk, f32)], min_px: f32, budget: usize) -> f32 {
-    let total = |px: f32| chunks.iter().map(|(c, m)| keep(c, m * px).0 as usize).sum::<usize>();
-    if total(min_px) <= budget {
+/// A chunk in view that some detail needs, itself or as the way to its children.
+struct Seen {
+    placement: u32,
+    node: u32,
+    /// Size of a pixel at the chunk, in scan units.
+    pixel: f32,
+    /// The chunk is reached when disks have to lie closer than this many pixels.
+    below: f32,
+    /// Its children in view, in the list of all.
+    children: Range<u32>,
+}
+
+impl Seen {
+    /// Spacing in pixels from which on the chunk is dense enough and its children are not needed.
+    fn enough(&self, node: &ScanNode) -> f32 {
+        if node.children == 0 {
+            0.0
+        } else {
+            node.spacing / self.pixel
+        }
+    }
+}
+
+/// Disks and chunks that the view needs at a spacing of `px`.
+fn cost(seen: &[Seen], trees: &[&ScanTree], px: f32) -> (usize, usize) {
+    let (mut disks, mut chunks) = (0, 0);
+    for s in seen.iter().filter(|s| px < s.below) {
+        let tree = trees[s.placement as usize];
+        chunks += 1;
+        if px >= s.enough(&tree.nodes[s.node as usize]) {
+            disks += keep(&tree.chunks[s.node as usize], s.pixel * px).0 as usize;
+        }
+    }
+    (disks, chunks)
+}
+
+/// Smallest spacing in pixels, from `min_px` up, at which the view stays within `budget` disks and
+/// `slots` chunks.
+fn fit_budget(seen: &[Seen], trees: &[&ScanTree], min_px: f32, budget: usize, slots: usize) -> f32 {
+    // One disk of each root is the least there is, whatever the budget.
+    let fits = |px: f32| {
+        let (disks, chunks) = cost(seen, trees, px);
+        disks <= budget.max(trees.len()) && chunks <= slots.max(trees.len())
+    };
+    if fits(min_px) {
         return min_px;
     }
     let (mut lo, mut hi) = (min_px, min_px * 2.0);
-    // One disk per chunk is the least there is, whatever the budget.
-    while total(hi) > budget.max(chunks.len()) && hi.is_finite() {
+    while !fits(hi) && hi.is_finite() {
         (lo, hi) = (hi, hi * 2.0);
     }
     for _ in 0..12 {
         let mid = 0.5 * (lo + hi);
-        if total(mid) > budget.max(chunks.len()) {
-            lo = mid
-        } else {
-            hi = mid
-        }
+        if fits(mid) { hi = mid } else { lo = mid }
     }
     hi
+}
+
+/// What a frame draws and lacks.
+#[derive(Default)]
+struct Choice {
+    /// Places in the list of seen chunks.
+    draw: Vec<u32>,
+    /// (how many times too coarse its place is drawn, chunk).
+    wanted: Vec<(f32, ScanKey)>,
+}
+
+/// Walks from the roots, the first `roots` of `seen`, to the chunks that are dense enough at `px` or
+/// the last ones on the way that the pool has.
+fn choose(seen: &[Seen], roots: usize, trees: &[&ScanTree], px: f32, pool: &mut Pool, frame: u64) -> Choice {
+    let mut out = Choice::default();
+    let key = |i: u32| {
+        let s = &seen[i as usize];
+        (trees[s.placement as usize].id, s.node)
+    };
+    let mut stack: Vec<u32> = (0..roots as u32).collect();
+    for i in &stack {
+        if !pool.has(key(*i)) {
+            out.wanted.push((f32::INFINITY, key(*i)));
+        }
+    }
+    stack.retain(|i| pool.has(key(*i)));
+    while let Some(i) = stack.pop() {
+        let s = &seen[i as usize];
+        pool.touch(key(i), frame);
+        let enough = s.enough(&trees[s.placement as usize].nodes[s.node as usize]);
+        if px >= enough {
+            out.draw.push(i);
+            continue;
+        }
+        let lacking = out.wanted.len();
+        for c in s.children.clone() {
+            if pool.has(key(c)) {
+                // The others may take a while: these must still be there then.
+                pool.touch(key(c), frame);
+            } else {
+                out.wanted.push((enough / px, key(c)));
+            }
+        }
+        if out.wanted.len() == lacking {
+            stack.extend(s.children.clone());
+        } else {
+            out.draw.push(i);
+        }
+    }
+    out.wanted.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Two placements of a scan can want the same chunk.
+    let mut once = HashSet::with_capacity(out.wanted.len());
+    out.wanted.retain(|(_, k)| once.insert(*k));
+    out
 }
 
 pub(crate) struct View<'a> {
@@ -205,6 +368,44 @@ pub(crate) struct View<'a> {
     pub focal: f32,
     pub min_px: f32,
     pub budget: usize,
+}
+
+/// The chunks in view that a spacing of `min_px` or more can need. The roots come first, and the
+/// children of a chunk follow each other.
+fn look(placements: &[Placement], view: &View) -> (Vec<Seen>, usize) {
+    let see = |placement: usize, node: u32, below: f32| -> Option<Seen> {
+        let p = &placements[placement];
+        let sphere = p.bounds(node);
+        let c = sphere.truncate();
+        if view.planes.iter().any(|q| q.truncate().dot(c) + q.w < -sphere.w) {
+            return None;
+        }
+        // The nearest point of the chunk decides, so no part of it is too coarse.
+        let dist = ((c - view.eye).length() - sphere.w).max(0.05);
+        Some(Seen {
+            placement: placement as u32,
+            node,
+            pixel: dist / view.focal / p.scale,
+            below,
+            children: 0..0,
+        })
+    };
+    let mut seen: Vec<Seen> = (0..placements.len()).filter_map(|p| see(p, 0, f32::INFINITY)).collect();
+    let roots = seen.len();
+    let mut i = 0;
+    while i < seen.len() {
+        let s = &seen[i];
+        let placement = s.placement as usize;
+        let node = placements[placement].tree.nodes[s.node as usize];
+        let below = s.below.min(s.enough(&node));
+        if below > view.min_px {
+            let first = seen.len() as u32;
+            seen.extend((node.first..node.first + node.children).filter_map(|c| see(placement, c, below)));
+            seen[i].children = first..seen.len() as u32;
+        }
+        i += 1;
+    }
+    (seen, roots)
 }
 
 impl ScanPass {
@@ -310,6 +511,12 @@ impl ScanPass {
             color,
             resolve,
             parts: Vec::new(),
+            pool: Pool::default(),
+            placements: Vec::new(),
+            tree_chunks: 0,
+            wanted: Vec::new(),
+            frame: 0,
+            pinned: None,
             targets: None,
             no_ids,
             stats: ScanStats::default(),
@@ -321,7 +528,16 @@ impl ScanPass {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.parts.is_empty()
+        self.placements.is_empty()
+    }
+
+    pub fn wanted(&self) -> &[ScanKey] {
+        &self.wanted
+    }
+
+    /// Keeps the chunks of the last frame in their slots until `false` is given.
+    pub fn pin(&mut self, on: bool) {
+        self.pinned = on.then_some(self.frame);
     }
 
     pub fn stats(&self) -> ScanStats {
@@ -330,7 +546,7 @@ impl ScanPass {
 
     /// Allocates the size-dependent targets while there are scans and frees them otherwise.
     pub fn rebuild_targets(&mut self, device: &wgpu::Device, lighting: &wgpu::Buffer, size: (u32, u32)) {
-        self.targets = (!self.parts.is_empty()).then(|| {
+        self.targets = (!self.placements.is_empty()).then(|| {
             let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
             let view = |label, format| target(device, label, size, 1, format, usage).create_view(&Default::default());
             let (ids, sums) = (view("scan ids", ID_FORMAT), view("scan sums", SUM_FORMAT));
@@ -347,137 +563,250 @@ impl ScanPass {
         });
     }
 
+    /// Replaces the placements. The pool grows up to `most` slots, as far as their scans can use them.
     pub fn set(
         &mut self,
         device: &wgpu::Device,
         camera: wgpu::BindingResource,
         lighting: &wgpu::Buffer,
         scans: &[ScanDraw],
+        most: usize,
     ) {
-        self.parts.clear();
         self.stats = ScanStats::default();
+        self.wanted.clear();
+        let trees: HashMap<u64, usize> = scans.iter().map(|s| (s.tree.id, s.tree.nodes.len())).collect();
+        self.tree_chunks = trees.values().sum();
+        // Chunks of hidden scans keep their slots while there is room.
+        let hidden = self.pool.place.keys().filter(|k| !trees.contains_key(&k.0)).count();
+        self.grow(device, (self.tree_chunks + hidden).min(most));
+
+        self.placements.clear();
+        if scans.is_empty() {
+            self.release();
+        }
         // Ids start at 1; 0 is no scan.
         let mut id = 1u32;
-        for (scan, s) in scans.iter().enumerate() {
-            let mut first = 0u32;
-            for b in &s.buffers.parts {
-                let m = s.rotation * s.scale;
-                let t = s.translation;
-                let row = |i: usize| [m.x_axis[i], m.y_axis[i], m.z_axis[i], t[i]];
-                let linear = |c: [u8; 3]| {
-                    let [r, g, b] = c.map(crate::renderer::srgb_to_linear);
-                    [r, g, b, 1.0]
-                };
-                let params = Params {
-                    rows: [row(0), row(1), row(2)],
-                    style: [
-                        s.scale,
-                        s.size.max(0.01),
-                        s.shade.clamp(0.0, 1.0),
-                        s.color_by as u32 as f32,
-                    ],
-                    range: [s.range[0], s.range[1], 0.0, 0.0],
-                    solid: linear(s.solid),
-                    stops: s.stops.map(linear),
-                    first_id: [id, 0, 0, 0],
-                };
-                let params = init_buffer(
-                    device,
-                    "scan params",
-                    bytemuck::bytes_of(&params),
-                    wgpu::BufferUsages::UNIFORM,
+        for s in scans {
+            let ids = (self.pool.slots.len() * SCAN_CHUNK_DISKS) as u32;
+            let Some(next) = id.checked_add(ids) else {
+                log::error!(
+                    "more than {} scans in one scene: the rest is not drawn",
+                    self.placements.len()
                 );
-                let fill = empty_buffer(
-                    device,
-                    "scan fill",
-                    b.table.len() as u64 * 4,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                );
-                let bg = bind_group_entries(
-                    device,
-                    &self.draw_layout,
-                    &[
-                        camera.clone(),
-                        params.as_entire_binding(),
-                        b.disks.as_entire_binding(),
-                        b.chunks.as_entire_binding(),
-                        fill.as_entire_binding(),
-                        lighting.as_entire_binding(),
-                    ],
-                );
-                let bounds = b
-                    .table
-                    .iter()
-                    .map(|c| {
-                        let half = c.size * 0.5;
-                        let center = m * (Vec3::from(c.origin) + Vec3::splat(half)) + t;
-                        center.extend((half * 3f32.sqrt() + 2.0 * c.radius * s.size) * s.scale)
-                    })
-                    .collect();
-                let disks: u32 = b.table.iter().map(|c| c.count).sum();
-                self.parts.push(Part {
-                    fill,
-                    bg,
-                    source: b.clone(),
-                    bounds,
-                    scale: s.scale,
-                    draws: Vec::new(),
-                    scan,
-                    first,
-                });
-                first += disks;
-                id += disks;
-            }
+                break;
+            };
+            let m = s.rotation * s.scale;
+            let t = s.translation;
+            let row = |i: usize| [m.x_axis[i], m.y_axis[i], m.z_axis[i], t[i]];
+            let linear = |c: [u8; 3]| {
+                let [r, g, b] = c.map(crate::renderer::srgb_to_linear);
+                [r, g, b, 1.0]
+            };
+            let params = Params {
+                rows: [row(0), row(1), row(2)],
+                style: [
+                    s.scale,
+                    s.size.max(0.01),
+                    s.shade.clamp(0.0, 1.0),
+                    s.color_by as u32 as f32,
+                ],
+                range: [s.range[0], s.range[1], 0.0, 0.0],
+                solid: linear(s.solid),
+                stops: s.stops.map(linear),
+                first_id: [0; 4],
+            };
+            let parts = self
+                .parts
+                .iter()
+                .map(|p| {
+                    let first_id = id + p.slots.start * SCAN_CHUNK_DISKS as u32;
+                    let params = Params {
+                        first_id: [first_id, 0, 0, 0],
+                        ..params
+                    };
+                    let params = init_buffer(
+                        device,
+                        "scan params",
+                        bytemuck::bytes_of(&params),
+                        wgpu::BufferUsages::UNIFORM,
+                    );
+                    let fill = empty_buffer(
+                        device,
+                        "scan fill",
+                        p.slots.len() as u64 * 4,
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    );
+                    let bg = bind_group_entries(
+                        device,
+                        &self.draw_layout,
+                        &[
+                            camera.clone(),
+                            params.as_entire_binding(),
+                            p.disks.as_entire_binding(),
+                            p.chunks.as_entire_binding(),
+                            fill.as_entire_binding(),
+                            lighting.as_entire_binding(),
+                        ],
+                    );
+                    PlacedPart {
+                        fill,
+                        bg,
+                        draws: Vec::new(),
+                    }
+                })
+                .collect();
+            self.placements.push(Placement {
+                tree: s.tree.clone(),
+                matrix: m,
+                translation: t,
+                scale: s.scale,
+                size: s.size,
+                parts,
+            });
+            id = next;
+        }
+    }
+
+    /// Adds slots until there are `wanted`.
+    fn grow(&mut self, device: &wgpu::Device, wanted: usize) {
+        while self.pool.slots.len() < wanted {
+            let have = self.pool.slots.len();
+            let n = (wanted - have).min(PART_SLOTS);
+            let buffer = |label, size: usize| {
+                let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+                empty_buffer(device, label, (n * size) as u64, usage)
+            };
+            self.parts.push(Part {
+                disks: buffer("scan disks", SCAN_CHUNK_DISKS * size_of::<[u32; 4]>()),
+                chunks: buffer("scan chunks", size_of::<ScanChunk>()),
+                slots: have as u32..(have + n) as u32,
+            });
+            self.pool.slots.resize(have + n, Slot::default());
+        }
+    }
+
+    /// Puts the disks of a chunk into the pool. Returns the chunk that had to leave for it, or an
+    /// error when the pool has no room now.
+    pub fn load(
+        &mut self,
+        queue: &wgpu::Queue,
+        tree: &ScanTree,
+        node: u32,
+        disks: &[[u32; 4]],
+    ) -> Result<Option<ScanKey>, ScanPoolFull> {
+        let chunk = &tree.chunks[node as usize];
+        assert_eq!(disks.len(), chunk.count as usize, "disks of chunk {node}");
+        let key = (tree.id, node);
+        if self.pool.has(key) {
+            return Ok(None);
+        }
+        let keep = self.pinned.unwrap_or(self.frame).min(self.frame);
+        let (slot, gone) = self.pool.take(key, keep).ok_or(ScanPoolFull)?;
+        let part = self
+            .parts
+            .iter()
+            .find(|p| p.slots.contains(&slot))
+            .expect("slots lie in parts");
+        let at = (slot - part.slots.start) as u64;
+        queue.write_buffer(
+            &part.disks,
+            at * (SCAN_CHUNK_DISKS * size_of::<[u32; 4]>()) as u64,
+            bytemuck::cast_slice(disks),
+        );
+        queue.write_buffer(
+            &part.chunks,
+            at * size_of::<ScanChunk>() as u64,
+            bytemuck::bytes_of(chunk),
+        );
+        Ok(gone)
+    }
+
+    /// Frees the slots of a scan, and the pool with the last one.
+    pub fn forget(&mut self, id: u64) {
+        self.pool.place.retain(|k, _| k.0 != id);
+        for s in self.pool.slots.iter_mut().filter(|s| s.key.is_some_and(|k| k.0 == id)) {
+            *s = Slot::default();
+        }
+        self.release();
+    }
+
+    /// Frees the pool when nothing is in it and nothing will come.
+    fn release(&mut self) {
+        if self.pool.place.is_empty() && self.placements.is_empty() {
+            self.parts.clear();
+            self.pool = Pool::default();
         }
     }
 
     /// Chooses this frame's chunks and disk counts.
     pub fn prepare(&mut self, queue: &wgpu::Queue, view: &View) {
-        let mut seen: Vec<(&ScanChunk, f32)> = Vec::new();
-        let mut at: Vec<(usize, u32)> = Vec::new();
-        for (p, part) in self.parts.iter().enumerate() {
-            for (i, (sphere, chunk)) in part.bounds.iter().zip(&part.source.table).enumerate() {
-                let c = sphere.truncate();
-                if view.planes.iter().any(|q| q.truncate().dot(c) + q.w < -sphere.w) {
-                    continue;
-                }
-                // The nearest point of the chunk decides, so no part of it is too coarse.
-                let dist = ((c - view.eye).length() - sphere.w).max(0.05);
-                seen.push((chunk, dist / view.focal / part.scale));
-                at.push((p, i as u32));
+        self.frame += 1;
+        let (seen, roots) = look(&self.placements, view);
+        let trees: Vec<&ScanTree> = self.placements.iter().map(|p| &*p.tree).collect();
+        let slots = match self.pool.slots.len() {
+            // All fit, and placements of one scan share them.
+            n if self.tree_chunks <= n => usize::MAX,
+            // Some stay free for chunks on their way.
+            n => n * 9 / 10,
+        };
+        let px = fit_budget(&seen, &trees, view.min_px, view.budget, slots);
+        let choice = choose(&seen, roots, &trees, px, &mut self.pool, self.frame);
+        // A parent that stands in for children has more disks than those of them in view.
+        let count = |px: f32| -> usize {
+            let n = |i: &u32| {
+                let s = &seen[*i as usize];
+                keep(&trees[s.placement as usize].chunks[s.node as usize], s.pixel * px).0 as usize
+            };
+            choice.draw.iter().map(n).sum()
+        };
+        let mut coarse = px;
+        while count(coarse) > view.budget.max(choice.draw.len()) {
+            coarse *= 1.1;
+        }
+        self.stats = ScanStats {
+            drawn_disks: count(coarse),
+            drawn_chunks: choice.draw.len(),
+            loaded_chunks: self.pool.place.len(),
+            slots: self.pool.slots.len(),
+            wanted: choice.wanted.len(),
+            spacing_px: px,
+        };
+        self.wanted = choice.wanted.into_iter().map(|w| w.1).collect();
+        let mut fill: Vec<Vec<f32>> = Vec::new();
+        for p in &mut self.placements {
+            for (part, placed) in self.parts.iter().zip(&mut p.parts) {
+                placed.draws.clear();
+                fill.push(vec![0.0; part.slots.len()]);
             }
         }
-        let px = fit_budget(&seen, view.min_px, view.budget);
-        let mut fill: Vec<Vec<f32>> = self.parts.iter().map(|p| vec![0.0; p.bounds.len()]).collect();
-        let mut draws: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.parts.len()];
-        self.stats = ScanStats {
-            disks: self
+        let parts = self.parts.len();
+        for i in choice.draw {
+            let s = &seen[i as usize];
+            let p = &mut self.placements[s.placement as usize];
+            let (n, cell) = keep(&p.tree.chunks[s.node as usize], s.pixel * coarse);
+            let slot = self.pool.place[&(p.tree.id, s.node)];
+            let at = self
                 .parts
                 .iter()
-                .flat_map(|p| &p.source.table)
-                .map(|c| c.count as usize)
-                .sum(),
-            chunks: self.parts.iter().map(|p| p.bounds.len()).sum(),
-            drawn_chunks: seen.len(),
-            drawn_disks: 0,
-        };
-        for ((chunk, m), (p, i)) in seen.iter().zip(at) {
-            let (n, cell) = keep(chunk, m * px);
-            fill[p][i as usize] = cell;
-            draws[p].push((i, n));
-            self.stats.drawn_disks += n as usize;
+                .position(|p| p.slots.contains(&slot))
+                .expect("slots lie in parts");
+            let slot = slot - self.parts[at].slots.start;
+            fill[s.placement as usize * parts + at][slot as usize] = cell;
+            p.parts[at].draws.push((slot, n));
         }
-        for ((part, f), d) in self.parts.iter_mut().zip(&fill).zip(draws) {
-            queue.write_buffer(&part.fill, 0, bytemuck::cast_slice(f));
-            part.draws = d;
+        for (placed, fill) in self.placements.iter().flat_map(|p| &p.parts).zip(&fill) {
+            if !placed.draws.is_empty() {
+                queue.write_buffer(&placed.fill, 0, bytemuck::cast_slice(fill));
+            }
         }
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass) {
-        for part in self.parts.iter().filter(|p| !p.draws.is_empty()) {
+        let parts = self.placements.iter().flat_map(|p| &p.parts);
+        for part in parts.filter(|p| !p.draws.is_empty()) {
             pass.set_bind_group(0, &part.bg, &[0]);
-            for (chunk, n) in &part.draws {
-                let first = chunk * SCAN_CHUNK_DISKS as u32;
+            for (slot, n) in &part.draws {
+                let first = slot * SCAN_CHUNK_DISKS as u32;
                 pass.draw(0..6, first..first + n);
             }
         }
@@ -529,28 +858,21 @@ impl ScanPass {
         });
     }
 
-    /// (placement, disk within it) of a nonzero id from the id target.
-    pub fn locate(&self, id: u32) -> Option<(usize, u32)> {
-        locate(
-            self.parts
-                .iter()
-                .map(|p| (p.scan, p.first, p.source.table.iter().map(|c| c.count).sum())),
-            id,
-        )
+    /// (placement, node, disk within its chunk) of a nonzero id from the id target.
+    pub fn locate(&self, id: u32) -> Option<(usize, u32, u32)> {
+        let rest = id.checked_sub(1)?;
+        let slots = self.pool.slots.len();
+        let (slot, disk) = (rest as usize / SCAN_CHUNK_DISKS, rest % SCAN_CHUNK_DISKS as u32);
+        let placement = slot.checked_div(slots)?;
+        let tree = &self.placements.get(placement)?.tree;
+        let (scan, node) = self.pool.slots[slot % slots].key?;
+        (scan == tree.id && disk < tree.chunks[node as usize].count).then_some((placement, node, disk))
     }
 }
 
-/// `parts`: placement, index of the first disk in it, disk count; ids run through them from 1.
-fn locate(parts: impl Iterator<Item = (usize, u32, u32)>, id: u32) -> Option<(usize, u32)> {
-    let mut rest = id.checked_sub(1)?;
-    for (scan, first, n) in parts {
-        if rest < n {
-            return Some((scan, first + rest));
-        }
-        rest -= n;
-    }
-    None
-}
+/// Every slot of the pool holds a chunk that the current view needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanPoolFull;
 
 #[cfg(test)]
 mod tests {
@@ -576,26 +898,146 @@ mod tests {
         assert_eq!(keep(&c, 5.0), (1, 1.0));
     }
 
-    #[test]
-    fn budget_holds_and_is_used() {
-        let c = chunk();
-        let chunks: Vec<_> = (0..3000).map(|i| (&c, 1e-4 + i as f32 * 1e-5)).collect();
-        let px = fit_budget(&chunks, 1.5, 2_000_000);
-        let n: usize = chunks.iter().map(|(c, m)| keep(c, m * px).0 as usize).sum();
-        assert!((1_900_000..=2_000_000).contains(&n), "{n}");
-        assert_eq!(fit_budget(&chunks, 1.5, usize::MAX), 1.5);
-        // An impossible budget ends with one disk per chunk.
-        assert!(fit_budget(&chunks, 1.5, 1).is_finite());
+    /// A tree of flat 4 x 4 m tiles: 1 root, 8 nodes and 64 leaves with 1 cm between their disks.
+    fn tree(id: u64) -> ScanTree {
+        let mut t = ScanTree {
+            id,
+            chunks: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let mut first = 1;
+        for (n, spacing) in [(1u32, 0.08), (8, 0.028), (64, 0.0)] {
+            for i in 0..n {
+                let at = if n == 1 { 0.0 } else { (i as f32 / n as f32) * 4.0 };
+                t.chunks.push(ScanChunk {
+                    origin: [at, 0.0, 0.0],
+                    size: if n == 1 { 4.0 } else { 4.0 / (n as f32).sqrt() },
+                    radius: 0.01,
+                    ..chunk()
+                });
+                let children = if n < 64 { 8 } else { 0 };
+                t.nodes.push(ScanNode {
+                    spacing,
+                    first: if children > 0 { first } else { 0 },
+                    children,
+                });
+                first += children;
+            }
+        }
+        t
+    }
+
+    fn placed(tree: &Arc<ScanTree>, x: f32) -> Placement {
+        Placement {
+            tree: tree.clone(),
+            matrix: Mat3::IDENTITY,
+            translation: Vec3::X * x,
+            scale: 1.0,
+            size: 1.0,
+            parts: Vec::new(),
+        }
+    }
+
+    /// Looks at the tiles from `far` meters above, with everything in view.
+    fn from_above(placements: &[Placement], far: f32, min_px: f32) -> (Vec<Seen>, usize) {
+        look(
+            placements,
+            &View {
+                planes: &[Vec4::new(0.0, 0.0, 0.0, 1.0); 6],
+                eye: Vec3::new(2.0, 2.0, far),
+                focal: 800.0,
+                min_px,
+                budget: 0,
+            },
+        )
+    }
+
+    /// The disks of `choice` cover the scan once: leaves below the drawn chunks, counted.
+    fn covered(t: &ScanTree, seen: &[Seen], choice: &Choice) -> Vec<u32> {
+        let mut leaves = Vec::new();
+        for i in &choice.draw {
+            let mut stack = vec![seen[*i as usize].node];
+            while let Some(n) = stack.pop() {
+                let node = t.nodes[n as usize];
+                if node.children == 0 {
+                    leaves.push(n);
+                }
+                stack.extend(node.first..node.first + node.children);
+            }
+        }
+        leaves.sort_unstable();
+        leaves
     }
 
     #[test]
-    fn ids_map_back_to_placement_and_disk() {
-        let parts = [(0, 0, 10), (0, 10, 5), (1, 0, 3)];
-        let at = |id| locate(parts.into_iter(), id);
-        assert_eq!(at(0), None);
-        assert_eq!(at(1), Some((0, 0)));
-        assert_eq!(at(11), Some((0, 10)));
-        assert_eq!(at(16), Some((1, 0)));
-        assert_eq!(at(19), None);
+    fn detail_arrives_from_coarse_to_fine_without_holes() {
+        let t = Arc::new(tree(7));
+        let scene = [placed(&t, 0.0)];
+        let (seen, roots) = from_above(&scene, 5.0, 1.0);
+        assert_eq!((seen.len(), roots), (73, 1));
+        let mut pool = Pool {
+            slots: vec![Slot::default(); 80],
+            ..Default::default()
+        };
+        let c = choose(&seen, roots, &[&t], 1.0, &mut pool, 1);
+        assert!(c.draw.is_empty());
+        assert_eq!(c.wanted, [(f32::INFINITY, (7, 0))]);
+        let all: Vec<u32> = (9..73).collect();
+        let mut frames = 1;
+        loop {
+            // Three chunks arrive per frame, in the order they were asked for.
+            let c = choose(&seen, roots, &[&t], 1.0, &mut pool, frames);
+            for (_, key) in c.wanted.iter().take(3) {
+                assert!(pool.take(*key, frames).is_some());
+            }
+            frames += 1;
+            let c = choose(&seen, roots, &[&t], 1.0, &mut pool, frames);
+            assert_eq!(covered(&t, &seen, &c), all, "frame {frames}");
+            if c.wanted.is_empty() {
+                assert_eq!(c.draw.len(), 64, "all leaves in the end");
+                break;
+            }
+        }
+        assert!((26..30).contains(&frames), "73 chunks, up to 3 a frame, took {frames}");
+        // From afar the root is enough, and the rest stays for later.
+        let (seen, roots) = from_above(&scene, 500.0, 1.0);
+        let c = choose(&seen, roots, &[&t], 1.0, &mut pool, frames + 1);
+        assert_eq!((c.draw.len(), c.wanted.len(), pool.place.len()), (1, 0, 73));
+    }
+
+    #[test]
+    fn the_least_needed_chunk_leaves_first() {
+        let mut pool = Pool {
+            slots: vec![Slot::default(); 3],
+            ..Default::default()
+        };
+        for (n, frame) in [(0, 1), (1, 2), (2, 3)] {
+            assert_eq!(pool.take((1, n), frame).map(|t| t.1), Some(None));
+        }
+        pool.touch((1, 1), 5);
+        // The root is the oldest and stays.
+        assert_eq!(pool.take((1, 3), 5), Some((2, Some((1, 2)))));
+        assert!(pool.has((1, 3)) && !pool.has((1, 2)));
+        assert_eq!(pool.take((1, 4), 5), None, "all of them are in use");
+        assert_eq!(pool.take((1, 4), 6).and_then(|t| t.1), Some((1, 1)));
+    }
+
+    #[test]
+    fn budget_and_slots_hold_and_are_used() {
+        let t = Arc::new(tree(1));
+        let scene: Vec<Placement> = (0..40).map(|i| placed(&t, i as f32 * 4.0)).collect();
+        let trees: Vec<&ScanTree> = scene.iter().map(|p| &*p.tree).collect();
+        let (seen, _) = from_above(&scene, 8.0, 1.0);
+        let all = cost(&seen, &trees, 1.0);
+        assert_eq!(fit_budget(&seen, &trees, 1.0, usize::MAX, usize::MAX), 1.0);
+        let px = fit_budget(&seen, &trees, 1.0, all.0 / 3, usize::MAX);
+        let (disks, _) = cost(&seen, &trees, px);
+        assert!((all.0 / 10..=all.0 / 3).contains(&disks), "{disks} of {}", all.0);
+        let px = fit_budget(&seen, &trees, 1.0, usize::MAX, 500);
+        let (_, chunks) = cost(&seen, &trees, px);
+        assert!((200..=500).contains(&chunks), "{chunks}");
+        // An impossible budget ends with a disk per scan.
+        let px = fit_budget(&seen, &trees, 1.0, 1, 1);
+        assert_eq!(cost(&seen, &trees, px), (40, 40));
     }
 }

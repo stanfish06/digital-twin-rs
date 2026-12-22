@@ -1,6 +1,6 @@
-//! Point cloud files to one in-memory form.
+//! Reads point cloud files in blocks, so that a file can be larger than memory.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 /// Position of a point the file marks as invalid. It stays in the list, so that indices match the
@@ -8,128 +8,112 @@ use std::path::Path;
 const MISSING: [f64; 3] = [f64::NAN; 3];
 
 /// Color of a point without one in a file whose other points have some.
-const NO_COLOR: [u8; 3] = [128; 3];
+pub const NO_COLOR: [u16; 3] = [128; 3];
 
-/// Points in source coordinates. A missing intensity is NaN. Attribute lists are empty or as long as `positions`.
+/// Points per block.
+const BLOCK: usize = 1 << 20;
+
+/// Points in source coordinates. A missing intensity is NaN. Attribute lists are empty or as long as
+/// `positions`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PointCloud {
     pub positions: Vec<[f64; 3]>,
-    pub rgb: Vec<[u8; 3]>,
+    /// 8-bit values, or 16-bit ones of a LAS file.
+    pub rgb: Vec<[u16; 3]>,
     pub intensity: Vec<f32>,
     pub class: Vec<u8>,
 }
 
-/// Reads a LAS, LAZ, E57 or PLY file, chosen by extension.
-pub fn read_points(path: &Path) -> Result<PointCloud> {
+/// Hands the points of a LAS, LAZ, E57 or PLY file, chosen by extension, to `each` block by block,
+/// in the order of the file.
+pub fn read_blocks(path: &Path, each: &mut dyn FnMut(PointCloud) -> Result<()>) -> Result<()> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let cloud = match ext.as_str() {
-        "las" | "laz" => read_las(path),
-        "e57" => read_e57(path),
+    match ext.as_str() {
+        "las" | "laz" => read_las(path, each),
+        "e57" => read_e57(path, each),
         "ply" => std::fs::read(path)
             .map_err(Into::into)
-            .and_then(|b| crate::ply::read(&b)),
+            .and_then(|b| crate::ply::read(&b))
+            .and_then(each),
         _ => bail!("{}: point clouds are .las, .laz, .e57 or .ply", path.display()),
     }
-    .with_context(|| format!("reading {}", path.display()))?;
-    let n = cloud.positions.len();
-    ensure!(n > 0, "{} has no points", path.display());
-    ensure!(
-        u32::try_from(n).is_ok(),
-        "{} has {n} points, more than 32-bit indices reach",
-        path.display()
-    );
-    Ok(cloud)
+    .with_context(|| format!("reading {}", path.display()))
 }
 
 /// ASPRS classes of returns the producer marked as noise (low and high).
 const LAS_NOISE: [u8; 2] = [7, 18];
 
-fn read_las(path: &Path) -> Result<PointCloud> {
-    const BLOCK: u64 = 1 << 20;
+fn read_las(path: &Path, each: &mut dyn FnMut(PointCloud) -> Result<()>) -> Result<()> {
     let mut reader = las::Reader::from_path(path)?;
-    let mut out = PointCloud::default();
-    let mut wide: Vec<(u16, u16, u16)> = Vec::new();
     loop {
-        let block = reader.read_points(BLOCK)?;
+        let block = reader.read_points(BLOCK as u64)?;
         if block.is_empty() {
-            break;
+            return Ok(());
         }
-        let xyz = block.x().zip(block.y()).zip(block.z()).map(|((x, y), z)| [x, y, z]);
-        out.positions.extend(xyz);
-        out.intensity.extend(block.intensity().map(f32::from));
-        out.class.extend(block.classification());
-        wide.extend(block.rgb().into_iter().flatten());
-    }
-    for (p, _) in out
-        .positions
-        .iter_mut()
-        .zip(&out.class)
-        .filter(|(_, c)| LAS_NOISE.contains(c))
-    {
-        *p = MISSING;
-    }
-    if wide.len() == out.positions.len() {
-        // LAS color is 16-bit, but some writers store 8-bit values in it.
-        let shift = if wide.iter().all(|(r, g, b)| *r.max(g).max(b) < 256) {
-            0
-        } else {
-            8
+        let mut out = PointCloud {
+            positions: block
+                .x()
+                .zip(block.y())
+                .zip(block.z())
+                .map(|((x, y), z)| [x, y, z])
+                .collect(),
+            rgb: block.rgb().into_iter().flatten().map(|(r, g, b)| [r, g, b]).collect(),
+            intensity: block.intensity().map(f32::from).collect(),
+            class: block.classification().collect(),
         };
-        out.rgb = wide
-            .iter()
-            .map(|(r, g, b)| [*r, *g, *b].map(|v| (v >> shift) as u8))
-            .collect();
+        for (p, _) in out
+            .positions
+            .iter_mut()
+            .zip(&out.class)
+            .filter(|(_, c)| LAS_NOISE.contains(c))
+        {
+            *p = MISSING;
+        }
+        each(out)?;
     }
-    // The fields always exist; all zero means the scanner wrote none.
-    if out.intensity.iter().all(|v| *v == 0.0) {
-        out.intensity.clear();
-    }
-    if out.class.iter().all(|c| *c == 0) {
-        out.class.clear();
-    }
-    if out.rgb.iter().flatten().all(|c| *c == 0) {
-        out.rgb.clear();
-    }
-    Ok(out)
 }
 
 /// Every scan of the file, each moved by its pose into the common frame.
-fn read_e57(path: &Path) -> Result<PointCloud> {
+fn read_e57(path: &Path, each: &mut dyn FnMut(PointCloud) -> Result<()>) -> Result<()> {
     let mut reader = e57::E57Reader::from_file(path)?;
-    let mut out = PointCloud::default();
-    let (mut colored, mut measured) = (false, false);
     for pc in reader.pointclouds() {
         let mut points = reader.pointcloud_simple(&pc)?;
         // As in the file: the reader would make up grey colors, and scale intensities of a file
         // that states no limits by the range of f32.
         points.intensity_to_color(false);
         points.normalize_intensity(false);
-        for p in points {
-            let p = p?;
-            out.positions.push(match p.cartesian {
-                e57::CartesianCoordinate::Valid { x, y, z } => [x, y, z],
-                // A ray that hit nothing.
-                _ => MISSING,
-            });
-            // Single points and whole scans can lack an attribute that others have.
-            colored |= p.color.is_some();
-            measured |= p.intensity.is_some();
-            out.rgb.push(p.color.map_or(NO_COLOR, |c| {
-                [c.red, c.green, c.blue].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-            }));
-            out.intensity.push(p.intensity.unwrap_or(f32::NAN));
+        let mut points = points.peekable();
+        while points.peek().is_some() {
+            let mut out = PointCloud::default();
+            // Single points can lack an attribute that others have, and so can whole blocks.
+            let (mut colored, mut measured) = (false, false);
+            for p in points.by_ref().take(BLOCK) {
+                let p = p?;
+                out.positions.push(match p.cartesian {
+                    e57::CartesianCoordinate::Valid { x, y, z } => [x, y, z],
+                    // A ray that hit nothing.
+                    _ => MISSING,
+                });
+                colored |= p.color.is_some();
+                measured |= p.intensity.is_some();
+                out.rgb.push(p.color.map_or(NO_COLOR, |c| {
+                    [c.red, c.green, c.blue].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u16)
+                }));
+                out.intensity.push(p.intensity.unwrap_or(f32::NAN));
+            }
+            if !colored {
+                out.rgb.clear();
+            }
+            if !measured {
+                out.intensity.clear();
+            }
+            each(out)?;
         }
     }
-    if !colored {
-        out.rgb.clear();
-    }
-    if !measured {
-        out.intensity.clear();
-    }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -170,9 +154,15 @@ mod tests {
         }
         points.finalize().unwrap();
         file.finalize().unwrap();
-        let cloud = read_points(&path);
+        let mut blocks = Vec::new();
+        let read = read_blocks(&path, &mut |b| {
+            blocks.push(b);
+            Ok(())
+        });
         std::fs::remove_file(&path).unwrap();
-        cloud.unwrap()
+        read.unwrap();
+        assert_eq!(blocks.len(), 1);
+        blocks.remove(0)
     }
 
     #[test]
