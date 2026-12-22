@@ -47,6 +47,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D38 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
 | D43 | Agents find and read parts in short text, over HTTP and MCP | Screenshots and clicks, as computer-use agents work |
+| D44 | Agents of the twin run in a TypeScript package next to the runtime | a general agent framework connected over MCP |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -1097,4 +1098,38 @@ decision D43
   at crates/dt-api/src/mcp.rs "fn the_calls_in_the_skill_parse"
   at crates/dt-api/tests/agent.rs "fn mcp_serves_the_tools_and_the_skill"
   at scripts/check-find.ts "OVERVIEW_CHARS"
+```
+
+## D44. Agents of the twin run in a TypeScript package next to the runtime
+
+Context: a twin needs agents of its own, one for a robot, a line or the plant, that run without a person and without an outside program such as Claude Code. An outside agent (D43) starts when someone asks. An agent of the twin has to notice by itself, must not cost anything while nothing happens, and must not see or change more than it was given.
+
+Decision: a TypeScript package, `@digital-twin-rs/agent`, that runs as its own process next to the runtime and uses its public API. An app defines an agent as data (name, scope, wake conditions, mode, budget) with either a model, instructions and tools, or a function.
+
+- **Wake.** Limits on signals with a hold time, a value to rearm at and a recovery; events; clicks on the agent's own shapes; fixed intervals. Plain code checks them against the stream, so an idle agent calls no model. A bad or stale sample stops the hold time, and so does a lost connection.
+- **Runs.** One at a time. Wakes within the settle time go into one run, and those during a run into the next. A run gets what woke it, with the parts that each signal drives, and the agent's last 5 reports; it does not carry a conversation on. A failed run is repeated twice at most, after 30 s and 60 s, but not when a function of the app was called or the run is code, as that may have changed something outside the twin.
+- **Scope.** `find` and `read` take a `scope`, a node that limits the answers to itself and what it contains. The runtime applies it, and the client adds it to each request, so a model cannot leave it. The MCP tools do not list it.
+- **Mode.** `watch` reads. `guide` also draws, in one live layer with the agent's name. An agent clears its layer when it starts and stops. Writing signals waits for the runtime's write API.
+- **Budget.** Runs per hour, model calls per run and time per run. Wakes beyond it wait for the next free run; a question fails at once, since a person waits.
+- **Model.** An adapter gets instructions, a prompt and tools, and returns a text. It owns the loop, because providers differ in how a conversation has to be sent back. The adapter for Claude is a separate entry point with an optional dependency.
+- **Report.** The last message of a run. The app gets it as a callback, and the twin as the event `dt.agent.report`, which viewers' apps and other agents can listen to. An agent never wakes on its own events.
+
+Alternatives:
+
+- a general agent framework connected over MCP: it has the loop and the tools, but nothing that watches 10 Hz signals, holds a condition, limits a scope or draws. Those are most of this package. A framework can still be the model adapter.
+- Agents inside the runtime in Rust: a slow or failing agent would share a process with the signals, and model providers publish their SDKs for TypeScript and Python first.
+- The model polls the twin: each look costs tokens, and a short event falls between two looks.
+- One conversation that never ends: it grows until it has to be cut, and each wake pays for all of it.
+
+Consequences: with a hold and a settle time of 1 s each, the report of the example agent comes 2.2 s after the motor passes its limit. Instructions and tools are 14,400 characters, most of them the shape schema. The scope keeps an agent on its task; it is not access control, as the API has none yet (D12). Conditions and reports live in the process, so a restarted agent wakes again for what still holds. Shapes carry no text, so an app has to show the reports.
+
+```claim
+decision D44
+  at packages/agent/src/wake.ts "export class SignalWatch"
+  at packages/agent/src/lifecycle.ts "export function lifecycle"
+  at packages/agent/src/model.ts "export type Model"
+  at packages/agent/src/start.ts "dt.agent.report"
+  at crates/dt-api/src/agent.rs "struct Scope"
+  at crates/dt-api/tests/agent.rs "fn a_scope_hides_the_rest_of_the_twin"
+  at examples/agent/src/check.ts "a model cannot leave its scope"
 ```

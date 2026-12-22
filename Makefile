@@ -37,8 +37,14 @@ js-lint: ## Check TypeScript formatting (oxfmt) and lint (oxlint)
 	pnpm exec oxlint --deny-warnings $(JS_DIRS)
 
 .PHONY: test
-test: ## Run unit tests
+test: js-test ## Run unit tests
 	$(CARGO) test --workspace
+
+.PHONY: js-test
+js-test: ## Typecheck and test the agent SDK (packages/agent)
+	pnpm install --frozen-lockfile --silent
+	pnpm --filter @digital-twin-rs/agent typecheck
+	pnpm --filter @digital-twin-rs/agent test
 
 .PHONY: check
 check: lint test ## Lint and test; run before each commit
@@ -620,6 +626,53 @@ layers-viewer: ## Interactive viewer in which a scripted agent draws: click a sh
 	@set -e; \
 	$(call layers_agent); \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(LAYERS_CAMERAS) --view scene --connect $(STREAM) $(ARGS)
+
+# Agents that live in the twin (packages/agent, record D44), with the example in examples/agent.
+AGENT_API ?= 127.0.0.1:8326
+AGENT_CAMERA := --camera machine:23.4,4.6,3.6,28,10.8,1.6
+
+.PHONY: agent-build
+agent-build: ## Build the agent SDK (packages/agent)
+	pnpm install --frozen-lockfile --silent
+	pnpm --filter @digital-twin-rs/agent build
+
+.PHONY: agent-check
+agent-check: agent-build ## Agents of the SDK in a running twin, without a model: they wake on a hot motor, find the cause, mark it, answer a click, keep to their scope, come back after a lost connection and clean up (shots/agent)
+	$(CARGO) build --release -p dt-runtime
+	pnpm --filter agent-example typecheck
+	@set -e; \
+	$(CHECK_MODEL) --url http://$(AGENT_API) --free; \
+	./target/release/dt-runtime --listen $(AGENT_API) --document $(DOCUMENT) --parts 20000 & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(CHECK_MODEL) --url http://$(AGENT_API) --wait; \
+	kill -0 $$rt; \
+	pnpm --filter agent-example check --url http://$(AGENT_API) $(ARGS)
+
+# The shell gives background commands no input, so the agent gets the terminal through 3.
+define agent_run
+	exec 3<&0; \
+	$(CHECK_MODEL) --url http://$(API) --free; \
+	./target/release/dt-runtime --listen $(API) --document $(DOCUMENT) --parts 20000 & rt=$$!; \
+	trap 'kill $$ag $$rt 2>/dev/null || true' EXIT; \
+	$(CHECK_MODEL) --url http://$(API) --wait; \
+	kill -0 $$rt; \
+	node examples/agent/src/main.ts --url http://$(API) $(if $(filter 1,$(CLAUDE)),--claude) $(1) <&3 & ag=$$!
+endef
+
+.PHONY: agent-demo
+agent-demo: agent-build ## Viewer with an agent that looks after line 0: machine 2 fails after 5 s, the agent marks the cause, and a click on a mark is answered in this terminal (CLAUDE=1 lets Claude do it, which costs money)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(call agent_run,--quiet); \
+	$(RUN) ./target/release/dt-viewer --parts 20000 $(AGENT_CAMERA) --view machine --connect $(STREAM) $(ARGS)
+
+.PHONY: agent-shots
+agent-shots: agent-build ## Screenshots of agent-demo after the first failure (shots/agent)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/agent
+	@set -e; \
+	$(call agent_run,--quiet); sleep 18; \
+	$(RUN) ./target/release/dt-viewer --parts 20000 --width 1600 --height 900 $(AGENT_CAMERA) --views machine --frames 90 --connect $(STREAM) --shots shots/agent $(ARGS)
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000
