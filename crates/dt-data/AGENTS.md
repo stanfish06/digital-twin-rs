@@ -1,6 +1,6 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events, Rigid bodies) and records D14 to D16, D23, D25, D26, D31 and D33 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events) and records D14 to D16, D23, D25, D26, D31 and D33 in `docs/design.md`.
 
 ## Layout
 
@@ -11,6 +11,7 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/motion.rs`: `MotionSpec` (`motions`: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms, parents first), D31. A `pose` step reads seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` (`POSE_FIELDS`) and replaces the transform once all seven have values.
 - `src/sim.rs`: `SimSpec` and its parts (`sim`), `ParamValue` (constant or signal binding).
 - `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
+- `src/layer.rs`: live layers: `Shape` and `Form` with their checks and limits, `LayerChange`, `Layers` (`apply` with limits, `changes` since a `LayersSeen`, `follow` for those changes elsewhere). `src/layer.schema.json` is the schema that agents read; a test keeps both in step.
 - `src/physics.rs`: `PhysicsSpec` (`physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
 - `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (`groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).
 - `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, scans, splats, theme, groups, physics; `all_motions` adds the physics pose motions), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26), `PanelStyle` with `shape: Option<ShapeSpec>`, `Preset`, `DitherSpec`, `DeviceSpec`, `ramp` and `layered`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
