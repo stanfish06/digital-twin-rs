@@ -1,6 +1,6 @@
 // Pick: reads the visibility and depth texels under one pixel and writes what is there.
-// out: [0] 0 nothing, 1 a part, 2 a scan; [1] instance index, [2] PartId low, [3] PartId high,
-// [4] depth bits, [5] scan disk id.
+// out: [0] 0 nothing, 1 a part, 2 a scan, 3 a splat (written by splat.wgsl); [1] instance index, [2] PartId low, [3] PartId high,
+// [4] depth bits, [5] scan disk id or splat number.
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> instances: array<Instance>;

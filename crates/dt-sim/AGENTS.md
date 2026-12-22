@@ -7,7 +7,7 @@ Field-based simulation module: fixed-step solver scheduler, obstacle signed-dist
 - `src/field.rs`: `Provenance`, `FieldKind`, `FieldDesc`, `ParamDesc`, `ProbeDesc`.
 - `src/solver.rs`: `SolverDesc`, `StepCtx`, `ProbeSample`, `Solver` trait.
 - `src/scheduler.rs`: `Scheduler` fixed-dt accumulator with sub-step cap, pause, single-step, time scale and step budget.
-- `src/obstacle.rs`: `occupied_cells` (grid cells that scan points fill, D38), `ObstacleBox` and `ObstacleSdf` (exact 3-pass Felzenszwalb-Huttenlocher 3D Euclidean distance transform plus central-difference normals packed into `vec4<f32>` for WebGPU core storage reads).
+- `src/obstacle.rs`: `occupied_cells` (grid cells that scans and splats fill, D38), `ObstacleBox` and `ObstacleSdf` (exact 3-pass Felzenszwalb-Huttenlocher 3D Euclidean distance transform plus central-difference normals packed into `vec4<f32>` for WebGPU core storage reads).
 - `src/particles.rs`: `ParticleSolver`, `ParticleConfig`, `ParticleRecord` (48-byte GPU layout), `Emitter`, `WindParams`, `ParticleStats`, CPU field evaluator and async GPU probe readback.
 - `src/rigid.rs` (feature `rigid`): `RigidWorld` on rapier3d (`PhysicsWorld`): convex hull shapes (`add_hull`, a box for flat meshes), static, kinematic and dynamic bodies, ignore rules and mounted pairs (`Hooks`), impulses and resets, `step` with the exact touch test (`BEGIN_DIST`, `END_DIST`, `END_STEPS`) returning `ContactEvent`s, `touching`, `moved` (dynamic poses to report).
 - `src/shaders/advect.wgsl`, `src/shaders/probe.wgsl`: WebGPU core compute shaders for particle advection and probe sampling.

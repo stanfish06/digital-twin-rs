@@ -243,7 +243,13 @@ impl ScanManager {
                     cell.min_element()
                 );
             }
-            out.extend(dt_sim::occupied_cells(lo, hi, dims, points, min_points(cell, radius)));
+            out.extend(dt_sim::occupied_cells(
+                lo,
+                hi,
+                dims,
+                points.map(|p| (p, 1.0)),
+                min_points(cell, radius) as f32,
+            ));
         }
         out
     }

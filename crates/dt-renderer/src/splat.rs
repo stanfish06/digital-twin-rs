@@ -18,6 +18,8 @@ const SPLAT_BYTES: usize = 32;
 /// Most splats drawn per frame: their projected form fills the 128 MiB that a WebGPU storage
 /// binding holds by default.
 pub const MAX_DRAWN_SPLATS: usize = (128 << 20) / SPLAT_BYTES;
+/// Most chunks over all placements, so that every splat has its own 32-bit number.
+const MAX_CHUNKS: usize = u32::MAX as usize / SPLAT_CHUNK;
 /// Splats per instance of the draw; `BATCH` in splat.wgsl.
 const BATCH: u32 = 1024;
 /// Splats that the pick compares under a pixel; `PLACES` in splat.wgsl.
@@ -472,6 +474,11 @@ impl SplatPass {
 
     /// Replaces the placements. Call `rebuild_targets` when this returns true.
     pub fn set(&mut self, device: &wgpu::Device, draws: &[SplatDraw]) -> bool {
+        let draws = &draws[..numbered(
+            draws
+                .iter()
+                .map(|d| d.buffers.parts.iter().map(|p| p.chunks.len()).sum()),
+        )];
         self.parts.clear();
         self.count = 0;
         self.stats = SplatStats::default();
@@ -750,9 +757,33 @@ impl SplatPass {
     }
 }
 
+/// How many of the placements, given their chunks, can be numbered.
+fn numbered(chunks: impl Iterator<Item = usize>) -> usize {
+    let mut total = 0usize;
+    let (mut kept, mut left_out) = (0, 0);
+    for n in chunks {
+        total = total.saturating_add(n);
+        if total <= MAX_CHUNKS {
+            kept += 1;
+        } else {
+            left_out += 1;
+        }
+    }
+    if left_out > 0 {
+        log::error!("{left_out} splat placements are not drawn: more than {MAX_CHUNKS} chunks");
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placements_past_the_numbers_are_left_out() {
+        assert_eq!(numbered([245; 100].into_iter()), 100);
+        assert_eq!(numbered([245; 5000].into_iter()), MAX_CHUNKS / 245);
+    }
 
     #[test]
     fn chunks_outside_the_view_are_left_out() {

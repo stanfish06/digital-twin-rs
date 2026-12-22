@@ -263,7 +263,7 @@ Decision: write the splat passes in-house, for trained splats only; point clouds
 - **Depth.** Opaque parts and scans hide splats per pixel. Where splats cover more than half of a pixel, their mean depth hides paths, particles and panels.
 - **Budget.** At most `Settings.splat_budget` splats are drawn, 2M by default. Past it every chunk leaves out the same share, its least visible splats first.
 - **Updates.** `SplatBuffers::write_chunk` replaces one chunk of a placement without touching the others, so that splats can arrive while the scene is on screen.
-- **Document.** `splats` lists a file with the placement of D38, a `visible` value or signal, and `obstacle`: splats at least half opaque fill grid cells of a simulation (D17).
+- **Document.** `splats` lists a file with the placement of D38, a `visible` value or signal, and `obstacle`: grid cells of a simulation (D17) are solid where splats at least half opaque cover a tenth of a cell face, so a stray splat blocks nothing.
 - **Pick.** `dt.splat.click` names the splat that adds the most light to the pixel, by its index in the source file.
 
 Alternatives:
@@ -274,7 +274,7 @@ Alternatives:
 - Compositing after tone mapping, planned here at first: particles and panels in front of splats would need a second path after it.
 - One instance of six vertices per splat: 3.9M splats took 63 ms a frame, against 46 ms with indexed batches of 1,024.
 
-Consequences: on an Apple M1 Pro at 1600 x 900 the median frame is 13 ms without splats, 17 ms with 1.0M, 26 ms with 1.9M and 46 ms with 3.9M drawn. The sort takes 3 ms of the last one; vertices and blending take the rest. There is no LOD tree: the budget only drops small splats, so a scene far above it loses detail near the camera too. Splats show the light of their photos, cast no shadows and take none. Views that the photos do not cover show wrong colors.
+Consequences: on an Apple M1 Pro at 1600 x 900 the median frame is 13 ms without splats, 17 ms with 1.0M, 26 ms with 1.9M and 46 ms with 3.9M drawn. The sort takes 3 ms of the last one; vertices and blending take the rest. There is no LOD tree: the budget only drops small splats, so a scene far above it loses detail near the camera too. Splats show the light of their photos, cast no shadows and take none. Views that the photos do not cover show wrong colors. The browser unpacks a file on its main thread: 0.2 s for 194,000 splats with the download, so files of millions stop the page for seconds.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
 

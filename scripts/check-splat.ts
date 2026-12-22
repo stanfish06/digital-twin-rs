@@ -23,6 +23,9 @@ const depthSlack = (d: number) => 0.02 + 0.01 * d;
 /** Share of the pixels with splats in them that may break a rule: one on an edge can go either way. */
 const EDGE_SHARE = 0.03;
 
+/** Probed pixels with splats in them that a view needs to prove anything. */
+const MIN_COVERED = 8;
+
 type Stats = { p50: number; p95: number; max: number };
 type SplatState = { id: string; state: string; splats: number; source_splats: number; degree: number };
 type SplatReport = { splats: SplatState[]; drawn_splats: number; drawn_chunks: number; chunks: number };
@@ -68,14 +71,14 @@ function broken(p: Probe): string | null {
   // Splats own a pixel when they hide more than half of what is behind them.
   if (Math.abs(p.expected_alpha - 0.5) < 0.02) return null;
   if (p.shown === "splat" !== p.expected_alpha > 0.5) return `shows ${p.shown} with splats at ${p.expected_alpha.toFixed(2)}`;
-  if (p.shown !== "splat" || p.depth === null) return null;
+  if (p.shown !== "splat") return null;
+  if (p.depth === null) return "a splat without a depth";
   if (Math.abs(p.depth - p.expected_depth) > depthSlack(p.expected_depth)) return "depth is off";
   if ((p.named_weight ?? 0) < 0.1 * p.best_weight) return "the named splat hardly adds to the pixel";
   return null;
 }
 
 const entries: Entry[] = JSON.parse(Deno.readTextFileSync(args.document)).splats;
-let covered = 0;
 let contested = 0;
 let named = 0;
 let best = 0;
@@ -96,7 +99,7 @@ for (const view of views) {
   for (const { p, why } of bad) console.log(`  ${view} ${p.pixel}: ${why} ${JSON.stringify(p)}`);
   const over = probe.filter((p) => p.expected_alpha > 0);
   check(bad.length <= EDGE_SHARE * over.length, `${view}: ${bad.length} pixels are wrong, ${over.length} have splats in them`);
-  covered += over.length;
+  check(over.length >= MIN_COVERED, `${view}: only ${over.length} probed pixels have splats in them`);
   contested += probe.filter((p) => p.hidden_layers > 0).length;
   const picks = probe.filter((p) => p.shown === "splat" && p.named_weight !== null);
   named += picks.length;
@@ -119,7 +122,6 @@ for (const view of views) {
       `${sim?.scan_cells} obstacle cells, clipped ${((m?.clipped_ratio ?? 0) * 100).toFixed(1)}%`,
   );
 }
-check(covered >= 60, `only ${covered} probed pixels have splats in them`);
 check(contested >= 20, `only ${contested} probed pixels have splats hidden by the scene`);
 check(best >= 0.8 * named, `${best} of ${named} picks name the splat that adds the most`);
 console.log(`picks: ${best} of ${named} name the splat that adds the most; the scene hides splats in ${contested} pixels`);

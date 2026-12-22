@@ -35,6 +35,25 @@ fn reach(opacity: f32) -> f32 {
     return min(CUTOFF, sqrt(2.0 * log(max(opacity * 255.0, 1.0))));
 }
 
+// Two 16-bit floats, by hand: some Vulkan drivers lack the built-in conversions.
+fn halves(p: u32) -> vec2<f32> {
+    let h = vec2<u32>(p & 0xffffu, p >> 16u);
+    let bits = h & vec2<u32>(0x7fffu);
+    // Moves the exponent from a bias of 15 to one of 127. Below the smallest exponent the value is
+    // a plain count of 2^-24.
+    let normal = bitcast<vec2<f32>>(bits << vec2<u32>(13u)) * 5.192296858534828e33;
+    let size = select(normal, vec2<f32>(bits) * 5.9604644775390625e-8, bits < vec2<u32>(0x400u));
+    return select(size, -size, h >= vec2<u32>(0x8000u));
+}
+
+// Rounds to the nearest; values below 2^-14 become 0.
+fn to_halves(v: vec2<f32>) -> u32 {
+    let small = min(abs(v), vec2<f32>(65504.0)) * 1.925929944387236e-34;
+    let bits = (bitcast<vec2<u32>>(small) + 0x1000u) >> vec2<u32>(13u);
+    let h = select(vec2<u32>(0u), bits, abs(v) >= vec2<f32>(6.103515625e-5)) | select(vec2<u32>(0u), vec2<u32>(0x8000u), v < vec2<f32>(0.0));
+    return h.x | (h.y << 16u);
+}
+
 //@ project
 struct SplatParams {
     // Rows of splat space to camera space (x right, y up, z forward, in meters).
@@ -156,8 +175,8 @@ fn project_splat(index: u32, to: u32) -> bool {
     if (v.z <= view.near) {
         return false;
     }
-    let size_z_sh = unpack2x16float(s.scale_z_sh);
-    let size = vec3<f32>(unpack2x16float(s.scale_xy), size_z_sh.x);
+    let size_z_sh = halves(s.scale_z_sh);
+    let size = vec3<f32>(halves(s.scale_xy), size_z_sh.x);
     // The ellipsoid's axes in camera space, one column each.
     let m = rotation_of(s.rotation);
     let ax = vec3<f32>(dot(params.r0.xyz, m[0]), dot(params.r0.xyz, m[1]), dot(params.r0.xyz, m[2])) * size;
@@ -180,7 +199,7 @@ fn project_splat(index: u32, to: u32) -> bool {
     var c = dot(by, by);
     let b = dot(bx, by);
 
-    let blue_opacity = vec2<f32>(unpack2x16float(s.color_b_opacity).x, f32(s.color_b_opacity >> 16u) / 65535.0);
+    let blue_opacity = vec2<f32>(halves(s.color_b_opacity).x, f32(s.color_b_opacity >> 16u) / 65535.0);
     var opacity = blue_opacity.y;
     if ((params.info.z & ANTIALIASED) != 0u) {
         // The blur widens small splats; dim them so that they add as much light as before.
@@ -204,7 +223,7 @@ fn project_splat(index: u32, to: u32) -> bool {
     let major = axis * min(sqrt(0.5 * (a + c) + spread), widest);
     let minor = vec2<f32>(-axis.y, axis.x) * min(sqrt(max(0.5 * (a + c) - spread, 0.0)), widest);
 
-    var color = vec3<f32>(unpack2x16float(s.color_rg), blue_opacity.x);
+    var color = vec3<f32>(halves(s.color_rg), blue_opacity.x);
     color += view_color(index, normalize(p - params.eye.xyz)) * size_z_sh.y;
     color = max(color, vec3<f32>(0.0));
     if ((params.info.z & LINEAR) != 0u) {
@@ -212,8 +231,8 @@ fn project_splat(index: u32, to: u32) -> bool {
     }
     projected[to] = Projected(
         center,
-        vec2<u32>(pack2x16float(major), pack2x16float(minor)),
-        vec2<u32>(pack2x16float(color.rg), pack2x16float(vec2<f32>(color.b, opacity))),
+        vec2<u32>(to_halves(major), to_halves(minor)),
+        vec2<u32>(to_halves(color.rg), to_halves(vec2<f32>(color.b, opacity))),
         v.z,
         params.info.w + index,
     );
@@ -280,9 +299,9 @@ fn vs_splat(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
         return out;
     }
     let corner = vec2<f32>(f32(vid & 1u), f32((vid >> 1u) & 1u)) * 2.0 - 1.0;
-    let color = vec4<f32>(unpack2x16float(s.color.x), unpack2x16float(s.color.y));
+    let color = vec4<f32>(halves(s.color.x), halves(s.color.y));
     let uv = corner * reach(color.a);
-    let at = s.center + unpack2x16float(s.axes.x) * uv.x + unpack2x16float(s.axes.y) * uv.y;
+    let at = s.center + halves(s.axes.x) * uv.x + halves(s.axes.y) * uv.y;
     // Reverse-Z: the near plane is at 1 and infinity at 0.
     out.pos = vec4<f32>(at.x / view.size.x * 2.0 - 1.0, 1.0 - at.y / view.size.y * 2.0, view.near / s.depth, 1.0);
     out.uv = uv;
@@ -387,11 +406,11 @@ fn find_splats(@builtin(global_invocation_id) id: vec3<u32>) {
     let s = projected[id.x];
     let pixel = picked_pixel();
     let d = vec2<f32>(pixel) + 0.5 - s.center;
-    let major = unpack2x16float(s.axes.x);
-    let minor = unpack2x16float(s.axes.y);
+    let major = halves(s.axes.x);
+    let minor = halves(s.axes.y);
     let uv = vec2<f32>(dot(d, major) / max(dot(major, major), 1e-9), dot(d, minor) / max(dot(minor, minor), 1e-9));
     let r2 = dot(uv, uv);
-    let alpha = min(unpack2x16float(s.color.y).y, 1.0) * exp(-0.5 * r2);
+    let alpha = min(halves(s.color.y).y, 1.0) * exp(-0.5 * r2);
     if (s.id == 0u || r2 > CUTOFF * CUTOFF || alpha < 1.0 / 255.0) {
         return;
     }

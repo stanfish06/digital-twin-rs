@@ -36,12 +36,14 @@ pub(crate) trait Asset: Sized + Send + 'static {
 }
 
 enum File<T> {
-    Loading,
+    /// The request whose result counts: a file can be dropped and named again while it loads.
+    Loading(u64),
     Ready(T),
     Failed(String),
 }
 
-type Loaded<R> = (String, Result<R, String>);
+/// File name, number of the request, result.
+type Loaded<R> = (String, u64, Result<R, String>);
 
 /// The files of one kind that the document names. `R` is what the reader returns, `T` what the
 /// viewer keeps of it.
@@ -49,6 +51,7 @@ pub(crate) struct Library<R, T> {
     folder: AssetFolder,
     files: HashMap<String, File<T>>,
     inbox: (Sender<Loaded<R>>, Receiver<Loaded<R>>),
+    requests: u64,
 }
 
 impl<R: Asset, T> Library<R, T> {
@@ -57,6 +60,7 @@ impl<R: Asset, T> Library<R, T> {
             folder,
             files: HashMap::new(),
             inbox: channel(),
+            requests: 0,
         }
     }
 
@@ -67,8 +71,9 @@ impl<R: Asset, T> Library<R, T> {
             .retain(|name, f| !matches!(f, File::Failed(_)) && names.clone().any(|n| n == name));
         for name in names {
             if !self.files.contains_key(name) {
-                self.files.insert(name.to_owned(), File::Loading);
-                self.request(name);
+                self.requests += 1;
+                self.files.insert(name.to_owned(), File::Loading(self.requests));
+                self.request(name, self.requests);
             }
         }
     }
@@ -76,11 +81,14 @@ impl<R: Asset, T> Library<R, T> {
     /// Takes in the files that finished loading and returns their names.
     pub fn poll(&mut self, mut keep: impl FnMut(&str, R) -> T) -> Vec<String> {
         let mut arrived = Vec::new();
-        while let Ok((name, result)) = self.inbox.1.try_recv() {
+        while let Ok((name, request, result)) = self.inbox.1.try_recv() {
             // The document can have changed while the file loaded.
             let Some(slot) = self.files.get_mut(&name) else {
                 continue;
             };
+            if !matches!(slot, File::Loading(r) if *r == request) {
+                continue;
+            }
             *slot = match result {
                 Ok(raw) => File::Ready(keep(&name, raw)),
                 Err(e) => {
@@ -101,11 +109,11 @@ impl<R: Asset, T> Library<R, T> {
     }
 
     pub fn is_loading(&self, name: &str) -> bool {
-        matches!(self.files.get(name), Some(File::Loading))
+        matches!(self.files.get(name), Some(File::Loading(_)))
     }
 
     pub fn loading(&self) -> bool {
-        self.files.values().any(|f| matches!(f, File::Loading))
+        self.files.values().any(|f| matches!(f, File::Loading(_)))
     }
 
     /// "ready", "loading" or why the file failed.
@@ -118,15 +126,15 @@ impl<R: Asset, T> Library<R, T> {
     }
 
     /// Loads `name` in the background and sends the result to the inbox.
-    fn request(&self, name: &str) {
+    fn request(&self, name: &str, request: u64) {
         let (name, tx) = (name.to_owned(), self.inbox.0.clone());
         if let Err(e) = check_name(&name) {
-            let _ = tx.send((name, Err(e)));
+            let _ = tx.send((name, request, Err(e)));
             return;
         }
         match &self.folder {
             AssetFolder::None => {
-                let _ = tx.send((name, Err("this viewer has no scan folder".into())));
+                let _ = tx.send((name, request, Err("this viewer has no scan folder".into())));
             }
             #[cfg(not(target_arch = "wasm32"))]
             AssetFolder::Dir(dir) => {
@@ -136,7 +144,7 @@ impl<R: Asset, T> Library<R, T> {
                     let result = std::panic::catch_unwind(|| R::open(&path))
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("the reader failed on this file")))
                         .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send((name, result));
+                    let _ = tx.send((name, request, result));
                 });
             }
             #[cfg(target_arch = "wasm32")]
@@ -147,7 +155,7 @@ impl<R: Asset, T> Library<R, T> {
                         Ok(bytes) => R::read(&name, &bytes).map_err(|e| format!("{e:#}")),
                         Err(e) => Err(format!("{e}")),
                     };
-                    let _ = tx.send((name, result));
+                    let _ = tx.send((name, request, result));
                 });
             }
         }
@@ -266,5 +274,24 @@ mod tests {
     fn the_first_entry_of_an_id_counts() {
         let entries = [("a", 1), ("b", 2), ("a", 3)];
         assert_eq!(unique(&entries, |e| e.0), [("a", 1), ("b", 2)]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_the_latest_request_counts() {
+        struct Never;
+        impl Asset for Never {
+            fn open(_: &std::path::Path) -> anyhow::Result<Self> {
+                anyhow::bail!("not here")
+            }
+        }
+        let mut files: Library<Never, u8> = Library::new(AssetFolder::None);
+        files.want(["a"].into_iter());
+        files.want([].into_iter());
+        files.want(["a"].into_iter());
+        // The answer to the first request is in the inbox too, and only one of them counts.
+        assert_eq!(files.poll(|_, _| 0), ["a"]);
+        files.want(["a"].into_iter());
+        assert!(files.is_loading("a"));
     }
 }

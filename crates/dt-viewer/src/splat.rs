@@ -14,6 +14,9 @@ const _: () = assert!(CHUNK_SPLATS == SPLAT_CHUNK);
 
 /// Splats at least this opaque block particles.
 const SOLID_OPACITY: f32 = 0.5;
+/// A grid cell is solid when splats in it cover this share of its smallest face. A lone stray splat
+/// covers less.
+const SOLID_SHARE: f32 = 0.1;
 
 impl Asset for Splats {
     #[cfg(not(target_arch = "wasm32"))]
@@ -205,28 +208,28 @@ impl SplatManager {
             // Where the click meets the splats, which can lie beside this one's center.
             "hit": hit.position.to_array(),
             "opacity": s.opacity,
-            "rgb": s.color.to_array().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
+            "rgb": splats.display(s.color).to_array().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
         }))
     }
 
     /// Grid cells of a simulation domain that opaque splats of entries marked `obstacle` fill,
     /// hidden ones too.
     pub fn obstacles(&self, lo: Vec3, hi: Vec3, dims: [u32; 3]) -> Vec<ObstacleBox> {
-        let step = ((hi - lo) / Vec3::from(dims.map(|d| d.max(2) as f32))).min_element() * 0.5;
+        let cell = (hi - lo) / Vec3::from(dims.map(|d| d.max(2) as f32));
+        let (step, face) = (cell.min_element() * 0.5, cell.element_product() / cell.max_element());
+        let (middle, radius) = ((lo + hi) * 0.5, (hi - lo).length() * 0.5);
         let mut out = Vec::new();
         for s in self.specs.iter().filter(|s| s.obstacle) {
             let Some(Ready { splats, .. }) = self.files.get(&s.source) else {
                 continue;
             };
             let p = Placed::new(s);
+            let near = p.rotation.transpose() * (middle - p.translation) / p.scale;
             let points = (0..splats.splats.len())
                 .filter(|i| splats.splats[*i].opacity as f32 / 65535.0 >= SOLID_OPACITY)
-                .flat_map(|i| {
-                    let s = splats.unpack(i);
-                    spread(&s, step / p.scale).map(|q| p.point(q)).collect::<Vec<_>>()
-                });
-            // Three points: a lone stray splat blocks nothing.
-            out.extend(dt_sim::occupied_cells(lo, hi, dims, points, 3));
+                .flat_map(|i| spread(&splats.unpack(i), step / p.scale, near, radius / p.scale))
+                .map(|(q, area)| (p.point(q), area * p.scale * p.scale));
+            out.extend(dt_sim::occupied_cells(lo, hi, dims, points, SOLID_SHARE * face));
         }
         out
     }
@@ -324,7 +327,7 @@ impl SplatManager {
                             distance: v.length(),
                             depth: v.z,
                             alpha,
-                            color: s.color_from((s.position - eye).normalize()),
+                            color: splats.display(s.color_from((s.position - eye).normalize())),
                             splat: (draw, i as u32),
                         });
                     }
@@ -395,19 +398,31 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, s: &Splats) -> SplatBuffer
     buffers
 }
 
-/// Points at most `step` apart over the splat's two longer axes, out to 1.5 standard deviations.
-fn spread(s: &Splat, step: f32) -> impl Iterator<Item = Vec3> + use<> {
+/// Points at most `step` apart over the splat's two longer axes, out to 1.5 standard deviations, each
+/// with the area it stands for. Leaves out most of those farther than `radius` from `near`.
+fn spread(s: &Splat, step: f32, near: Vec3, radius: f32) -> impl Iterator<Item = (Vec3, f32)> + use<> {
     let mut axes = [0, 1, 2].map(|k| (s.scale[k] * 1.5, s.rotation * Vec3::AXES[k]));
     axes.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let [(a, along_a), (b, along_b), _] = axes;
-    // Capped: a splat larger than the domain would give millions of points.
-    let count = |half: f32| ((half / step).ceil() as i32).clamp(0, 64);
-    let (na, nb) = (count(a), count(b));
+    let [a, b, thin] = axes;
     let center = s.position;
-    (-na..=na).flat_map(move |i| {
-        (-nb..=nb).map(move |j| {
-            let at = |n: i32, of: i32, half: f32| n as f32 / of.max(1) as f32 * half;
-            center + along_a * at(i, na, a) + along_b * at(j, nb, b)
+    let reach = radius + thin.0;
+    let beside = ((near - center).dot(thin.1)).abs() > reach;
+    // (points, those of them within reach) along an axis. Points sit in the middle of equal parts.
+    let along = |(half, axis): (f32, Vec3)| {
+        let n = (2.0 * half / step).ceil().max(1.0);
+        let place = |v: f32| ((v / half.max(1e-12) + 1.0) * 0.5 * n).clamp(0.0, n);
+        let c = (near - center).dot(axis);
+        let range = place(c - reach).floor() as u32..place(c + reach).ceil() as u32;
+        (n, if beside { 0..0 } else { range })
+    };
+    let ((na, ia), (nb, ib)) = (along(a), along(b));
+    let area = (2.0 * a.0 / na) * (2.0 * b.0 / nb);
+    let at = |i: u32, n: f32| (i as f32 + 0.5) / n * 2.0 - 1.0;
+    ia.flat_map(move |i| {
+        ib.clone().filter_map(move |j| {
+            let (u, v) = (at(i, na), at(j, nb));
+            let p = center + a.1 * (u * a.0) + b.1 * (v * b.0);
+            (u * u + v * v <= 1.0).then_some((p, area))
         })
     })
 }
@@ -425,28 +440,44 @@ mod tests {
     use super::*;
     use glam::Quat;
 
+    const FLOOR: Splat = Splat {
+        position: Vec3::new(1.0, 1.0, 0.5),
+        rotation: Quat::IDENTITY,
+        scale: Vec3::new(9.0, 7.0, 0.001),
+        opacity: 1.0,
+        color: Vec3::ONE,
+        sh: [Vec3::ZERO; 15],
+    };
+
+    fn cells(splats: &[Splat]) -> usize {
+        let (lo, hi) = (Vec3::ZERO, Vec3::splat(2.0));
+        let points = splats.iter().flat_map(|s| spread(s, 0.1, Vec3::ONE, hi.length() * 0.5));
+        dt_sim::occupied_cells(lo, hi, [10; 3], points, SOLID_SHARE * 0.04).len()
+    }
+
     #[test]
-    fn large_splats_leave_no_gaps() {
-        let s = Splat {
-            position: Vec3::new(1.0, 2.0, 3.0),
-            rotation: Quat::from_rotation_y(0.5),
-            scale: Vec3::new(1.0, 0.001, 0.4),
-            opacity: 1.0,
-            color: Vec3::ONE,
-            sh: [Vec3::ZERO; 15],
+    fn a_large_splat_fills_its_layer_of_cells() {
+        assert_eq!(cells(&[FLOOR]), 100);
+        // Only the points near the domain are made.
+        assert!(spread(&FLOOR, 0.1, Vec3::ONE, 1.8).count() < 2000);
+        let far = Splat {
+            position: Vec3::new(1.0, 1.0, 50.0),
+            ..FLOOR
         };
-        let points: Vec<Vec3> = spread(&s, 0.1).collect();
-        // 1.5 m and 0.6 m to each side, in steps of at most 0.1 m.
-        assert_eq!(points.len(), 31 * 13);
-        assert!(
-            points
-                .iter()
-                .all(|p| (s.rotation.inverse() * (*p - s.position)).y.abs() < 1e-5)
-        );
-        let small = Splat {
-            scale: Vec3::splat(1e-4),
-            ..s
+        assert_eq!(spread(&far, 0.1, Vec3::ONE, 1.8).count(), 0);
+    }
+
+    #[test]
+    fn stray_splats_fill_nothing_and_many_small_ones_do() {
+        let small = |x: f32, y: f32| Splat {
+            position: Vec3::new(x, y, 0.5),
+            scale: Vec3::new(0.01, 0.01, 0.001),
+            ..FLOOR
         };
-        assert!(spread(&small, 0.1).all(|p| p.distance(s.position) < 1e-3));
+        assert_eq!(cells(&[small(1.05, 1.05)]), 0);
+        let patch: Vec<Splat> = (0..100)
+            .map(|i| small(1.01 + (i % 10) as f32 * 0.02, 1.01 + (i / 10) as f32 * 0.02))
+            .collect();
+        assert_eq!(cells(&patch), 1);
     }
 }

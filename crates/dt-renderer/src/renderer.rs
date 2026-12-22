@@ -2725,10 +2725,8 @@ mod tests {
 
     fn validate(label: &str, src: &str) {
         let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(src)));
-        // `unpack2x16float` and `pack2x16float` are part of WebGPU core. naga lists them apart because
-        // some native Vulkan drivers on Linux lack them.
-        let core = naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), core)
+        let none = naga::valid::Capabilities::empty();
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), none)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(src)));
     }
