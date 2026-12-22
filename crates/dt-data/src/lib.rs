@@ -27,6 +27,7 @@ mod shape;
 mod signal;
 mod sim;
 mod state;
+mod station;
 mod ui;
 
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
@@ -52,6 +53,10 @@ pub use sim::{
     SimSolverKind, SimSpec,
 };
 pub use state::{InstanceState, InstanceStates};
+pub use station::{
+    Condition, FailSpec, Failure, Poses, SensorSpec, Sensors, StationSpec, StationState, StationStep, StationTotals,
+    Stations,
+};
 pub use ui::{
     Action, Align, ArchEdge, BoxSpec, Coord, Dock, Document, GlassKind, GlassLook, GlassSpec, Justify, LineSpec,
     MISSING, MarkerShape, Node, NumberFormat, Paint, PanelSpec, PanelStyle, Place, Resolver, Rule, SceneSpec,

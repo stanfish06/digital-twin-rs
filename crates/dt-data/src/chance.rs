@@ -95,15 +95,24 @@ impl Span {
 
     /// The next duration in seconds, at least 0; none while its signal has no value.
     pub(crate) fn draw(&mut self, t: f64, store: &Store) -> Option<f64> {
-        let mean = self.mean.eval(t, 0.0, 0.0, store).filter(|m| m.is_finite())?.max(0.0);
-        Some(match self.law {
-            None => mean,
-            Some((Law::Exponential, _)) => -mean * self.rng.unit().ln(),
+        Some(self.mean(t, store)? * self.share())
+    }
+
+    /// Mean duration now in seconds, at least 0; none while its signal has no value.
+    pub(crate) fn mean(&mut self, t: f64, store: &Store) -> Option<f64> {
+        Some(self.mean.eval(t, 0.0, 0.0, store).filter(|m| m.is_finite())?.max(0.0))
+    }
+
+    /// Draws the next duration as a multiple of the mean.
+    pub(crate) fn share(&mut self) -> f64 {
+        match self.law {
+            None => 1.0,
+            Some((Law::Exponential, _)) => -self.rng.unit().ln(),
             Some((Law::Lognormal, cv)) => {
                 let var = (1.0 + cv * cv).ln();
-                mean * (self.rng.normal() * var.sqrt() - 0.5 * var).exp()
+                (self.rng.normal() * var.sqrt() - 0.5 * var).exp()
             }
-        })
+        }
     }
 }
 

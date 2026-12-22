@@ -30,7 +30,8 @@ pub struct FactoryParams {
     /// takes the place of parts at the end. The library gets the crates' crushed meshes.
     pub cell: bool,
     /// Adds a stock of this many small crates to line 0, a hood where they come onto its conveyor and
-    /// one where they leave it, and the cell's press between them. Parts as for `cell`.
+    /// one where they leave it, the cell's press between them and a pallet beside its second and its
+    /// third robot. Parts as for `cell`.
     pub stock: u32,
 }
 
@@ -1051,6 +1052,16 @@ impl Builder {
                 b.station(format!("{key}/stock"), format!("{name} stock"), p, so, |b| {
                     b.stock(so, n)
                 });
+                // Beside the second and the third robot, where the cell's pallet is beside the first.
+                for r in 1..3 {
+                    let po = o * at(Vec3::new(6.8 + r as f32 * 13.0, -2.2, 0.0));
+                    let p = props(json!({"type": "bin", "robot": r}));
+                    let (k, n) = (format!("{key}/bin/{r}"), format!("{name} bin {r}"));
+                    b.station(k, n, p, po, |b| {
+                        let pallet = b.pallet();
+                        b.put(pallet, po, color::CONCRETE)
+                    });
+                }
                 for (part, x) in [("infeed", 1.0), ("outfeed", 42.0)] {
                     let ho = o * at(Vec3::X * x);
                     let p = props(json!({"type": part}));
@@ -1060,7 +1071,9 @@ impl Builder {
                 }
             }
             if (b.cell || b.stock > 0) && index == 0 {
-                let ro = o * at(Vec3::X * 12.0);
+                // Over the middle of a conveyor segment, so it can stop by itself, unless the crates of the
+                // cell need the press nearer.
+                let ro = o * at(Vec3::X * if b.cell { 12.0 } else { 13.5 });
                 let p = props(json!({"type": "press", "stroke_m": 0.7}));
                 b.station(format!("{key}/press"), format!("{name} press"), p, ro, |b| b.press(ro));
             }
@@ -1437,6 +1450,13 @@ mod tests {
         assert!(origin(infeed).x + 5.0 < origin(press).x && origin(press).x + 5.0 < origin(outfeed).x);
         let ram = |g: &Group| g.parts.iter().filter(|&&p| crate::family(mesh(p)) == "ram").count();
         assert_eq!(ram(group("line/0/press")), 1);
+        // The press stands over one segment, and each bin in reach of its robot.
+        let at = origin(press) - origin(group("line/0/conveyor/4").parts[0]);
+        assert!((at.x - 1.5).abs() < 0.5, "{at}");
+        for r in [1, 2] {
+            let [bin, robot] = ["bin", "robot"].map(|k| origin(group(&format!("line/0/{k}/{r}")).parts[0]));
+            assert!((robot.x - bin.x - 2.2).abs() < 1e-3 && (robot.y - bin.y).abs() < 1e-3);
+        }
     }
 
     #[test]

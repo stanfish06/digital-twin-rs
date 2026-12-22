@@ -47,6 +47,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D38 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
 | D39 | Presses as driven slides, and parts that yield to a mesh per stage | Deforming the mesh from the contact |
 | D40 | Crates enter from a pool and leave by zones | Creating and deleting parts |
+| D41 | Stations run the line by steps in the document | A controller script over the API |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -1049,7 +1050,7 @@ Alternatives:
 - Moving a crate back to the start when it leaves: it couples output to input, so a slow end would starve the start.
 - Counting in a controller script over the API: its clock is not the simulation's, and a run without a server would have no counts.
 
-Consequences: the pool limits how many crates are on the line; an empty pool delays a gate until a crate comes back. A blocked gate starts its next interval when its crate goes in, so it does not catch up. An impulse on a part that is out answers 409 `BODY_OUT`. A reset or a new document takes every pool part out, sets the counts to 0 and starts the draws again. Rollers carry a crate at 99.7% of the belt's speed up to 0.5 m/s and at 85% at 1 m/s, where its front edge hits each roller. The generated factory's `--stock N` adds the crates and both hoods to line 0.
+Consequences: the pool limits how many crates are on the line; an empty pool delays a gate until a crate comes back. A blocked gate starts its next interval when its crate goes in, so it does not catch up. An impulse on a part that is out answers 409 `BODY_OUT`. A reset or a new document takes every pool part out, sets the counts to 0 and starts the draws again. Rollers carry a crate at the belt's speed within 1% up to 1 m/s; faster ones still throw a crate up now and then (once in 17 km at 1.5 m/s, six times in 21 km at 2 m/s). The generated factory's `--stock N` adds the crates and both hoods to line 0.
 
 ```claim
 fun flow_owner() -> process
@@ -1063,4 +1064,37 @@ decision D40
   at crates/dt-data/src/groups.rs "pub struct GroupKeys"
   at crates/dt-sim/src/rigid.rs "pub fn take_out("
   at crates/dt-runtime/src/physics.rs "fn pass("
+```
+
+## D41. Stations run the line by steps in the document
+
+Context: a throughput study compares lines that differ in a machine or a time (D40). Something has to stop the belts, work the press and move the robots, in simulation time and the same way in each run.
+
+Decision: the `physics` entry holds the line's control, and the physics thread runs it once per step.
+
+- **Sensors.** A `sensors` entry counts the bodies of `take` whose center of mass is in a `zone` at the part `by`, and writes the count to a signal.
+- **Stations.** A `stations` entry goes through its `steps` over and over: `set` signals, wait `until` a condition on signals holds, `move` signals to a named pose, or let time pass `for` a while. Times are numbers, signals or draws as in D40. `when` switches a station on, and `each` makes one per set of values.
+- **Signals between them.** Stations meet only through signals: belts, slides and grippers read what a station sets, and a neighbor waits on it. What one sets in a step the others see in the next, so their order in the document does not matter. A signal set to another follows it until it is set again, so a belt's speed can change while it runs.
+- **Breakdowns.** `fails` counts busy seconds to the next breakdown and stops the station in its step for the repair. Each time has a stream of its own by station and step, so two runs with one difference share all other draws.
+- **Time spent.** Each station counts seconds waiting, busy, blocked, down and off. A step says which one it is with `as`.
+
+Alternatives:
+
+- A controller script over the API, as `scripts/cell.ts` is: it runs on its own clock, so a run would depend on the load of the machine and could not go faster than real time.
+- A PLC language or an embedded script: more than a study needs, and a second language in the document. Testing real PLC programs is not the goal.
+- A discrete-event model without bodies: faster by orders of magnitude, but its times are inputs, while here a crate that jams or slips costs what it costs.
+
+Consequences: `documents/line.json` runs a press and two robots without code. A condition holds at a step's end, so each wait costs up to a step (17 ms at 60 Hz). A station that is switched off finishes its steps first. Poses are taught for one factory layout; `scripts/line.ts --poses` computes them. A contact on a moving surface pushes square to the way it moves: a crate's front edge met the flank of each roller before, which jammed a crate in the press after 420 cycles.
+
+```claim
+fun line_control() -> process
+decision D41
+  infer line_control(runtime)
+  infer station_link(signals)
+  infer station_clock(simulation_time)
+  require line_control(?p) => physics_owner(?p)
+  at crates/dt-data/src/station.rs "pub struct StationSpec"
+  at crates/dt-data/src/station.rs "pub struct SensorSpec"
+  at crates/dt-runtime/src/physics.rs "fn sense("
+  at crates/dt-sim/src/rigid.rs "const MAX_LEAN"
 ```
