@@ -903,7 +903,7 @@ Alternatives:
 - Trimesh shapes: parry has no trimesh-trimesh contact query, and hulls are within the tolerance needed.
 - A new instance-transform message for poses: signals reuse the store, batches and the motion path.
 
-Consequences: only moving bodies are visited, and an idle step skips rapier (0.01 ms). On an Apple M1 Pro (release), the 20 000-part factory with `documents/physics.json` has 2 532 bodies; with all 32 robots moving and 20 crates falling a step takes 0.41 ms p50 back to back and 2.2 to 2.4 ms p50 (4 to 5 ms p95) at the runtime's pace, as the CPU wakes from the 16 ms sleep with a lower clock and cold caches. A fence grid is a solid panel, and kinematic bodies pass through static parts while reporting the contact. The browser build does not link rapier: only `dt-runtime` enables the `dt-sim` `rigid` feature.
+Consequences: only moving bodies are visited, and an idle step skips rapier (0.01 ms). On an Apple M1 Pro (release), the 20 000-part factory with `documents/physics.json` has 2 532 bodies; with all 32 robots moving and 20 crates falling a step takes 0.41 ms p50 back to back and 2.2 to 2.4 ms p50 (4 to 5 ms p95) at the runtime's pace, as the CPU wakes from the 16 ms sleep with a lower clock and cold caches. A fence grid is a solid panel, and kinematic bodies pass through static parts while reporting the contact. Motions that run on time (`rate`, `wave`, `integrate`) follow the runtime's clock in the contact test and each viewer's own clock on screen, so such a body can be drawn away from where its contacts are found; drive a body whose contacts matter with signals. The browser build does not link rapier: only `dt-runtime` enables the `dt-sim` `rigid` feature.
 
 ```claim
 fun physics_owner() -> process

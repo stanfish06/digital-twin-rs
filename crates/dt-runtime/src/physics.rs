@@ -174,7 +174,9 @@ impl Sim {
 
     /// Builds the world for document `d`, or none with the reason.
     fn rebuild(&mut self, d: &Document) {
-        self.running = None;
+        if let Some(old) = self.running.take() {
+            self.withdraw(&old);
+        }
         self.off.clear();
         self.catalog = Catalog::default();
         self.store = Store::default();
@@ -209,6 +211,25 @@ impl Sim {
             self.local[hub_id] = self.catalog.get(path);
         }
         self.epoch = 0;
+    }
+
+    /// Puts what `old` wrote in the hub back to the start: no contacts, dynamic bodies at rest.
+    /// The next world starts there and writes only changes, and may leave some of the bodies out.
+    fn withdraw(&self, old: &Running) {
+        let mut writes = Vec::new();
+        for (&(part, kind), &contacts) in old.bodies.iter().zip(&old.written) {
+            let id = self.parts[part].part_id;
+            if contacts != 0 {
+                writes.push(sample(format!("physics/{id}/contacts"), 0.0));
+            }
+            // A body that never moved has no pose signals.
+            if kind == BodyKind::Dynamic && self.hub.value(&format!("physics/{id}/{}", POSE_FIELDS[0])).is_some() {
+                write_pose(id, &self.model.rest()[part], &mut writes);
+            }
+        }
+        if !writes.is_empty() {
+            self.hub.write(&writes);
+        }
     }
 
     fn build(&mut self, spec: PhysicsSpec, d: &Document) -> Result<Running, String> {
@@ -435,12 +456,7 @@ impl Sim {
             }
         }
         for (id, pose) in r.world.moved(POSE_EPS) {
-            let part = &self.parts[r.bodies[id.0 as usize].0];
-            let (_, q, t) = pose.to_scale_rotation_translation();
-            let v = [t.x, t.y, t.z, q.x, q.y, q.z, q.w];
-            for (f, x) in POSE_FIELDS.iter().zip(v) {
-                writes.push(sample(format!("physics/{}/{f}", part.part_id), x as f64));
-            }
+            write_pose(self.parts[r.bodies[id.0 as usize].0].part_id, &pose, &mut writes);
         }
         if !writes.is_empty() {
             self.hub.write(&writes);
@@ -527,6 +543,15 @@ fn sample(path: String, value: f64) -> WriteSample {
     }
 }
 
+/// Adds the pose signals of part `id`, which viewers read through a motion `pose` step.
+fn write_pose(id: u64, pose: &Affine3A, writes: &mut Vec<WriteSample>) {
+    let (_, q, t) = pose.to_scale_rotation_translation();
+    let v = [t.x, t.y, t.z, q.x, q.y, q.z, q.w];
+    for (f, x) in POSE_FIELDS.iter().zip(v) {
+        writes.push(sample(format!("physics/{id}/{f}"), x as f64));
+    }
+}
+
 fn body_ref(parts: &[Part], r: &Running, b: BodyId) -> BodyRef {
     let (part, kind) = r.bodies[b.0 as usize];
     let p = &parts[part];
@@ -556,7 +581,8 @@ fn step_times(times: &VecDeque<f32>) -> StepTimes {
 
 /// Runs the rules matching `event`: once per body of the pair that a rule's `select` picks, with
 /// that body as the template subject, or once about the first body when the rule has no
-/// `select`. Writes go to `writes`; `toggle` reads the hub's value.
+/// `select`. Writes go to `writes`; `toggle` reads the value the signal has after the writes
+/// before it.
 fn run_rules(
     rules: &[Rule],
     event: &Event,
@@ -595,7 +621,9 @@ fn run_rules(
                     }
                     Action::Toggle(signal) => {
                         if let Some(path) = expand(signal, Some(&subject)) {
-                            let on = hub.value(&path).is_some_and(|v| v != 0.0);
+                            // Writes waiting in this batch come before what the hub holds.
+                            let waiting = writes.iter().rev().find(|w| w.path == path).map(|w| w.value);
+                            let on = waiting.or_else(|| hub.value(&path)).is_some_and(|v| v != 0.0);
                             writes.push(sample(path, if on { 0.0 } else { 1.0 }));
                         }
                     }
@@ -792,6 +820,69 @@ mod tests {
             (z - sim.model.rest()[top].translation.z as f64).abs() < 0.01,
             "back at z {z}"
         );
+    }
+
+    #[test]
+    fn a_new_document_clears_the_contacts_and_poses_of_the_world_before() {
+        let (mut sim, hub) = setup();
+        run(&mut sim, 4.0);
+        let r = sim.running.as_ref().unwrap();
+        let &(part, _) = r.bodies.iter().find(|b| b.1 == BodyKind::Dynamic).unwrap();
+        let (id, body) = (sim.parts[part].part_id, r.body_of[&part]);
+        let push = Impulse {
+            part_id: id,
+            impulse: [0.0, -2.0 * r.world.mass(body), 0.0],
+            point: None,
+        };
+        assert_eq!(sim.command(Command::Impulse(push)), Ok(()));
+        run(&mut sim, 5.0);
+        let rest = sim.model.rest()[part].translation;
+        let at = |hub: &Hub| POSE_FIELDS.map(|f| hub.value(&format!("physics/{id}/{f}")).unwrap());
+        assert!((at(&hub)[1] - rest.y as f64).abs() > 0.1, "{:?} from {rest}", at(&hub));
+        let touched: Vec<String> = (sim.parts.iter())
+            .map(|p| format!("physics/{}/contacts", p.part_id))
+            .filter(|p| hub.value(p).is_some_and(|v| v > 0.0))
+            .collect();
+        assert!(touched.len() > 168, "crates and pallets: {}", touched.len());
+        // The next world has the same bodies, or none.
+        let with = sim.document.borrow().clone();
+        let without = Document {
+            physics: None,
+            ..with.clone()
+        };
+        for d in [with, without] {
+            hub.set_document(d).unwrap();
+            assert_eq!(sim.tick(0.0), Some(true));
+            for p in &touched {
+                assert_eq!(hub.value(p), Some(0.0), "{p}");
+            }
+            for (now, start) in at(&hub).into_iter().zip(rest.to_array()) {
+                assert!((now - start as f64).abs() < 1e-6, "{now} at rest at {start}");
+            }
+            run(&mut sim, 1.0);
+        }
+    }
+
+    #[test]
+    fn a_toggle_reads_the_writes_before_it_in_the_same_batch() {
+        let (sim, hub) = setup();
+        let rules = |json: &str| -> Vec<Rule> { serde_json::from_str(json).unwrap() };
+        let event = Event::now(SOURCE, 0, "dt.contact.begin", serde_json::json!({}));
+        let last = |rules: &[Rule], times: usize| {
+            let mut writes = Vec::new();
+            for _ in 0..times {
+                run_rules(rules, &event, [0, 1], &sim.parts, &hub, &mut writes);
+            }
+            writes.last().unwrap().value
+        };
+        let toggle = rules(r#"[{"on": "dt.contact.begin", "do": [{"toggle": "lamp"}]}]"#);
+        assert_eq!((last(&toggle, 1), last(&toggle, 2), last(&toggle, 3)), (1.0, 0.0, 1.0));
+        let set = rules(
+            r#"[{"on": "dt.contact.begin", "do": [{"set": {"signal": "lamp", "value": 1}}, {"toggle": "lamp"}]}]"#,
+        );
+        assert_eq!(last(&set, 1), 0.0);
+        hub.write(&[sample("lamp".into(), 1.0)]);
+        assert_eq!(last(&toggle, 1), 0.0);
     }
 
     #[test]
