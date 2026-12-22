@@ -1,9 +1,12 @@
 //! Field-based simulation module: fixed-step solver scheduler, obstacle SDF bake and GPU compute
-//! particle advection (record D17).
+//! particle advection (record D17); with the `rigid` feature, rigid bodies and contact events
+//! (record D35).
 
 pub mod field;
 pub mod obstacle;
 pub mod particles;
+#[cfg(feature = "rigid")]
+pub mod rigid;
 pub mod scheduler;
 pub mod solver;
 
