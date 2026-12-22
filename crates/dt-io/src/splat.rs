@@ -138,6 +138,16 @@ pub struct PackedSplat {
     pub opacity: u16,
 }
 
+impl PackedSplat {
+    pub fn scale(&self) -> Vec3 {
+        Vec3::from_array(self.scale.map(|v| f16::from_bits(v).to_f32()))
+    }
+
+    pub fn color(&self) -> Vec3 {
+        Vec3::from_array(self.color.map(|v| f16::from_bits(v).to_f32()))
+    }
+}
+
 /// The three smaller components in 10 bits each, x in the lowest, and the index of the largest in
 /// the top 2 bits. Zero is stored exactly.
 pub fn pack_rotation(q: Quat) -> u32 {
@@ -288,10 +298,6 @@ impl Builder {
         if !sound || !visible {
             return Ok(());
         }
-        let half = |v: Vec3| {
-            v.to_array()
-                .map(|v| f16::from_f32(v.clamp(-65504.0, 65504.0)).to_bits())
-        };
         let coeffs = &s.sh[..sh_coeffs(self.degree)];
         let peak = coeffs.iter().fold(0.0f32, |m, c| m.max(c.abs().max_element()));
         // Rounded up, so that no coefficient ends above 1.
@@ -305,12 +311,8 @@ impl Builder {
             *b = (v * k).round().clamp(-127.0, 127.0) as i8 as u8;
         }
         self.splats.push(PackedSplat {
-            position: s.position.to_array(),
-            rotation: pack_rotation(s.rotation.normalize()),
-            scale: half(s.scale.abs()),
             sh_scale: factor.to_bits(),
-            color: half(s.color),
-            opacity: (s.opacity.min(1.0) * 65535.0).round() as u16,
+            ..pack(s)
         });
         self.sh.extend(
             bytes[..sh_words(self.degree) * 4]
@@ -332,23 +334,9 @@ impl Builder {
         let mut order: Vec<(u64, u32)> = (0..count).map(|i| (morton((at(i) - lo) / side), i)).collect();
         order.sort_unstable();
         let mut chunks = Vec::with_capacity(order.len().div_ceil(CHUNK_SPLATS));
+        let mut order: Vec<u32> = order.into_iter().map(|(_, i)| i).collect();
         for (c, run) in order.chunks_mut(CHUNK_SPLATS).enumerate() {
-            // What a splat adds to the picture: its opacity times its area.
-            let weight = |i: u32| {
-                let p = &self.splats[i as usize];
-                let [a, b, c] = p.scale.map(|v| f16::from_bits(v).to_f32());
-                p.opacity as f32 * (a * b).max(b * c).max(a * c)
-            };
-            run.sort_unstable_by(|a, b| weight(b.1).total_cmp(&weight(a.1)).then(a.1.cmp(&b.1)));
-            let (mut min, mut max) = (Vec3::MAX, Vec3::MIN);
-            for (_, i) in run.iter() {
-                let p = &self.splats[*i as usize];
-                let axes = Mat3::from_quat(unpack_rotation(p.rotation))
-                    * Mat3::from_diagonal(Vec3::from_array(p.scale.map(|v| f16::from_bits(v).to_f32())));
-                let reach = CUTOFF * Vec3::from_array([0, 1, 2].map(|k| axes.row(k).length()));
-                min = min.min(at(*i) - reach);
-                max = max.max(at(*i) + reach);
-            }
+            let (min, max) = order_chunk(&self.splats, run);
             chunks.push(SplatChunk {
                 min: min.to_array(),
                 first: (c * CHUNK_SPLATS) as u32,
@@ -357,7 +345,7 @@ impl Builder {
             });
         }
         let words = sh_words(self.degree);
-        let order = || order.iter().map(|(_, i)| *i as usize);
+        let order = || order.iter().map(|i| *i as usize);
         Splats {
             name: name.into(),
             degree: self.degree,
@@ -373,6 +361,47 @@ impl Builder {
             chunks,
         }
     }
+}
+
+/// A splat without its coefficients.
+pub fn pack(s: &Splat) -> PackedSplat {
+    let half = |v: Vec3| {
+        v.to_array()
+            .map(|v| f16::from_f32(v.clamp(-65504.0, 65504.0)).to_bits())
+    };
+    PackedSplat {
+        position: s.position.to_array(),
+        rotation: pack_rotation(s.rotation.normalize()),
+        scale: half(s.scale.abs()),
+        sh_scale: 0,
+        color: half(s.color),
+        opacity: (s.opacity.clamp(0.0, 1.0) * 65535.0).round() as u16,
+    }
+}
+
+/// Orders one chunk, the indices `run` into `splats`, from the most visible splat to the least, and
+/// returns the box around it.
+pub fn order_chunk(splats: &[PackedSplat], run: &mut [u32]) -> (Vec3, Vec3) {
+    // What a splat adds to the picture: its opacity times its area.
+    let weight = |i: u32| {
+        let p = &splats[i as usize];
+        let Vec3 { x, y, z } = p.scale();
+        p.opacity as f32 * (x * y).max(y * z).max(x * z)
+    };
+    // Equal splats come in scattered order. The renderer leaves out the last ones when there are too
+    // many, and neighbors would leave a hole.
+    let scatter = |i: u32| i.wrapping_mul(0x9E37_79B9);
+    run.sort_by_cached_key(|i| (std::cmp::Reverse(weight(*i).to_bits()), scatter(*i)));
+    let (mut min, mut max) = (Vec3::MAX, Vec3::MIN);
+    for i in run.iter() {
+        let p = &splats[*i as usize];
+        let at = Vec3::from_array(p.position);
+        let axes = Mat3::from_quat(unpack_rotation(p.rotation)) * Mat3::from_diagonal(p.scale());
+        let reach = CUTOFF * Vec3::from_array([0, 1, 2].map(|k| axes.row(k).length()));
+        min = min.min(at - reach);
+        max = max.max(at + reach);
+    }
+    (min, max)
 }
 
 /// Position along a Z-order curve, for coordinates from 0 to 1.
