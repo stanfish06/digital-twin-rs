@@ -43,6 +43,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D33 | Part model as a containment graph walked in one topological order | A mount tree walked with per-client server state |
 | D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
 | D35 | Rigid-body contacts in the runtime with rapier3d and an exact distance check | Contact detection in each viewer |
+| D36 | Named panel looks: Material 3, ordered dither, color ramps and a device face | One instrument style with free fields only |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 
 ## D1. Custom renderer on wgpu, not Bevy
@@ -918,6 +919,42 @@ decision D35
   at crates/dt-runtime/src/physics.rs "fn run_rules("
   at crates/dt-data/src/physics.rs "pub fn pose_motions"
   at crates/dt-api/src/server.rs ".route(\"/v1/physics:impulse\", axum::routing::post(physics::impulse))"
+```
+
+## D36. Named panel looks: Material 3, ordered dither, color ramps and a device face
+
+Context: every panel had the instrument look of D26 and D28 (thin gauges, beveled buttons), varied by color, blur and glass. A document that wanted a product-style panel or a pixel look had to set a dozen fields and still got the same widgets.
+
+Decision: a style names a `preset` (`material`, `dither`, `gradient`, `device`). A preset is a set of default fields (`Preset::style`), so any field a document sets wins. A preset on a panel replaces the theme except its `seed` and `mode`, and a Material panel in a glass document gets no glass. Without a preset nothing changes.
+
+- **Material.** Color roles come from one `seed` color through the `material-colors` crate (HCT, tonal spot scheme, 2021 spec), for a `dark` or `light` `mode`. Widgets follow the Material 3 sizes: 40 px buttons, connected button groups, progress indicators with a gap and a stop dot, and its type scale. The face stays Geist, as no second font is embedded. Threshold and series colors of a document keep their hue and move to tone 80 (dark) or 40 (light), so amber stays legible on a light panel.
+- **Dither.** Fills, the background gradient, the scene behind the panel and the opening are thresholded per square cell with one 8x8 Bayer matrix, counted from the panel's corner. vello paints fills and background as nearest-sampled images with one texel per cell; the overlay shader draws the scene in a few tones and the opening. Text is never dithered.
+- **Gradient.** `ramp` is a list of colors over a widget's whole scale, so the color at the end of an arc or bar tells its level. A widget with its own colors keeps them. The default ramp gets lighter with the value and reads without color vision.
+- **Device.** Panels look like a physical instrument: a metal plate with grain and screws, a dial with a needle, recessed screens, LED bars, lamps and keys that move down when pressed. `device.finish` is `brushed` or `painted`; the background color is the color of the plate. Numbers are drawn as seven-segment digits where every character has a segment form, and as text otherwise. The grain is one generated tile per finish, so no image files are shipped.
+- **Controls.** `choice` is a row of joined buttons that write one of several values to a signal. Material, dithered, ramp and device buttons show hover and press, also when selected; instrument buttons keep their look.
+
+Alternatives:
+
+- Free fields only: Material widgets differ in shape and size, which no color field expresses.
+- Material colors written by hand per document: tones and contrast would be checked by eye, and a new brand color would mean picking nine colors again.
+- Dithering the finished panel texture in the shader: it breaks up text and thin lines.
+- Blue noise or error diffusion: noise needs a texture and has no visible pattern at 2 px cells; diffusion runs in sequence and crawls when a value moves.
+
+Consequences: `documents/styles.json` shows one panel in every look, `documents/styles-widgets.json` the other widgets, and [design-panel-styles.html](design-panel-styles.html) has images of both (`make styles-page` renders them again). Text and label colors of each preset have a contrast of at least 4.5 on its background colors, on the lightest dithered scene tone and on the darkest and lightest shade of a device plate, by unit test; a document's own colors are not checked. Dithered panels are drawn on whole pixels, except world panels that distance shrinks and panels on a `surface`, whose cells are resampled. Material, device and dithered fills ignore `ramp`. The Bayer matrix exists twice, in `dither.rs` and `overlay.wgsl`, and has to stay the same in both.
+
+```claim
+decision D36
+  infer panel_look(preset)
+  infer dither_threshold(bayer8)
+  infer material_colors(seed)
+  require panel_look(preset) => panel_content(widget_tree)
+  at crates/dt-data/src/ui.rs "pub fn layered("
+  at crates/dt-ui/src/material.rs "pub fn from_seed("
+  at crates/dt-ui/src/dither.rs "pub fn threshold("
+  at crates/dt-renderer/src/shaders/overlay.wgsl "fn dithered_scene("
+  at crates/dt-ui/src/widgets.rs "fn ramp_fill("
+  at crates/dt-ui/src/device.rs "fn plate("
+  at crates/dt-viewer/src/present.rs "fn preset_text_reads_on_every_color_its_panel_can_show"
 ```
 
 ## D38. WebGL2 fallback with CPU culling over data textures

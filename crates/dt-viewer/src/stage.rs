@@ -188,6 +188,12 @@ pub fn overlays(ui: &dt_ui::Ui) -> Vec<dt_renderer::Overlay<'_>> {
             }),
             glow: d.glow,
             glow_strength: d.glow_strength,
+            dither: d.dither.map(|d| dt_renderer::OverlayDither {
+                cell: d.cell,
+                origin: d.origin,
+                scene: d.scene.map(|t| (t.dark, t.light, t.levels)),
+                reveal: d.reveal,
+            }),
         })
         .collect()
 }
@@ -237,6 +243,12 @@ pub struct Stage {
     animating: bool,
     /// Input or data changed since the last frame.
     dirty: bool,
+}
+
+/// The cursor, while it is still within 4 px of the press `from`: then a release is a click.
+fn click(from: Option<(f64, f64)>, cursor: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let ((x0, y0), (x, y)) = (from?, cursor?);
+    ((x - x0).hypot(y - y0) < 4.0).then_some((x, y))
 }
 
 impl Stage {
@@ -380,12 +392,16 @@ impl Stage {
         self.cursor = None;
         self.drag = None;
         self.press_at = None;
+        // Buttons drop their hover state.
+        self.dirty = true;
     }
 
     pub fn pointer_down(&mut self, b: Button) {
         self.drag = Some(b);
         if b == Button::Left {
             self.press_at = self.cursor;
+            // Buttons show their pressed state.
+            self.dirty = true;
         }
     }
 
@@ -396,9 +412,9 @@ impl Stage {
         if b != Button::Left {
             return;
         }
-        if let (Some((x0, y0)), Some((x, y))) = (self.press_at.take(), self.cursor)
-            && (x - x0).hypot(y - y0) < 4.0
-        {
+        // Pressed buttons go back up, also when this is no click.
+        self.dirty = true;
+        if let Some((x, y)) = click(self.press_at.take(), self.cursor) {
             match self.hit(x, y) {
                 Some(hit) => {
                     if let Some(path) = hit.button {
@@ -407,7 +423,6 @@ impl Stage {
                 }
                 None => self.click_at = Some((x as u32, y as u32)),
             }
-            self.dirty = true;
         }
     }
 
@@ -461,7 +476,12 @@ impl Stage {
         self.dirty = false;
         let cam = self.orbit.camera();
         // The pointer over a panel hovers no part.
-        let over_panel = self.cursor.is_some_and(|(x, y)| self.hit(x, y).is_some());
+        let hit = self.cursor.and_then(|(x, y)| self.hit(x, y));
+        let over_panel = hit.is_some();
+        if let Some(ui) = &mut self.ui {
+            // A drag that leaves the click distance turns the camera and presses nothing.
+            ui.set_pointer(hit.as_ref(), click(self.press_at, self.cursor).is_some());
+        }
         let twin = &mut self.twin;
         twin.camera(&cam);
         twin.update();

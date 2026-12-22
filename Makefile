@@ -97,10 +97,13 @@ CHECK_PANELS := $(RUN) deno run --allow-read scripts/check-panels.ts
 CHECK_HUD := $(RUN) deno run --allow-read scripts/check-hud.ts
 CHECK_SCIFI := $(RUN) deno run --allow-read scripts/check-scifi.ts
 CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
+CHECK_STYLES := $(RUN) deno run --allow-read scripts/check-styles.ts
 COMPARE_SHOTS := $(RUN) deno run --allow-read scripts/compare-shots.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
 PARTICLES := crates/dt-runtime/documents/particles.json
+STYLES := crates/dt-runtime/documents/styles.json
+STYLES_WIDGETS := crates/dt-runtime/documents/styles-widgets.json
 # The live checks: the closeup with a click, then the aisle with the AGVs; timed frames fill charts.
 LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 60 --connect $(STREAM) --pick $(PICK)
 LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
@@ -132,6 +135,9 @@ SCIFI_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --cosmic-background
 PARTICLES_GEN = --mode particles --hz 30 --seconds 60
 PARTICLES_VIEWS ?= closeup,aisle,mezzanine,overview
 PARTICLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views $(PARTICLES_VIEWS) --frames 90 --connect $(STREAM)
+# The panel style presets (D36): one panel in every look, and a click on a motor.
+STYLES_GEN = --mode factory --hz 30 --seconds 60
+STYLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 120 --connect $(STREAM) --pick $(PICK)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
 
@@ -295,6 +301,55 @@ scifi-viewer: ## Interactive sci-fi command deck: starts runtime, signal-gen and
 	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode scifi --hz 30 > /dev/null & gen=$$!; \
 	sleep 1; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --cosmic-background --connect $(STREAM) $(ARGS)
+
+.PHONY: styles-check
+styles-check: ## Panel style run: runtime with documents/styles.json, factory signals at 30 Hz, native frames with a click; passes when Material surfaces have their scheme's color, text contrast holds, the dither panel is whole cells in few tones, the gradient and device panels have their ramp and grain, and frame and UI paint stay in budget (shots/styles-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/styles-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(STYLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(STYLES_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(STYLES_ARGS) --shots shots/styles-native $(ARGS); \
+	$(CHECK_STYLES) shots/styles-native
+
+.PHONY: styles-check-web
+styles-check-web: web-viewer ## styles-check with the viewer in Chromium (shots/styles-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/styles-web
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(STYLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(STYLES_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(STYLES_ARGS) --shots styles-web $(ARGS)"; \
+	$(CHECK_STYLES) shots/styles-web
+
+.PHONY: styles-page
+styles-page: ## Render the panel images of docs/design-panel-styles.html again, at two pixels per logical pixel
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	for run in "$(STYLES) factory line" "$(STYLES_WIDGETS) scifi widgets"; do \
+	  set -- $$run; dir=shots/styles-page-$$3; mkdir -p $$dir; \
+	  ./target/release/dt-runtime --listen $(API) --document $$1 & rt=$$!; \
+	  trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	  $(DENO) scripts/signal-gen.ts --url $(STREAM) --mode $$2 --hz 30 --seconds 60 > /dev/null & gen=$$!; \
+	  sleep 4; \
+	  $(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 3200 --height 1800 --scale 2 --views closeup --frames 90 --connect $(STREAM) --shots $$dir; \
+	  kill $$rt $$gen 2>/dev/null || true; wait $$rt $$gen 2>/dev/null || true; \
+	  $(RUN) deno run --node-modules-dir=none --allow-read --allow-write scripts/styles-page.ts $$dir $$3; \
+	done
+
+.PHONY: styles-viewer-web
+styles-viewer-web: web-viewer ## Interactive panel styles in Chromium: starts runtime, signal-gen and the browser viewer (DOCUMENT is documents/styles.json; hover and click the buttons, click a motor or a cabinet)
+	$(CARGO) build --release -p dt-runtime
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(STYLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode factory --hz 30 > /dev/null & gen=$$!; \
+	sleep 1; \
+	$(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --connect $(STREAM) $(ARGS)"
 
 .PHONY: particles-check
 particles-check: ## GPU particle simulation run: runtime with documents/particles.json, 65k airflow + thermal plume particles deflecting around factory obstacles (shots/particles-native)

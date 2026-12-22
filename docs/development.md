@@ -50,7 +50,7 @@ make viewer-shots
 make snapshot-check
 ```
 
-`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. `make embed-test` uses the installed Google Chrome. The project’s `dt-browser` and scripted browser shots are configured for Linux Chromium/Vulkan.
+`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply; its `dt-browser` opens the installed Google Chrome on Metal, or the executable in `DT_CHROMIUM`. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. Scripted browser shots such as `make styles-check-web` run through `dt-browser`; `make embed-test` uses the installed Google Chrome.
 
 ### Windows
 
@@ -224,7 +224,9 @@ make check         # rustfmt, clippy, oxfmt, oxlint, unit tests; run before each
 make docs          # agentdoc: structure, mirrors, claims, code pointers, route budgets
 make live-check    # runtime, signals, native viewer: click, panels, overlays (live-check-web in Chromium)
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
+make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
+make styles-page   # render the panel images of docs/design-panel-styles.html again
 make embed-test    # Playwright tests of the element and React component in Chromium
 ```
 
-Screenshots and UI trees from the checks go to `shots/`. Browser automation targets require Linux Chromium/Vulkan.
+Screenshots and UI trees from the checks go to `shots/`. Browser targets need Chromium/Vulkan on Linux or Google Chrome on macOS; `make embed-test` needs Linux.

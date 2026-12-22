@@ -96,6 +96,9 @@ struct Args {
     /// their timings to DIR/<view>-timing.json.
     #[arg(long, default_value_t = 0)]
     frames: u32,
+    /// Device pixels per logical pixel of the panels in --shots.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
     /// Graphics API: webgpu, webgl, or auto (webgpu, else webgl). Natively webgl draws through the
     /// WebGL2 code path on the platform's own API, to compare the two without a browser.
     #[arg(long, value_enum, default_value_t)]
@@ -278,6 +281,9 @@ async fn render_shots(
     Renderer::check_scene(device, scene)?;
     let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
     let mut ui = dt_viewer::new_ui(device)?;
+    if let Some(ui) = &mut ui {
+        ui.set_scale(args.scale);
+    }
     let mut sims = SimManager::new(scene);
     // A shot shows the developed flow, however long that takes.
     sims.warm_budget = std::time::Duration::MAX;
@@ -605,6 +611,15 @@ impl App {
     }
 }
 
+impl Open {
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width > 0 && size.height > 0 {
+            self.screen.resize(&self.stage.device, (size.width, size.height));
+            self.stage.resize((size.width, size.height));
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -626,6 +641,17 @@ impl ApplicationHandler for App {
                 return event_loop.exit();
             }
         };
+        // The canvas fills the page and follows the browser window.
+        #[cfg(target_arch = "wasm32")]
+        {
+            use winit::platform::web::WindowExtWebSys;
+            if let Some(canvas) = window.canvas() {
+                let style = canvas.style();
+                for (k, v) in [("width", "100vw"), ("height", "100vh"), ("outline", "none")] {
+                    let _ = style.set_property(k, v);
+                }
+            }
+        }
         self.window = Some(window.clone());
         let Some(parts) = self.parts.take() else { return };
         let s = window.inner_size();
@@ -666,7 +692,13 @@ impl ApplicationHandler for App {
         #[cfg(target_arch = "wasm32")]
         if self.gpu.is_none() {
             match self.pending.borrow_mut().take() {
-                Some(Ok(gpu)) => self.gpu = Some(gpu),
+                Some(Ok(mut gpu)) => {
+                    // The page can have changed size while the GPU started.
+                    if let Some(w) = &self.window {
+                        gpu.resize(w.inner_size());
+                    }
+                    self.gpu = Some(gpu);
+                }
                 Some(Err(e)) => {
                     g1_common::web::done(&format!("{e:#}"));
                     return event_loop.exit();
@@ -681,14 +713,11 @@ impl ApplicationHandler for App {
             return self.redraw();
         }
         let Some(gpu) = &mut self.gpu else { return };
+        if let WindowEvent::Resized(size) = event {
+            return gpu.resize(size);
+        }
         let stage = &mut gpu.stage;
         match event {
-            WindowEvent::Resized(size) => {
-                if size.width > 0 && size.height > 0 {
-                    gpu.screen.resize(&stage.device, (size.width, size.height));
-                    stage.resize((size.width, size.height));
-                }
-            }
             WindowEvent::MouseInput { state, button, .. } => {
                 let b = match button {
                     MouseButton::Left => Button::Left,

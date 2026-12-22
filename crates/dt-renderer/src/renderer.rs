@@ -498,6 +498,21 @@ pub struct Overlay<'a> {
     pub glow: f32,
     /// Halo strength in [0, 1].
     pub glow_strength: f32,
+    /// Ordered dither of the backdrop and the opening.
+    pub dither: Option<OverlayDither>,
+}
+
+/// Ordered dither of an overlay in square cells of its texture, with an 8x8 Bayer matrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayDither {
+    /// Cell side, and the x and y the cells are counted from, in texture pixels.
+    pub cell: f32,
+    pub origin: f32,
+    /// Draws the scene in the backdrop's shape in this many tones between two sRGB colors
+    /// (dark, light), instead of blur. Needs `Overlay::backdrop`.
+    pub scene: Option<([u8; 4], [u8; 4], u32)>,
+    /// Share of the cells drawn; 1 draws the whole overlay.
+    pub reveal: f32,
 }
 
 /// Blurred scene behind an overlay, inside a rounded rectangle of the panel texture.
@@ -587,6 +602,9 @@ struct OverlayQuad {
     surface2: [f32; 4],
     surface3: [f32; 4],
     world_mvp: [[f32; 4]; 4],
+    dither: [f32; 4],
+    dither_dark: [f32; 4],
+    dither_light: [f32; 4],
 }
 
 fn unit_rgba(c: [u8; 4]) -> [f32; 4] {
@@ -2337,6 +2355,13 @@ impl Renderer {
             };
             let pad_u = if reach > 0.0 { reach / o.rect[2].max(1.0) } else { 0.0 };
             let pad_v = if reach > 0.0 { reach / o.rect[3].max(1.0) } else { 0.0 };
+            let d = o.dither.unwrap_or(OverlayDither {
+                cell: 1.0,
+                origin: 0.0,
+                scene: None,
+                reveal: 1.0,
+            });
+            let (dark, light, tones) = d.scene.map_or(([0; 4], [0; 4], 0), |(a, b, n)| (a, b, n.max(2)));
             let q = OverlayQuad {
                 rect: o.rect,
                 viewport: [self.size.0 as f32, self.size.1 as f32],
@@ -2361,6 +2386,9 @@ impl Renderer {
                 surface2: [pitch_rad, yaw_rad, cols as f32, rows as f32],
                 surface3: [metric_y, use_sdf, pad_u, pad_v],
                 world_mvp,
+                dither: [d.cell.max(1.0), d.origin, tones as f32, d.reveal.clamp(0.0, 1.0)],
+                dither_dark: unit_rgba(dark),
+                dither_light: unit_rgba(light),
             };
             let at = i * OVERLAY_STRIDE as usize;
             data[at..at + OVERLAY_QUAD_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&q));
@@ -2765,7 +2793,7 @@ mod tests {
     #[test]
     fn mirrored_layouts() {
         assert_eq!(size_of::<InstanceStyle>(), 16);
-        assert_eq!(size_of::<OverlayQuad>(), 304);
+        assert_eq!(size_of::<OverlayQuad>(), 352);
         assert_eq!(size_of::<PathVertex>(), 68);
     }
 
