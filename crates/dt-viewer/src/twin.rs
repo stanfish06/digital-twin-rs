@@ -101,8 +101,9 @@ impl World {
             }
         };
         self.states.mark_all();
-        // Preserve integrated motion state across HUD-only document reloads.
-        if document.motions != self.document.motions {
+        // Integrated motions keep their state unless the reload changes a motion: the panels or
+        // the physics settings alone do not.
+        if document.all_motions() != self.document.all_motions() {
             self.load_motions(&document);
         }
         self.open = document
@@ -154,7 +155,9 @@ impl World {
             self.poses[i] = self.rest[i];
             self.stale.push(i);
         }
-        self.motions = match Motions::resolve(&document.motions, &parts, &mut self.catalog) {
+        // With the poses of the runtime's dynamic bodies (record D35).
+        let specs = document.all_motions();
+        self.motions = match Motions::resolve(&specs, &parts, &mut self.catalog) {
             Ok(m) => m,
             Err(e) => {
                 log::error!("motions rejected: {e}");
@@ -162,10 +165,10 @@ impl World {
             }
         };
         self.motion_time = None;
-        if !document.motions.is_empty() {
+        if !specs.is_empty() {
             log::info!(
                 "motions: {} entries moving {} parts",
-                document.motions.len(),
+                specs.len(),
                 self.motions.affected().len()
             );
         }
@@ -967,6 +970,31 @@ mod tests {
 
         let doc_c: Document = serde_json::from_str(r#"{ "motions": [] }"#).unwrap();
         twin.load_document(doc_c);
+        assert_eq!(twin.world.motion_time, None);
+    }
+
+    #[test]
+    fn a_physics_reload_resets_motions_only_when_it_changes_which_bodies_are_dynamic() {
+        let mut twin = test_twin();
+        let doc = |gravity: f32, kind: &str| -> Document {
+            serde_json::from_value(serde_json::json!({
+                "motions": [{
+                    "id": "rollers",
+                    "select": { "family": "roller" },
+                    "motion": [{ "rotate": "y", "angle": { "signal": "belt/speed", "integrate": true } }]
+                }],
+                "physics": {
+                    "gravity": [0.0, 0.0, gravity],
+                    "bodies": [{ "id": "crates", "select": { "family": "crate" }, "kind": kind }]
+                }
+            }))
+            .unwrap()
+        };
+        twin.load_document(doc(-9.81, "dynamic"));
+        twin.world.motion_time = Some(12.5);
+        twin.load_document(doc(-1.62, "dynamic"));
+        assert_eq!(twin.world.motion_time, Some(12.5));
+        twin.load_document(doc(-1.62, "static"));
         assert_eq!(twin.world.motion_time, None);
     }
 }

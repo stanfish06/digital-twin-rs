@@ -37,6 +37,21 @@ pub struct Document {
     /// when the document loads; viewers ignore them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::model::GroupSpec>,
+    /// Rigid bodies the runtime simulates, and its rules on their contacts (record D35).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physics: Option<crate::PhysicsSpec>,
+}
+
+impl Document {
+    /// The document's motions, then those that place dynamic bodies at the poses the runtime
+    /// writes: what viewers evaluate.
+    pub fn all_motions(&self) -> Vec<crate::MotionSpec> {
+        let mut m = self.motions.clone();
+        if let Some(p) = &self.physics {
+            m.extend(p.pose_motions());
+        }
+        m
+    }
 }
 
 /// A panel template. Titles, labels, texts and signal paths are templates: `{part}` is the

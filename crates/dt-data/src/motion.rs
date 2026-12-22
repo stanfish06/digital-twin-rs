@@ -42,8 +42,8 @@ pub struct MotionSelect {
 }
 
 /// One step. Exactly one of `rotate` (with `angle` in degrees about `pivot`), `translate`
-/// (with `distance` in meters), or `position` and/or `heading` (world position in meters and
-/// a turn about world Z in degrees from the rest orientation).
+/// (with `distance` in meters), `position` and/or `heading` (world position in meters and
+/// a turn about world Z in degrees from the rest orientation), or `pose`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepSpec {
@@ -63,7 +63,16 @@ pub struct StepSpec {
     pub position: Option<[Option<Drive>; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heading: Option<Drive>,
+    /// Signal path template of a world pose: `<pose>/x`, `/y`, `/z` (meters) and `/qx`, `/qy`,
+    /// `/qz`, `/qw` (a quaternion). It replaces the transform so far, parent included; until all
+    /// seven signals have values the step does nothing. The runtime writes dynamic bodies' poses
+    /// this way (record D35).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<String>,
 }
+
+/// Signal names under a `pose` step's path, in the order a pose reads them.
+pub const POSE_FIELDS: [&str; 7] = ["x", "y", "z", "qx", "qy", "qz", "qw"];
 
 /// "x", "y", "z" or a vector, in the part's frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -205,6 +214,8 @@ enum Step {
         position: [Option<Value>; 3],
         heading: Option<Value>,
     },
+    /// x, y, z, qx, qy, qz, qw signal ids.
+    Pose([SignalId; 7]),
 }
 
 #[derive(Clone, Debug)]
@@ -300,9 +311,16 @@ fn step(s: &StepSpec, parts: &[MotionPart], i: usize, catalog: &mut Catalog) -> 
         s.rotate.is_some(),
         s.translate.is_some(),
         s.position.is_some() || s.heading.is_some(),
+        s.pose.is_some(),
     ];
     if kinds.iter().filter(|k| **k).count() != 1 {
-        return Err("a step takes one of rotate, translate, or position and heading".into());
+        return Err("a step takes one of rotate, translate, position and heading, or pose".into());
+    }
+    if let Some(prefix) = &s.pose {
+        let prefix = expand(prefix, parts, i);
+        return Ok(Step::Pose(
+            POSE_FIELDS.map(|f| catalog.intern(&format!("{prefix}/{f}"))),
+        ));
     }
     let mut v = |d: &Drive| value(d, parts, i, catalog);
     if let Some(axis) = &s.rotate {
@@ -331,7 +349,7 @@ fn step(s: &StepSpec, parts: &[MotionPart], i: usize, catalog: &mut Catalog) -> 
 }
 
 impl MotionSelect {
-    fn matches(&self, p: &MotionPart) -> bool {
+    pub fn matches(&self, p: &MotionPart) -> bool {
         self.family.as_deref().is_none_or(|f| f == p.family)
             && self.mesh.as_deref().is_none_or(|g| glob(g, p.mesh))
             && self.parts.as_ref().is_none_or(|ids| ids.contains(&p.part_id))
@@ -464,6 +482,7 @@ fn step_signals(s: &Step) -> Vec<SignalId> {
         Step::Rotate { angle, .. } => vec![angle],
         Step::Translate { distance, .. } => vec![distance],
         Step::Place { position, heading } => position.iter().chain([heading]).flatten().collect(),
+        Step::Pose(ids) => return ids.to_vec(),
     };
     values
         .into_iter()
@@ -502,6 +521,20 @@ fn apply(x: Affine3A, s: &mut Step, t: f64, dt: f64, smooth: f64, store: &Store)
                 y.matrix3 = glam::Mat3A::from_rotation_z((h as f32).to_radians()) * y.matrix3;
             }
             y
+        }
+        Step::Pose(ids) => {
+            let mut v = [0f32; 7];
+            for (k, id) in ids.iter().enumerate() {
+                match store.get(*id) {
+                    Some(x) => v[k] = x as f32,
+                    None => return x,
+                }
+            }
+            let q = Quat::from_xyzw(v[3], v[4], v[5], v[6]);
+            if !q.is_finite() || q.length_squared() < 1e-12 {
+                return x;
+            }
+            Affine3A::from_rotation_translation(q.normalize(), Vec3::new(v[0], v[1], v[2]))
         }
     }
 }
@@ -573,6 +606,61 @@ mod tests {
         assert!(close(world[2].translation.into(), Vec3::new(1.0, 0.0, 1.0)));
         assert_eq!(world[0], rest[0]);
         assert_eq!(world[3], rest[3]);
+    }
+
+    #[test]
+    fn a_pose_step_places_the_part_in_world_space_once_all_seven_signals_arrive() {
+        let p = parts();
+        let rest: Vec<Affine3A> = (0..4)
+            .map(|i| Affine3A::from_translation(Vec3::new(0.0, 0.0, i as f32)))
+            .collect();
+        let mut cat = Catalog::default();
+        let mut m = Motions::resolve(
+            &specs(r#"[{"id":"body","select":{"parts":[1]},"motion":[{"pose":"physics/{part}"}],"smooth":0}]"#),
+            &p,
+            &mut cat,
+        )
+        .unwrap();
+        let mut store = Store::default();
+        let mut world = rest.clone();
+        let write = |store: &mut Store, cat: &mut Catalog, vals: &[(&str, f64)]| {
+            let s: Vec<Sample> = vals
+                .iter()
+                .map(|(f, v)| Sample {
+                    id: cat.intern(&format!("physics/1/{f}")),
+                    time_ns: 0,
+                    quality: Quality::Good,
+                    value: *v,
+                })
+                .collect();
+            store.write(&s);
+        };
+        // Six of seven: the part stays where its base puts it.
+        write(
+            &mut store,
+            &mut cat,
+            &[
+                ("x", 5.0),
+                ("y", 0.0),
+                ("z", 2.0),
+                ("qx", 0.0),
+                ("qy", 0.0),
+                ("qz", 0.0),
+            ],
+        );
+        m.evaluate(0.0, 0.0, &store, &rest, &mut world);
+        assert_eq!(world[1], rest[1]);
+        // A quarter turn about z at (5, 0, 2); the bolt 1 m above the link's origin follows.
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        write(&mut store, &mut cat, &[("qz", h), ("qw", h)]);
+        m.evaluate(0.1, 0.1, &store, &rest, &mut world);
+        assert!(close(world[1].translation.into(), Vec3::new(5.0, 0.0, 2.0)));
+        assert!(close(world[1].transform_vector3(Vec3::X), Vec3::Y));
+        assert!(close(world[2].translation.into(), Vec3::new(5.0, 0.0, 3.0)));
+        assert_eq!(m.signals().len(), 7);
+        // A pose with another kind in one step is refused.
+        let bad = specs(r#"[{"id":"b","motion":[{"pose":"p","translate":"x","distance":1}]}]"#);
+        assert!(Motions::resolve(&bad, &p, &mut cat).is_err());
     }
 
     #[test]
