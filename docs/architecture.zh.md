@@ -367,6 +367,8 @@ flowchart LR
 | `/v1/document` | 已实现：作为单个资源的完整文档（绑定、面板、规则），`PUT` 更新传递至所有查看器 |
 | `/v1/model`、`/v1/model/nodes` | 已实现：零件模型摘要，整个孪生体或指定 `root` 和 `depth` 的子系统包含图分页遍历，可选实时字段（D33） |
 | `/v1/model/meshes`、`/v1/model/meshes/{name}` | 已实现：带数量和包围盒的网格列表，以及二进制 glTF 格式的单个网格 |
+| `/v1/model:find`、`/v1/model:read` | 已实现：按词语、信号值、告警和距离查找，并以 JSON 或简短文本描述节点、信号或整个孪生（D43） |
+| `/mcp` | 已实现：MCP 服务端，提供工具 `twin_find`、`twin_read` 以及技能 `twin-use`（D43） |
 | `/v1/snapshots` | 已实现：`POST` 渲染带实时状态的命名视角、自适应取景的子系统或指定相机的 PNG，`GET` 列出视角及渲染器状态（D34，运行时以 `--render` 启动） |
 | `/v1/physics`、`/v1/physics/contacts` | 已实现：仿真状态和当前接触的对；`POST /v1/physics:impulse` 和 `:reset` 作用于动态刚体（D35） |
 | `/v1/layers`、`/v1/layers/{id}`、`/v1/layers:schema` | 已实现：由程序绘制到每个查看器的形状图层，可读取、替换、修改和移除，并提供形状的 JSON Schema（D41） |
@@ -398,6 +400,8 @@ sequenceDiagram
   C->>R: GET /v1/model/nodes?root=line/3&depth=2&fields=pose,signals
   R-->>C: line/3 及 2 条边以内的节点，含姿态与信号值
 ```
+
+智能体通过提问而非分页获取信息（D43）。`Hub::find` 和 `Hub::read` 在模型锁内基于当前图和实时值执行，HTTP 路由、MCP 工具和进程内代码共用它们。信号写入时，Hub 同时记录其趋势。
 
 外部程序通过 `POST /v1/snapshots` 获取图像（D34）。API 服务端按 D33 的遍历将主体解析为零件 ID 并加入截图队列。运行时渲染线程从 Hub 复制最新信号和文档，应用绑定与运动，为主体和其他零件设置样式，放置相机并执行离屏渲染。响应头提供相机参数、主体的像素矩形、代次及信号变更代次，以便调用方重复截图或比较两张图像。
 

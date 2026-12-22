@@ -88,6 +88,12 @@ The part model API (D33) has a check without a viewer. `make model-check` starts
 | --- | --- |
 | `make model-check` | `check-model` prints all checks ok and the walk speed; `shots/model/model.json` holds counts, timings and sizes, `shots/model/page.json` the first 50 records of a walk |
 
+The agent endpoints (D43) are compared with a walk. `make find-check` starts the runtime on its own port (`FIND_API`, default 127.0.0.1:8324) with a `MODEL_PARTS` factory, and `scripts/check-find.ts` writes fixed signal values, so every search has one right answer that it computes from the walk. It passes when searches by family, place, words, signal limit, mark and distance return the same nodes in the right order; an empty answer gives the range of the values; distance, heading and trend match; the overview has the walk's counts in at most 6000 characters; every call's median is under 250 ms; and `/mcp` answers as the HTTP route does and ships its skill. `crates/dt-api/tests/agent.rs` covers errors, text escaping, the skill's digests and refused web origins.
+
+| Run | Passes when |
+| --- | --- |
+| `make find-check` | `check-find` prints all checks ok, the time and the size of each call; `shots/find/overview.txt` is what an agent reads first |
+
 Snapshots (D34) are checked the same way. `make snapshot-check` starts the runtime with `--render` on its own port (`SNAPSHOT_API`, default 127.0.0.1:8322) with a `SNAPSHOT_PARTS` (default `VIEW_PARTS`) factory, runs `signal-gen` at 30 Hz, and runs `scripts/check-snapshot.ts`. Each subject shot is compared with the empty background from the same camera (`root: "hall", depth: 0, others: "hide"`), so the pixels that differ are the subject's. It passes when named views render at the asked size and are not blank; a fitted robot with the other parts hidden, from two directions, draws no pixel outside the reported subject rectangle, spans at least 60% of it on each axis, and fills at least 85% of the image on its longer axis within 3% of center; two shots from the same camera a second apart differ and carry a later epoch; highlight changes a static subject's pixels; fade leaves at most a quarter of the saturated pixels outside the line that `show` has; `x-dt-parts` equals the parts of the walk with the same root and depth; a camera looking straight down draws the line; a bound motor's hue is nearest the binding color the model API reports for it; and bad requests get their error codes.
 
 | Run | Passes when |

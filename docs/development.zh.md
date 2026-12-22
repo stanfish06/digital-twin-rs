@@ -261,6 +261,25 @@ curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
 
 使用 `PATCH` 和 `{ "set": [...], "remove": ["zone"] }` 修改单个形状。对于运动，通过 `/v1/stream` 发送 `{ "type": "layer", "change": { "layer": "plan", "set": [...] } }`，`dt.layer.click` 事件也从该连接到达。颜色可跟随信号：`"values": { "of": [{ "signal": "line/temp" }], "range": [20, 90] }`。
 
+## 智能体
+
+智能体通过 MCP 查找和读取运行中的孪生（D43）。先启动 `make runtime`，再连接智能体，例如 Claude Code：
+
+```sh
+claude mcp add --transport http twin http://127.0.0.1:8320/mcp
+```
+
+智能体获得工具 `twin_find` 和 `twin_read`。支持 Skills 扩展的客户端还会加载 `twin-use` 技能，其他客户端将其文件视为资源。不使用 MCP 也可执行相同调用：
+
+```sh
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:read     # 孪生概览
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:find \
+  -d '{"family": "motor", "signal": {"path": "temp", "above": 80}, "sort": "highest", "limit": 5}'
+make find-check                                                              # 脚本化检查，以及每个调用的耗时和大小
+```
+
+技能位于 `crates/dt-api/skills/twin-use`，编译进运行时。
+
 ## Web 嵌入
 
 `packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。

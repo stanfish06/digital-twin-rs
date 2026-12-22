@@ -261,6 +261,25 @@ curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
 
 `PATCH` with `{ "set": [...], "remove": ["zone"] }` changes single shapes. For motion, send `{ "type": "layer", "change": { "layer": "plan", "set": [...] } }` over `/v1/stream`, where `dt.layer.click` events arrive too. A color can follow signals: `"values": { "of": [{ "signal": "line/temp" }], "range": [20, 90] }`.
 
+## Agents
+
+An agent searches and reads the running twin over MCP (D43). Start `make runtime`, then connect one, for example Claude Code:
+
+```sh
+claude mcp add --transport http twin http://127.0.0.1:8320/mcp
+```
+
+It gets the tools `twin_find` and `twin_read`. Clients with the Skills extension also load the `twin-use` skill; others see its files as resources. The same calls work without MCP:
+
+```sh
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:read     # overview of the twin
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:find \
+  -d '{"family": "motor", "signal": {"path": "temp", "above": 80}, "sort": "highest", "limit": 5}'
+make find-check                                                              # scripted check, time and size of each call
+```
+
+The skill is in `crates/dt-api/skills/twin-use` and is compiled into the runtime.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.
