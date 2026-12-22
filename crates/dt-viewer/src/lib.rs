@@ -4,18 +4,21 @@
 //! the generated factory for the renderer.
 
 pub mod assets;
+pub mod layer;
 #[cfg(not(target_arch = "wasm32"))]
 mod materials;
 #[cfg(not(target_arch = "wasm32"))]
 mod prepare;
 pub mod present;
 pub mod scan;
+mod shape;
 pub mod sim;
 pub mod splat;
 pub mod stage;
 pub mod twin;
 
 pub use assets::{AssetFolder, Assets};
+pub use layer::LayerManager;
 #[cfg(not(target_arch = "wasm32"))]
 pub use prepare::prepare;
 pub use scan::ScanManager;

@@ -19,8 +19,7 @@ use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
 use dt_viewer::{
-    AssetFolder, Assets, Button, Meta, ScanManager, SimManager, Sky, SplatManager, Stage, Twin, overlays,
-    request_device,
+    AssetFolder, Assets, Button, Meta, ScanManager, SimManager, Sky, Stage, Twin, overlays, request_device,
 };
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
@@ -92,7 +91,8 @@ struct Args {
     camera: Vec<String>,
     /// With --shots and scans or splats: check a grid of N x N pixels per view against a CPU search
     /// over every scan point (DIR/<view>-probe.json) and a CPU rendering of every splat
-    /// (DIR/<view>-splat-probe.json).
+    /// (DIR/<view>-splat-probe.json). With live layers, DIR/<view>-layers.json says which shape each
+    /// pixel shows.
     #[arg(long, default_value_t = 0)]
     probe: u32,
     /// Runtime stream to join, e.g. ws://127.0.0.1:8320/v1/stream.
@@ -387,7 +387,7 @@ async fn probe_splats(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &mut Renderer,
-    splats: &mut SplatManager,
+    assets: &mut Assets,
     cam: &Camera,
     light: &Lighting,
     tex: &wgpu::Texture,
@@ -408,7 +408,7 @@ async fn probe_splats(
         shown.push(pick_pixel(device, queue, renderer, cam, light, &view, *p).await?);
     }
     let with = read_pixels(device, queue, tex).await?;
-    splats.show(device, renderer, false);
+    assets.show_splats(device, renderer, false);
     let mut behind = Vec::with_capacity(pixels.len());
     for p in &pixels {
         let pick = pick_pixel(device, queue, renderer, cam, light, &view, *p).await?;
@@ -419,10 +419,10 @@ async fn probe_splats(
         );
     }
     let without = read_pixels(device, queue, tex).await?;
-    splats.show(device, renderer, true);
+    assets.show_splats(device, renderer, true);
     renderer.settings.fxaa = true;
     renderer.prepare(queue, cam, light);
-    let expected = splats.reference(cam, (w, h), &pixels, &behind);
+    let expected = assets.splats.reference(cam, (w, h), &pixels, &behind);
     Ok(pixels
         .iter()
         .zip(shown)
@@ -454,6 +454,49 @@ async fn probe_splats(
             })
         })
         .collect())
+}
+
+/// For an n x n grid of pixels: the shape of a live layer that the renderer shows, its color, and how
+/// far the scene is there without the layers; with the camera, so that a script can tell what should
+/// be there.
+#[allow(clippy::too_many_arguments)]
+async fn probe_layers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    assets: &mut Assets,
+    cam: &Camera,
+    light: &Lighting,
+    view: &wgpu::TextureView,
+    shot: &[u8],
+    n: u32,
+) -> Result<serde_json::Value> {
+    let (w, h) = renderer.size();
+    let pixels: Vec<(u32, u32)> = (0..n * n)
+        .map(|i| ((i % n * 2 + 1) * w / (2 * n), (i / n * 2 + 1) * h / (2 * n)))
+        .collect();
+    let mut shown = Vec::with_capacity(pixels.len());
+    for p in &pixels {
+        let pick = pick_pixel(device, queue, renderer, cam, light, view, *p).await?;
+        shown.push(pick.splat.and_then(|h| assets.describe_layer(&h)));
+    }
+    assets.show_splats(device, renderer, false);
+    let mut behind = Vec::with_capacity(pixels.len());
+    for p in &pixels {
+        let pick = pick_pixel(device, queue, renderer, cam, light, view, *p).await?;
+        behind.push(pick.hit.map(|h| h.position.distance(cam.eye)));
+    }
+    assets.show_splats(device, renderer, true);
+    renderer.prepare(queue, cam, light);
+    let list = pixels.iter().zip(shown).zip(behind).map(|(((x, y), shown), behind)| {
+        let at = 4 * (y * w + x) as usize;
+        serde_json::json!({ "pixel": [x, y], "shown": shown, "rgb": &shot[at..at + 3], "scene_distance": behind })
+    });
+    Ok(serde_json::json!({
+        "size": [w, h],
+        "camera": { "eye": cam.eye.to_array(), "target": cam.target.to_array(), "fov_y_deg": cam.fov_y_deg },
+        "pixels": list.collect::<Vec<_>>(),
+    }))
 }
 
 /// Renders each view offscreen and returns (view name, PNG bytes).
@@ -499,7 +542,7 @@ async fn render_shots(
     let mut ui = dt_ui::Ui::new(device).map_err(anyhow::Error::msg)?;
     ui.set_scale(args.scale);
     let mut assets = Assets::new(args.asset_folder());
-    assets.sync(device, queue, &mut renderer, twin);
+    assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
     let load = web_time::Instant::now();
     while assets.loading() {
         anyhow::ensure!(
@@ -507,7 +550,7 @@ async fn render_shots(
             "scans and splats did not load in 2 minutes"
         );
         sleep_ms(20).await;
-        assets.sync(device, queue, &mut renderer, twin);
+        assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
     }
     if !assets.scans.is_empty() || !assets.splats.is_empty() {
         log::info!("scans and splats ready after {:.1} s", load.elapsed().as_secs_f32());
@@ -607,7 +650,7 @@ async fn render_shots(
             let time = clock.elapsed().as_secs_f32();
             renderer.settings.time = time;
             twin.sync_scene(&mut renderer, device, queue, time);
-            assets.sync(device, queue, &mut renderer, twin);
+            assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
             sims.sync(device, twin, &assets);
             renderer.prepare(queue, &cam, light);
             ui.place(renderer.view_proj(), cam.eye, (w, h));
@@ -646,7 +689,11 @@ async fn render_shots(
         let time = clock.elapsed().as_secs_f32();
         renderer.settings.time = time;
         twin.sync_scene(&mut renderer, device, queue, time);
-        assets.sync(device, queue, &mut renderer, twin);
+        assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
+        // The shot shows every shape, however many frames they take.
+        while assets.layers.working() {
+            assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
+        }
         sims.sync(device, twin, &assets);
         renderer.prepare(queue, &cam, light);
         ui.place(renderer.view_proj(), cam.eye, (w, h));
@@ -724,15 +771,24 @@ async fn render_shots(
             ));
         }
         if !assets.splats.is_empty() {
-            let splats = &mut assets.splats;
             out.push((
                 format!("{name}-splat.json"),
-                serde_json::to_vec_pretty(&splats.report(&renderer))?,
+                serde_json::to_vec_pretty(&assets.splats.report(&renderer))?,
             ));
             if args.probe > 0 {
-                let probe = probe_splats(device, queue, &mut renderer, splats, &cam, light, &tex, args.probe).await?;
+                let probe =
+                    probe_splats(device, queue, &mut renderer, &mut assets, &cam, light, &tex, args.probe).await?;
                 out.push((format!("{name}-splat-probe.json"), serde_json::to_vec(&probe)?));
             }
+        }
+        if !assets.layers.is_empty() {
+            let mut report = assets.layers.report(twin);
+            if args.probe > 0 {
+                let n = args.probe;
+                report["probe"] =
+                    probe_layers(device, queue, &mut renderer, &mut assets, &cam, light, &view, &rgba, n).await?;
+            }
+            out.push((format!("{name}-layers.json"), serde_json::to_vec(&report)?));
         }
         if !assets.scans.is_empty() {
             let scans = &mut assets.scans;

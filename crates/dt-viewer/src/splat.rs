@@ -103,9 +103,9 @@ impl SplatManager {
         self.revision
     }
 
-    /// Follows the document: requests and drops files, takes in loaded ones, and updates the
-    /// renderer when a placement or a visibility changed.
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, twin: &mut Twin) {
+    /// Follows the document: requests and drops files and takes in loaded ones. Returns whether the
+    /// renderer needs the draws again, because a placement or a visibility changed.
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, twin: &mut Twin) -> bool {
         // (id, splats) to report as `splat/<id>/loaded` and `count`.
         let mut news: Vec<(String, usize)> = Vec::new();
         let changed = self.given != twin.world.document.splats;
@@ -162,21 +162,18 @@ impl SplatManager {
             self.visible = visible;
             self.stale = true;
         }
-        if self.stale {
-            self.stale = false;
-            self.show(device, renderer, true);
-        }
+        std::mem::take(&mut self.stale)
     }
 
-    /// Hands the visible splats to the renderer, or none of them with `on` false.
-    pub fn show(&mut self, device: &wgpu::Device, renderer: &mut Renderer, on: bool) {
+    /// The visible splats, for the renderer. Picks count them in this order.
+    pub fn draws(&mut self) -> Vec<SplatDraw<'_>> {
         self.drawn.clear();
         let mut draws = Vec::new();
         for (i, s) in self.specs.iter().enumerate() {
             let Some(Ready { buffers, .. }) = self.files.get(&s.source) else {
                 continue;
             };
-            if !on || !self.visible[i] {
+            if !self.visible[i] {
                 continue;
             }
             let p = Placed::new(s);
@@ -188,7 +185,12 @@ impl SplatManager {
             });
             self.drawn.push(i);
         }
-        renderer.set_splats(device, &draws);
+        draws
+    }
+
+    /// Placements in the last `draws`.
+    pub fn drawn(&self) -> usize {
+        self.drawn.len()
     }
 
     /// The `dt.splat.click` event data of a pick.

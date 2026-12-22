@@ -535,7 +535,9 @@ impl Stage {
         let time = self.clock.elapsed().as_secs_f32();
         self.renderer.settings.time = time;
         twin.sync_scene(&mut self.renderer, &self.device, &self.queue, time);
-        self.assets.sync(&self.device, &self.queue, &mut self.renderer, twin);
+        let sun = self.lighting.sun_direction;
+        self.assets
+            .sync(&self.device, &self.queue, &mut self.renderer, twin, sun);
         self.sims.sync(&self.device, twin, &self.assets);
         self.renderer.prepare(&self.queue, &cam, &self.lighting);
         self.ui.place(self.renderer.view_proj(), cam.eye, self.renderer.size());
