@@ -44,10 +44,10 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
 | D35 | Rigid-body contacts in the runtime with rapier3d and an exact distance check | Contact detection in each viewer |
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
-| D38 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
+| D47 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
 | D39 | Presses as driven slides, and parts that yield to a mesh per stage | Deforming the mesh from the contact |
 | D40 | Crates enter from a pool and leave by zones | Creating and deleting parts |
-| D41 | Stations run the line by steps in the document | A controller script over the API |
+| D48 | Stations run the line by steps in the document | A controller script over the API |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -595,7 +595,7 @@ Alternatives:
 
 - Callbacks owned by each widget: behavior would live in code only, the runtime could not change it, and a value one widget produces would have no path to another widget or to a binding.
 
-Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events. The runtime's physics thread is one such reader: it runs the actions of a pressed button that set an input of its own forces, surfaces and holds (D37, D38).
+Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events. The runtime's physics thread is one such reader: it runs the actions of a pressed button that set an input of its own forces, surfaces and holds (D37, D47).
 
 Sources: [research/ui-layer.md](research/ui-layer.md) (section 8).
 
@@ -935,7 +935,7 @@ Decision: a document's `physics` entry lists `forces` on dynamic bodies, evaluat
 - **Stability.** Forces are held constant over a step, so a stiff spring gains energy each step. An entry whose springs exceed `MAX_SPRING_LOAD` on a body is refused with the ratio. At 60 Hz a spring at the center of mass may reach 3 600 N/m per kg. Drag too strong for the step is scaled down to approach its balance without passing it. Stiffer ties belong in the solver as joints.
 - **Sleep.** A body wakes when its total force changes, so a crate held by friction under a steady push sleeps. A body that nothing carries stays awake until its forces balance within 0.01 m/s².
 - **Readings.** `force` on `dt.contact.begin` and in `/v1/physics/contacts`, and their sum per body as `physics/{part}/force`: the weight of a crate at rest. A body entry's `force_limit` emits `dt.force.over`, and `dt.force.clear` below 90% of it; `physics.rules` run on both.
-- **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force, a surface or a hold (D38). No other signal is written, so D16 holds.
+- **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force, a surface or a hold (D47). No other signal is written, so D16 holds.
 
 Alternatives:
 
@@ -959,7 +959,7 @@ decision D37
   at crates/dt-runtime/src/physics.rs "fn buttons(&mut self)"
 ```
 
-## D38. Belts as moving surfaces and grippers as compliant holds with a limit
+## D47. Belts as moving surfaces and grippers as compliant holds with a limit
 
 Context: a line moves parts with conveyors and grippers. Turning every roller as a kinematic body would carry a crate, but a step visits each moving body (D35), so every roller in the hall would count. A gripper that is too weak has to lose its load, so the twin must know the force it carries.
 
@@ -982,7 +982,7 @@ Consequences: bodies on a moving surface and held bodies stay awake. The load co
 
 ```claim
 fun hold_owner() -> process
-decision D38
+decision D47
   infer hold_owner(runtime)
   infer hold_joint(compliant)
   infer hold_load(averaged)
@@ -1066,7 +1066,7 @@ decision D40
   at crates/dt-runtime/src/physics.rs "fn pass("
 ```
 
-## D41. Stations run the line by steps in the document
+## D48. Stations run the line by steps in the document
 
 Context: a throughput study compares lines that differ in a machine or a time (D40). Something has to stop the belts, work the press and move the robots, in simulation time and the same way in each run.
 
@@ -1088,7 +1088,7 @@ Consequences: `documents/line.json` runs a press and two robots without code. A 
 
 ```claim
 fun line_control() -> process
-decision D41
+decision D48
   infer line_control(runtime)
   infer station_link(signals)
   infer station_clock(simulation_time)

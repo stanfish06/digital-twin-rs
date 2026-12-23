@@ -1,4 +1,4 @@
-//! Sensors that count parts in a zone, and stations that run a line by steps (record D41). A station
+//! Sensors that count parts in a zone, and stations that run a line by steps (record D48). A station
 //! waits on signals, sets signals and moves joints, as a line controller would, and keeps how long it
 //! was busy, blocked, waiting and down. This module keeps the steps and the clock; the runtime counts
 //! what is in the zones and hands the writes to the signals.
