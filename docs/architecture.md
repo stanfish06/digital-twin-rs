@@ -454,7 +454,7 @@ flowchart LR
 | `dt.contact.begin` | From the runtime (D35): `a`, `b` (part id, name, family, `n`, kind, mass of dynamic bodies), `point`, `normal` (a to b), `depth`, `speed`, `force` (N), `sim_time` |
 | `dt.contact.end` | From the runtime: `a`, `b`, `duration`, `sim_time` |
 | `dt.force.over`, `dt.force.clear` | From the runtime (D37): `body`, `force` and `limit` in N, `sim_time` |
-| `dt.hold.begin`, `dt.hold.end` | From the runtime (D38): `by`, `body`, `limit`, `sim_time`; the end adds `reason` (`release`, `over`, `reset`) and `force` |
+| `dt.hold.begin`, `dt.hold.end` | From the runtime (D47): `by`, `body`, `limit`, `sim_time`; the end adds `reason` (`release`, `over`, `reset`) and `force` |
 | `dt.shape.change` | From the runtime (D39): `body`, `stage` (0 is the part's own shape), `mesh`, `force`, `reason` (`yield`, `reset`), `sim_time` |
 
 ### API
@@ -603,7 +603,7 @@ section "Rigid bodies"
   depends D31
   depends D35
   depends D37
-  depends D38
+  depends D47
   depends D39
   conclude physics_owner(runtime)
   conclude contact_report(event_bus)
@@ -620,7 +620,7 @@ section "Rigid bodies"
   at crates/dt-runtime/src/physics.rs "fn an_arm_swung_through_the_fence_begins_and_ends_contacts_and_latches_the_fence_alarm"
 ```
 
-With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses and `forces` on dynamic bodies (D37), moves belt surfaces, opens or closes `holds` (D38) and drives `slides` (D39), steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns changes of contact and forces over a limit into events, rule writes and signals. A part squeezed past a stage of its `yields` entry takes that stage's mesh in every viewer too. The browser build does not link rapier.
+With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses and `forces` on dynamic bodies (D37), moves belt surfaces, opens or closes `holds` (D47) and drives `slides` (D39), steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns changes of contact and forces over a limit into events, rule writes and signals. A part squeezed past a stage of its `yields` entry takes that stage's mesh in every viewer too. The browser build does not link rapier.
 
 ```mermaid
 flowchart LR
