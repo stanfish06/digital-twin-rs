@@ -46,10 +46,15 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D36 | Named panel looks: Material 3, ordered dither, color ramps and a device face | One instrument style with free fields only |
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
+| D39 | Presses as driven slides, and parts that yield to a mesh per stage | Deforming the mesh from the contact |
+| D40 | Crates enter from a pool and leave by zones | Creating and deleting parts |
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
+| D42 | Studies run scenarios side by side without a server | Runs through a live runtime and its API |
 | D43 | Agents find and read parts in short text, over HTTP and MCP | Screenshots and clicks, as computer-use agents work |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
+| D47 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
+| D48 | Stations run the line by steps in the document | A controller script over the API |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -635,7 +640,7 @@ Alternatives:
 
 - Callbacks owned by each widget: behavior would live in code only, the runtime could not change it, and a value one widget produces would have no path to another widget or to a binding.
 
-Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events. The runtime's physics thread is one such reader: it runs the actions of a pressed button that set an input of its own forces (D37).
+Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events. The runtime's physics thread is one such reader: it runs the actions of a pressed button that set an input of its own forces, surfaces and holds (D37, D47).
 
 Sources: [research/ui-layer.md](research/ui-layer.md) (section 8).
 
@@ -1011,7 +1016,7 @@ Decision: a document's `physics` entry lists `forces` on dynamic bodies, evaluat
 - **Stability.** Forces are held constant over a step, so a stiff spring gains energy each step. An entry whose springs exceed `MAX_SPRING_LOAD` on a body is refused with the ratio. At 60 Hz a spring at the center of mass may reach 3 600 N/m per kg. Drag too strong for the step is scaled down to approach its balance without passing it. Stiffer ties belong in the solver as joints.
 - **Sleep.** A body wakes when its total force changes, so a crate held by friction under a steady push sleeps. A body that nothing carries stays awake until its forces balance within 0.01 m/s² and its torques within 0.01 rad/s².
 - **Readings.** `force` on `dt.contact.begin` and in `/v1/physics/contacts`, and their sum per body as `physics/{part}/force`: the weight of a crate at rest. A body entry's `force_limit` emits `dt.force.over`, and `dt.force.clear` below 90% of it; `physics.rules` run on both.
-- **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force. No other signal is written, so D16 holds.
+- **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force, a surface or a hold (D47). No other signal is written, so D16 holds.
 
 Alternatives:
 
@@ -1077,6 +1082,78 @@ decision D38
   at packages/web/src/element.ts "this.getAttribute(\"backend\")"
 ```
 
+## D39. Presses as driven slides, and parts that yield to a mesh per stage
+
+Context: a press flattens a blank once its force passes what the blank can take. The solver moves rigid bodies only (D35) and motions place a part whatever is in the way (D31), so no part could push with a chosen force or change shape.
+
+Decision: two more fields of the `physics` entry, evaluated by the runtime at each step.
+
+- **Slides.** A `slides` entry guides dynamic bodies along one axis of their rest frame within a `range`. A motor drives them to `to` at `speed` with at most `force`; blocked, they push with `force`. Their own weight is balanced, so `force` is what reaches the workpiece. The same entry makes a press ram, a lift or a pusher.
+- **Yields.** A `yields` entry lists `stages` by rising force: past `over` N the part takes the scene mesh named `mesh`. Viewers draw it and its convex hull becomes the body's shape. The part keeps its mass and its place, goes through one stage at a time and never back until a reset or a new document.
+- **Squeeze.** The force that counts is what contacts at one end of the entry's `axis` push against those at the other: the smaller of the two sums, averaged over 0.1 s. A part at rest, or one that is only knocked away, reads 0.
+- **One state for all clients.** The runtime writes the stage to `physics/{part}/shape` and viewers pick the mesh from their copy of the document. A viewer that joins late, a snapshot and the model walk (`shape` beside `pose`) show the same part.
+- **Events.** `dt.shape.change` carries `stage`, `mesh`, the `force` and a `reason` (`yield`, `reset`); `physics.rules` run on it.
+
+Alternatives:
+
+- Deforming the mesh from the contact: it needs a finite-element or particle model of the blank and a vertex stream to every viewer. It answers how the part folds; the line only needs which shape leaves the press. Such a solver can write the same signal later.
+- Scaling the part along the press axis: instance transforms are rigid (D31), and a flattened crate is not a scaled one.
+- The ram as a motion with a force read from its overlap: a kinematic body passes through what it cannot move.
+- The contact force sum (D37) as the limit: it counts both sides of a pressed part and the peak of a landing.
+
+Consequences: the modeller supplies a mesh per stage, with the same origin as the part's own. An entry whose mesh the scene lacks is left out and reported in `problems`. Bindings and selectors still match the part's own mesh. Contacts are soft: at 8 kN a ram and a 16 kg crate overlap by up to 2 cm. A landing ram loads a crate for one step with more than its force, which `force_limit` counts and the stages do not. The renderer's cull lists grow when parts take meshes with more clusters than the scene started with. The generated factory's `--cell` adds a press over line 0's conveyor.
+
+```claim
+fun shape_owner() -> process
+decision D39
+  infer shape_owner(runtime)
+  infer shape_state(stage_signal)
+  infer shape_source(scene_mesh)
+  infer squeeze_load(averaged)
+  require shape_owner(?p) => physics_owner(?p)
+  at crates/dt-data/src/handling.rs "pub struct SlideSpec"
+  at crates/dt-data/src/shape.rs "pub struct YieldSpec"
+  at crates/dt-sim/src/rigid.rs "pub fn drive("
+  at crates/dt-sim/src/rigid.rs "pub fn squeeze("
+  at crates/dt-runtime/src/physics.rs "fn crush("
+  at crates/dt-viewer/src/twin.rs "fn reshape(&mut self)"
+```
+
+## D40. Crates enter from a pool and leave by zones
+
+Context: a throughput study needs crates that keep coming. The part list is fixed: ids, uploads and bindings refer to it (D12, D33), and so do the bodies built from it (D35).
+
+Decision: the `physics` entry says how parts enter and leave, and the runtime does it.
+
+- **Sources.** A `sources` entry takes a pool of dynamic bodies (`take`) out of the world. Out, a body waits at its rest pose, where viewers draw it, and touches nothing. Each part `by` picks is a gate: every `every` seconds, and once there is room, the part that has been out longest goes in at `at`, at rest.
+- **Exits.** An `exits` entry takes a pool part out once its center of mass is in `zone` and nothing holds it.
+- **Intervals.** `every` is a number, a signal, or a draw (`exponential`, or `lognormal` with `cv`) around a `mean`. Each gate draws from its own stream, seeded by `seed` and the entry's id, so a change elsewhere in the document leaves its draws alone.
+- **Readings.** `dt.flow.in` and `dt.flow.out` carry the crate, the count and, on the way out, the `stay` in seconds. `physics/{part}/count` counts at each gate and exit. All times are simulation time, so the same document and signals give the same run at any speed.
+- **Starting values.** `defaults` are signals the runtime writes when it builds the world, unless they have a value.
+- **Groups.** `select` takes a `group`: a glob on the keys of the source's groups a part is in. The stock's crates have the mesh of those in the racks; only their group tells them apart.
+
+Alternatives:
+
+- Creating and deleting parts: every upload, id and graph would have to change while running, and two runs would name their crates differently.
+- Moving a crate back to the start when it leaves: it couples output to input, so a slow end would starve the start.
+- Counting in a controller script over the API: its clock is not the simulation's, and a run without a server would have no counts.
+
+Consequences: the pool limits how many crates are on the line; an empty pool delays a gate until a crate comes back. A blocked gate starts its next interval when its crate goes in, so it does not catch up. An impulse on a part that is out answers 409 `BODY_OUT`. A reset or a new document takes every pool part out, sets the counts to 0 and starts the draws again. Rollers carry a crate at the belt's speed within 1% up to 1 m/s; faster ones still throw a crate up now and then (once in 17 km at 1.5 m/s, six times in 21 km at 2 m/s). The generated factory's `--stock N` adds the crates and both hoods to line 0.
+
+```claim
+fun flow_owner() -> process
+decision D40
+  infer flow_owner(runtime)
+  infer flow_parts(fixed_pool)
+  infer flow_clock(simulation_time)
+  require flow_owner(?p) => physics_owner(?p)
+  at crates/dt-data/src/flow.rs "pub struct SourceSpec"
+  at crates/dt-data/src/chance.rs "pub enum TimeSpec"
+  at crates/dt-data/src/groups.rs "pub struct GroupKeys"
+  at crates/dt-sim/src/rigid.rs "pub fn take_out("
+  at crates/dt-runtime/src/physics.rs "fn pass("
+```
+
 ## D41. Live layers: shapes that a program sends, drawn as splats
 
 Context: an AI agent should be able to add graphics to a running twin, change them, and learn what the user clicked. It writes JSON well. It should not be able to stop the viewer or run code in it, and it does not know the scene's meshes and materials.
@@ -1107,6 +1184,33 @@ decision D41
   at crates/dt-viewer/src/layer.rs "pub const PER_FRAME"
   at crates/dt-viewer/tests/clicks.rs "fn a_click_finds_a_shape_that_changes_in_every_frame"
   at crates/dt-api/tests/layers.rs "fn changes_reach_viewers_and_bad_shapes_do_not"
+```
+
+## D42. Studies run scenarios side by side without a server
+
+Context: the owner compares lines: is a faster press worth more than a second robot? That takes hours of line time per variant, and the variants must differ in nothing else.
+
+Decision: `dt-runtime --study <file>` runs the document's line in several variants and ends.
+
+- **Scenarios.** The study file lists `scenarios`, each with signals to `set` in place of the document's `defaults`, the `seeds` and the `hours`. A signal the defaults do not have is refused, since a misspelled one would change nothing.
+- **Same simulation.** Each run is the physics thread's `Sim` with a hub of its own and no clock to wait for. What the viewer shows is what the study counts.
+- **Fair comparison.** A run with one seed draws the same times in every scenario (D48), so a difference comes from the change. Several seeds show how much is chance.
+- **Warm-up.** The first `warmup_minutes` fill the line and are not counted.
+- **Results.** The report has parts out per hour, the change from the first scenario, and each station's share of time busy, blocked, waiting, down and off. The station busy or down longest limits the line. `runs.csv` and `stations.csv` hold every run. A line that stops for the last tenth of a run is reported, not averaged away in silence.
+
+Alternatives:
+
+- Runs through a live runtime and its API: one line per process, paced in real time, and a client that has to be there to count.
+- A discrete-event model for studies: far faster, but its times would have to be measured first, and jams would not show.
+
+Consequences: one run is about 65 times real time on an M1 Pro, seven at once about 255 times together, so the example study (three scenarios, two seeds, four hours, one run repeated) takes about 7 minutes. More parts on the line cost more. The numbers repeat exactly on one machine; other processors may round differently.
+
+```claim
+decision D42
+  infer study_clock(unpaced)
+  infer study_seed(shared_per_scenario)
+  at crates/dt-runtime/src/study.rs "pub struct Study"
+  at crates/dt-runtime/src/physics.rs "pub(crate) fn headless("
 ```
 
 ## D43. Agents find and read parts in short text, over HTTP and MCP
@@ -1206,4 +1310,73 @@ decision D46
   at crates/dt-renderer/src/map.rs "pub struct MapPass"
   at crates/dt-viewer/src/map.rs "pub fn click"
   at crates/dt-ui/src/lib.rs "pub fn set_map"
+```
+
+## D47. Belts as moving surfaces and grippers as compliant holds with a limit
+
+Context: a line moves parts with conveyors and grippers. Turning every roller as a kinematic body would carry a crate, but a step visits each moving body (D35), so every roller in the hall would count. A gripper that is too weak has to lose its load, so the twin must know the force it carries.
+
+Decision: two more fields of the `physics` entry, evaluated by the runtime before each step.
+
+- **Surfaces.** A body entry's `surface` is a velocity in m/s in the part's axes. The body stays where it is and its contacts drag what touches them at that speed, up to the friction limit. Only static and kinematic bodies take one.
+- **Holds.** A `holds` entry names the holders (`by`), what they may take, a `when` signal, a `reach` and optionally a `limit` in N. When the signal goes on, a holder ties the nearest free body within reach to itself with a fixed joint where it is. It lets go when the signal goes off, and when its load passes the limit; then it takes nothing until the signal has gone off.
+- **Give.** The joint is a critically damped 10 Hz spring, like pads or suction cups. A held body sags 7 mm under its weight.
+- **Load.** The force comes from the balance of the held body: change of momentum less weight, applied forces and contact normal forces. The limit and the `load` signal use its average over 0.1 s.
+- **Events.** `dt.hold.begin` and `dt.hold.end` name both parts; the end gives its `reason` (`release`, `over`, `reset`) and the load. `physics.rules` run on both.
+
+Alternatives:
+
+- Attaching a held part by setting its parent, as viewers draw mounts: it could not be too heavy, swing, or be knocked off.
+- A rigid joint: a crate still on the belt, pressed 0.1 mm down by the arm, read hundreds of newtons and was dropped at once.
+- The joint's own impulse as the reading: the solver keeps only the last substep's, which misses the holder's change of speed.
+- The limit on single steps: a controller writes joint signals by its own clock, so some steps get no new target and the next gets two. With 2 of 20 writes late, a 162 N crate peaked at 427 N in one step and 226 N averaged.
+
+Consequences: bodies on a moving surface and held bodies stay awake. The load counts friction on what a held body still touches. An arm does not feel its load; it goes where its signals say. `{root.n}` works in hold signals but not in panels, so a robot's panel opens from its base. The generated factory has a cell to try this on: `--cell` adds two crates and a pallet at robot 0 of line 0, off by default so part ids stay as they were.
+
+```claim
+fun hold_owner() -> process
+decision D47
+  infer hold_owner(runtime)
+  infer hold_joint(compliant)
+  infer hold_load(averaged)
+  infer belt_motion(contact_surface)
+  require hold_owner(?p) => physics_owner(?p)
+  at crates/dt-data/src/handling.rs "pub struct HoldSpec"
+  at crates/dt-sim/src/rigid.rs "fn modify_solver_contacts("
+  at crates/dt-sim/src/rigid.rs "const HOLD_HZ: f32 = 10.0;"
+  at crates/dt-runtime/src/physics.rs "const LOAD_AVERAGE_S: f32 = 0.1;"
+```
+
+## D48. Stations run the line by steps in the document
+
+Context: a throughput study compares lines that differ in a machine or a time (D40). Something has to stop the belts, work the press and move the robots, in simulation time and the same way in each run.
+
+Decision: the `physics` entry holds the line's control, and the physics thread runs it once per step.
+
+- **Sensors.** A `sensors` entry counts the bodies of `take` whose center of mass is in a `zone` at the part `by`, and writes the count to a signal.
+- **Stations.** A `stations` entry goes through its `steps` over and over: `set` signals, wait `until` a condition on signals holds, `move` signals to a named pose, or let time pass `for` a while. Times are numbers, signals or draws as in D40. `when` switches a station on, and `each` makes one per set of values.
+- **Signals between them.** Stations meet only through signals: belts, slides and grippers read what a station sets, and a neighbor waits on it. What one sets in a step the others see in the next, so their order in the document does not matter. A signal set to another follows it until it is set again, so a belt's speed can change while it runs.
+- **Breakdowns.** `fails` counts busy seconds to the next breakdown and stops the station in its step for the repair. Its `set` holds signals meanwhile, such as the station's belt at 0, and puts them back after it; without that, crates ran through a broken press. `physics.rules` run on `dt.station.down` and `dt.station.up`. Each time has a stream of its own by station and step, so two runs with one difference share all other draws.
+- **Time spent.** Each station counts seconds waiting, busy, blocked, down and off. A step says which one it is with `as`; `blocked_while` makes a wait count as blocked only while a condition holds, so a part on its way out is work until the next belt stops.
+- **One crate at a time.** Belts hand crates over with both at the same speed, and a station takes the next crate when the last one is off it. Crates that touched pushed each other: one crept 6 cm sideways in a queue, out of the gripper's reach.
+
+Alternatives:
+
+- A controller script over the API, as `scripts/cell.ts` is: it runs on its own clock, so a run would depend on the load of the machine and could not go faster than real time.
+- A PLC language or an embedded script: more than a study needs, and a second language in the document. Testing real PLC programs is not the goal.
+- A discrete-event model without bodies: faster by orders of magnitude, but its times are inputs, while here a crate that jams or slips costs what it costs.
+
+Consequences: `documents/line.json` runs a press and two robots without code. A condition holds at a step's end, so each wait costs up to a step (17 ms at 60 Hz). A station that is switched off finishes its steps first. Poses are taught for one factory layout; `scripts/line.ts --poses` computes them. A contact on a moving surface pushes square to the way it moves: a crate's front edge met the flank of each roller before, which jammed a crate in the press after 420 cycles. A contact whose normal parry returns upside down, which happens when two hulls just touch, is left out; without that, a crate was thrown onto its side and three of the six runs of the example study (D42) stopped, after 0.1 to 2.1 hours.
+
+```claim
+fun line_control() -> process
+decision D48
+  infer line_control(runtime)
+  infer station_link(signals)
+  infer station_clock(simulation_time)
+  require line_control(?p) => physics_owner(?p)
+  at crates/dt-data/src/station.rs "pub struct StationSpec"
+  at crates/dt-data/src/station.rs "pub struct SensorSpec"
+  at crates/dt-runtime/src/physics.rs "fn sense("
+  at crates/dt-sim/src/rigid.rs "const MAX_LEAN"
 ```

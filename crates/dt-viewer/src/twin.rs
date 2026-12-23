@@ -10,12 +10,18 @@ use crate::map::MapNode;
 use crate::present::{self, Ctx, Parts};
 use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg};
 use dt_data::{
-    Action, Bindings, Bus, Catalog, Document, Event, History, InstanceState, InstanceStates, LayerChange, Layers,
-    MotionPart, Motions, Node, PanelSpec, PartInfo, Place, Quality, Resolver, Sample, SignalId, Store, Subject,
-    SubjectFrom, action_sample,
+    Action, Bindings, Bus, Catalog, Document, Event, GroupKeys, History, InstanceState, InstanceStates, LayerChange,
+    Layers, MotionPart, Motions, Node, PanelSpec, PartInfo, Place, Quality, Resolver, Sample, Shapes, SignalId, Store,
+    Subject, SubjectFrom, action_sample,
 };
 use dt_renderer::{Camera, GpuInstance, InstanceStyle, Pick, RenderScene, Renderer, STATE_SELECTED};
 use glam::{Affine3A, Vec3};
+use std::collections::HashMap;
+
+/// Entries of parts that force gives another mesh (record D39).
+fn yields(document: &Document) -> &[dt_data::YieldSpec] {
+    document.physics.as_ref().map_or(&[], |p| &p.yields)
+}
 
 /// A panel on screen: the document's panel `spec`, about part `subject`, at `anchor`.
 #[derive(Clone, Debug)]
@@ -38,14 +44,20 @@ pub struct World {
     /// Scene transform of each instance, and its transform now (moved by `motions`).
     rest: Vec<Affine3A>,
     pub poses: Vec<Affine3A>,
-    /// Mesh, material and PartId words of each instance, for uploading moved instances.
+    /// Mesh now, material and PartId words of each instance, for uploading changed instances.
     tails: Vec<[u32; 4]>,
+    /// Parts that force gives another mesh (record D39), and the scene's mesh of those that have
+    /// one now.
+    shapes: Shapes,
+    scene_mesh: HashMap<usize, u32>,
     /// Bounding sphere of each mesh (center xyz, radius) and its name.
     spheres: Vec<[f32; 4]>,
     mesh_names: Vec<String>,
     parents: Vec<Option<usize>>,
+    groups: GroupKeys,
     motions: Motions,
-    /// Instances moved by the previous document's motions, to put back at rest.
+    /// Instances to upload again besides the moving ones: moved by the previous document's motions,
+    /// or given another mesh.
     stale: Vec<usize>,
     /// Time of the last `animate`, in seconds.
     motion_time: Option<f64>,
@@ -112,6 +124,9 @@ impl World {
         if document.all_motions() != self.document.all_motions() {
             self.load_motions(&document);
         }
+        if yields(&document) != yields(&self.document) {
+            self.load_shapes(&document);
+        }
         self.open = document
             .panels
             .iter()
@@ -144,26 +159,56 @@ impl World {
         self.document = document;
     }
 
-    fn load_motions(&mut self, document: &Document) {
+    /// Runs `f` on the parts, the mesh names and the catalog. Document entries select parts by the
+    /// meshes of the scene, also those that force gave another one.
+    fn resolve<T>(&mut self, f: impl FnOnce(&[MotionPart], &[String], &mut Catalog) -> T) -> T {
+        let scene_mesh = |i: usize| self.scene_mesh.get(&i).copied().unwrap_or(self.tails[i][0]);
         let parts: Vec<MotionPart> = (0..self.part_ids.len())
             .map(|i| MotionPart {
                 part_id: self.part_ids[i],
                 family: &self.families[i],
                 mesh: self
                     .mesh_names
-                    .get(self.tails[i][0] as usize)
+                    .get(scene_mesh(i) as usize)
                     .map_or(&self.families[i], |m| m),
                 n: self.ordinals[i],
                 parent: self.parents[i],
+                groups: self.groups.of(i),
             })
             .collect();
+        f(&parts, &self.mesh_names, &mut self.catalog)
+    }
+
+    /// Gives parts their own mesh back and follows the document's `yields` from here on.
+    fn load_shapes(&mut self, document: &Document) {
+        for (i, mesh) in std::mem::take(&mut self.scene_mesh) {
+            self.tails[i][0] = mesh;
+            self.stale.push(i);
+        }
+        let shapes = self.resolve(|parts, names, catalog| {
+            let mesh = |name: &str| names.iter().position(|m| m == name);
+            Shapes::resolve(yields(document), parts, mesh, catalog)
+        });
+        self.shapes = match shapes {
+            Ok(s) => {
+                s.problems().iter().for_each(|p| log::warn!("{p}"));
+                s
+            }
+            Err(e) => {
+                log::error!("yields rejected: {e}");
+                Shapes::default()
+            }
+        };
+    }
+
+    fn load_motions(&mut self, document: &Document) {
         for &i in self.motions.affected() {
             self.poses[i] = self.rest[i];
             self.stale.push(i);
         }
         // With the poses of the runtime's dynamic bodies (record D35).
         let specs = document.all_motions();
-        self.motions = match Motions::resolve(&specs, &parts, &mut self.catalog) {
+        self.motions = match self.resolve(|parts, _, catalog| Motions::resolve(&specs, parts, catalog)) {
             Ok(m) => m,
             Err(e) => {
                 log::error!("motions rejected: {e}");
@@ -180,9 +225,28 @@ impl World {
         }
     }
 
+    /// Gives parts the mesh of the stage their signal says.
+    fn reshape(&mut self) {
+        for (i, mesh) in self.shapes.update(&self.store) {
+            self.tails[i][0] = match mesh {
+                Some(m) => {
+                    self.scene_mesh.entry(i).or_insert(self.tails[i][0]);
+                    m as u32
+                }
+                None => self.scene_mesh.remove(&i).unwrap_or(self.tails[i][0]),
+            };
+            self.stale.push(i);
+        }
+    }
+
+    /// Index of the mesh instance `i` has now.
+    pub fn mesh(&self, i: usize) -> usize {
+        self.tails[i][0] as usize
+    }
+
     /// World bounding sphere of instance `i` at its current pose.
     fn sphere(&self, i: usize) -> [f32; 4] {
-        let s = self.spheres[self.tails[i][0] as usize];
+        let s = self.spheres[self.mesh(i)];
         let c = self.poses[i].transform_point3(Vec3::new(s[0], s[1], s[2]));
         [c.x, c.y, c.z, s[3]]
     }
@@ -451,6 +515,9 @@ impl Twin {
             parents: (0..scene.instances.len())
                 .map(|i| meta.parents.get(i).copied().flatten().map(|p| p as usize))
                 .collect(),
+            groups: meta.groups.clone(),
+            shapes: Shapes::default(),
+            scene_mesh: HashMap::new(),
             motions: Motions::default(),
             stale: Vec::new(),
             motion_time: None,
@@ -704,10 +771,12 @@ impl Twin {
         !self.world.motions.is_empty()
     }
 
-    /// Moves parts to their motion poses at `time` seconds: updates poses and centers and
-    /// rewrites the moved instances. Runs after `update`, so signal motions see this frame's values.
+    /// Moves parts to their motion poses at `time` seconds and gives yielding ones their mesh:
+    /// updates poses and centers and rewrites the changed instances. Runs after `update`, so it
+    /// sees this frame's signals.
     pub fn animate(&mut self, renderer: &mut Renderer, queue: &wgpu::Queue, time: f64) {
         let w = &mut self.world;
+        w.reshape();
         if w.motions.is_empty() && w.stale.is_empty() {
             return;
         }
@@ -749,7 +818,7 @@ impl Twin {
                 serde_json::json!({
                     "instance": i,
                     "part": w.part_ids[i],
-                    "mesh": w.mesh_names.get(w.tails[i][0] as usize),
+                    "mesh": w.mesh_names.get(w.mesh(i)),
                     "family": w.families[i],
                     "n": w.ordinals[i],
                     "parent": w.parents[i],
@@ -1004,12 +1073,14 @@ mod tests {
         let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let normals = [[0.0, 0.0, 1.0]; 3];
         let indices = [0u32, 1, 2];
+        let small = positions.map(|p| p.map(|v: f32| v * 0.5));
+        let mesh = |positions| MeshInput {
+            positions,
+            normals: &normals,
+            indices: &indices,
+        };
         let scene = dt_renderer::build(
-            &[MeshInput {
-                positions: &positions,
-                normals: &normals,
-                indices: &indices,
-            }],
+            &[mesh(&positions), mesh(&small)],
             &[InstanceInput {
                 transform: Affine3A::IDENTITY,
                 mesh: 0,
@@ -1022,8 +1093,9 @@ mod tests {
         let meta = crate::Meta {
             views: Vec::new(),
             families: vec!["roller".into()],
-            meshes: vec!["roller_0".into()],
+            meshes: vec!["roller_0".into(), "roller_0_flat".into()],
             parents: vec![None],
+            groups: Default::default(),
         };
         Twin::new("test", &scene, &meta, None)
     }
@@ -1049,6 +1121,49 @@ mod tests {
         let doc_b: Document = serde_json::from_str(r#"{ "panels": [] }"#).unwrap();
         twin.load_document(doc_b);
         assert!(!twin.world.history.is_tracked(id));
+    }
+
+    #[test]
+    fn a_part_shows_the_mesh_of_its_stage_and_its_own_again_after_a_reload() {
+        let mut twin = test_twin();
+        let doc = |over: u32| -> Document {
+            serde_json::from_value(serde_json::json!({ "physics": { "bodies": [], "yields": [{
+                "id": "y", "select": { "mesh": "roller_0" }, "stages": [{ "over": over, "mesh": "roller_0_flat" }]
+            }] } }))
+            .unwrap()
+        };
+        twin.load_document(doc(100));
+        let stage = |twin: &mut Twin, k: f64| {
+            twin.write([("physics/1/shape", k)], 1);
+            twin.world.reshape();
+            (
+                twin.world.mesh(0),
+                twin.world.sphere(0)[3],
+                std::mem::take(&mut twin.world.stale),
+            )
+        };
+        let (own, large, _) = stage(&mut twin, 0.0);
+        assert_eq!(own, 0);
+        let (flat, small, stale) = stage(&mut twin, 1.0);
+        assert_eq!((flat, stale), (1, vec![0]));
+        assert!((small - large * 0.5).abs() < 1e-5, "{large} -> {small}");
+        assert!(
+            stage(&mut twin, 1.0).2.is_empty(),
+            "unchanged parts are not uploaded again"
+        );
+        // The new document picks by the scene's mesh, then finds the part at stage 1 as before.
+        twin.load_document(doc(200));
+        assert_eq!((twin.world.mesh(0), stage(&mut twin, 1.0).0), (0, 1));
+        // A reload that leaves the yields as they are keeps its mesh.
+        let mut moved = doc(200);
+        moved.motions = serde_json::from_value(serde_json::json!([{
+            "id": "m", "select": { "mesh": "roller_0" }, "motion": [{ "rotate": "y", "angle": 1.0 }]
+        }]))
+        .unwrap();
+        twin.load_document(moved);
+        assert_eq!((twin.world.mesh(0), twin.world.motions.affected()), (1, &[0][..]));
+        assert_eq!(stage(&mut twin, 0.0).0, 0);
+        assert!(twin.world.scene_mesh.is_empty());
     }
 
     #[test]

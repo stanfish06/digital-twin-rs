@@ -104,12 +104,23 @@ flowchart LR
 
 ### 物理检查
 
-刚体（D35）有基于解析解的单元测试（`cargo test -p dt-sim --features rigid rigid`：自由落体、运动学扫掠、忽略规则、冲量、弹跳、保持重叠、确定性；D37 部分包括：按 F/m 加速的推力、静止重量、摩擦极限、悬挂弹簧、弹簧负载上限、阻力和休眠），以及在 2 万零件工厂上的进程内运行时测试（`cargo test -p dt-runtime physics`）。`cargo test --release -p dt-runtime loaded_step_times -- --ignored --nocapture` 输出负载下的步进耗时。
+刚体（D35）有基于解析解的单元测试（`cargo test -p dt-sim --features rigid rigid`：自由落体、运动学扫掠、忽略规则、冲量、弹跳、保持重叠、确定性；D37 部分包括：按 F/m 加速的推力、静止重量、摩擦极限、悬挂弹簧、弹簧负载上限、阻力和休眠；D47 部分包括：传送带的速度与摩擦带动、夹持的重量与加速度、压在地面上的被夹持箱体、旋转的夹持者；D39 部分包括：压头的速度与压力、力量不足的升降台、受压后换用更扁形状的箱体；D40 部分包括：移出后再放回的刚体，以及每次以相同方式运送它的传送带；D48 部分包括：以 1 m/s 运送箱体而不将其抬起的滚筒，以及 4000 个放置在距接触 0.05 mm 以内、均未被抛起的箱体），以及在 2 万零件工厂上的进程内运行时测试（`cargo test -p dt-runtime physics`）。`cargo test --release -p dt-runtime loaded_step_times -- --ignored --nocapture` 输出负载下的步进耗时。
 
 `make physics-check` 在独立端口（`PHYSICS_API`，默认 127.0.0.1:8323）以 `--render` 和 `documents/physics.json` 启动运行时，生成 `PHYSICS_PARTS`（默认为 `VIEW_PARTS`）工厂，并通过 API、事件流和快照运行 `scripts/check-physics.ts`。通过条件为：货箱稳定在托盘上；机器人 0 放平的手臂扫过围栏，保持时持续接触，每个机器人-围栏开始事件都有结束事件，规则锁存每个被撞面板的报警；被推出的货箱以超过 3 m/s 的速度落地，只与地面接触，姿态信号与模型遍历一致，重置后回到托盘；静止货箱的读数与重量相差不超过 2%；0.9 倍摩擦极限的推力使货箱移动小于 5 mm，1.25 倍时加速度与（推力 - 摩擦力）/ 质量相差不超过 10%；挂在弹簧上受风的货箱停在平衡点 1 cm 以内；过硬的弹簧被拒绝；`dt-viewer` 点击货箱及其 400 N 按钮（`--look`、`--pick`、`--press`）后货箱滑动；错误请求返回相应错误码；步进耗时 p95 低于 8 ms。
 
+`make cell-check` 在端口 8324（`CELL_API`）以 `--cell` 做同样的运行，由 `scripts/cell.ts` 像产线控制器一样写入传送带、关节、夹爪和压力机信号。通过条件为：传送带以设定速度（误差 3% 以内）运送货箱并使其停在机器人前；夹爪负载与货箱重量相差不超过 5%，货箱以该重量停在托盘上；超过夹爪限值的货箱留在传送带上，提高限值后被提起，限值降到其重量以下时掉落；每次夹持都有开始事件和带原因的结束事件；压力机在 800 N 下不改变小货箱，在 3 kN 下将其压至 0.3 m，在 8 kN 下压至 0.2 m，每个阶段对应一个 `dt.shape.change`，质量不变，压头的力误差在 5% 以内，传送带继续运送该货箱，重置后恢复原形；`dt-viewer` 点击 "Let go"、"0.5 m/s" 和 "3 kN" 后均生效；步进耗时 p95 低于 8 ms。
+
+`make line-check` 在端口 8325（`LINE_API`）以 `documents/line.json` 和 `--stock`（`LINE_STOCK`，默认 24）启动运行时。产线由文档中的工位运行（D48），`scripts/line.ts` 设定节拍、启用 2 号机器人、触发压力机故障并观察。通过条件为：每 9 s 进入一个货箱（误差 0.04 s 以内）；离开的每个货箱都经过压制，并从料位离开；2 号机器人启用前不搬运货箱；故障持续时间与事件所述一致（误差 0.04 s 以内），之后压力机继续工作；入口罩和料位的计数与通过的货箱一致，差值等于产线上的货箱数；传送带速度设为 0 时所有传送带停止；重置使所有货箱归位并将计数清零；`dt-viewer` 点击入口和 1 号机器人面板的 "Stop" 后均生效；产线运行时步进耗时 p95 低于 8 ms。
+
+`make line-study` 在没有窗口和服务器的情况下比较产线（D42）：`documents/line-study.json` 以两个种子将 `documents/line.json` 各运行 4 个仿真小时，分别为原样、压力机更快、增加第二台机器人。它输出每小时产出和各工位的时间去向，并将 `runs.csv` 和 `stations.csv` 写入 `LINE_OUT`（默认 `shots/line-study`）。约需 7 分钟；`LINE_HOURS=1` 约需 2 分钟。`LINE_STUDY` 选择其他文件，此时只检查重复运行。
+
 | 执行命令 | 通过条件 |
 | --- | --- |
+| `make cell-check` | 所有检查通过；`shots/cell/1-belt.png` 至 `6-dropped.png` 依次显示小货箱在传送带上、在夹爪中、在托盘上，以及大货箱留在传送带上、被搬运、落在地面上；`7-press-800n.png` 至 `10-press-large.png` 依次显示压头下完整、折叠和压扁的小货箱，以及折叠的大货箱和传送带前方的扁货箱；`shots/cell/robot/look-picked.png` 显示机器人面板为 162 N，`shots/cell/belt/look-pressed.png` 显示传送带面板为 0.50 m/s，`shots/cell/press/look-pressed.png` 显示压力机面板为 3000 N |
+| `make cell-viewer` | 手动：窗口中循环运行该流程；点击底座打开夹爪面板，点击滚筒打开传送带面板，点击灰色压头打开压力机面板 |
+| `make line-check` | 所有检查通过；`shots/line/1-stock.png` 显示绿色入口罩旁的满库存，`2-press.png` 显示压头压在货箱上，`3-robot.png` 显示传送带与料位之间的 1 号机器人；`shots/line/infeed/look-pressed.png` 与 `shots/line/robot/look-pressed.png` 显示带计数的面板 |
+| `make line-viewer` | 手动：压力机压平货箱，1 号机器人将其放入料位；点击罩子打开其面板，点击滚筒打开传送带面板，点击灰色压头打开压力机面板，点击机器人底座打开机器人面板（在 2 号机器人上点击 "Start" 使其加入） |
+| `make line-study` | 重复第一次运行得到相同数值；报告指出基准方案和更快压力机方案中忙碌或故障时间最长的是 1 号机器人，两台机器人时是压力机；更快的压力机带来的增产不超过基准方案中 1 号机器人的等待时间加 1%；第二台机器人至少增产 15% |
 | `make physics-check` | 所有检查通过；`shots/physics/robot-at-fence.png` 显示接触的连杆为红色、被接触面板带蓝色轮廓、被撞面板为橙色；`storage-before.png`、`storage-after-fall.png`、`storage-after-reset.png` 显示最上层货箱在托盘上、在地面上和回到托盘；`storage-hoisted.png` 显示其悬挂在货架上方；`shots/physics/viewer/look-picked.png` 与 `look-pressed.png` 显示其面板先为重量、后为 400 N 且货箱已移动 |
 | `make physics-viewer` | 手动：在货架货箱前打开窗口；点击打开其面板，按钮推动货箱，接触力随之变化 |
 

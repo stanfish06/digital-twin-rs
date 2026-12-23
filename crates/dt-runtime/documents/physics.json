@@ -169,6 +169,197 @@
           "gap": 8
         }
       ]
+    },
+    {
+      "id": "belt",
+      "title": "Conveyor",
+      "rows": [
+        {
+          "label": "Speed",
+          "signal": "belt/speed",
+          "unit": "m/s",
+          "digits": 2
+        },
+        {
+          "row": [
+            {
+              "button": "Stop",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "0.25 m/s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0.25
+                  }
+                }
+              ]
+            },
+            {
+              "button": "0.5 m/s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0.5
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    },
+    {
+      "id": "gripper",
+      "title": "Robot {n}",
+      "rows": [
+        {
+          "label": "Gripper load",
+          "signal": "gripper/{n}/load",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "label": "Limit",
+          "signal": "gripper/{n}/limit",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "300 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "gripper/{n}/limit",
+                    "value": 300
+                  }
+                }
+              ]
+            },
+            {
+              "button": "800 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "gripper/{n}/limit",
+                    "value": 800
+                  }
+                }
+              ]
+            },
+            {
+              "button": "Let go",
+              "do": [
+                {
+                  "set": {
+                    "signal": "gripper/{n}/on",
+                    "value": 0
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    },
+    {
+      "id": "press",
+      "title": "Press {n}",
+      "rows": [
+        {
+          "label": "Force",
+          "signal": "physics/{part}/force",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "label": "Limit",
+          "signal": "press/{n}/force",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "Raise",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "800 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 800
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            },
+            {
+              "button": "3 kN",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 3000
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            },
+            {
+              "button": "8 kN",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 8000
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
     }
   ],
   "rules": [
@@ -180,6 +371,39 @@
       "do": [
         {
           "open": "crate"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "roller"
+      },
+      "do": [
+        {
+          "open": "belt"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "robotbase"
+      },
+      "do": [
+        {
+          "open": "gripper"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "ram"
+      },
+      "do": [
+        {
+          "open": "press"
         }
       ]
     },
@@ -272,6 +496,33 @@
         "select": {
           "mesh": "post_60x760"
         }
+      },
+      {
+        "id": "rollers",
+        "select": {
+          "family": "roller"
+        },
+        "surface": [
+          {
+            "signal": "belt/speed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "press-frame",
+        "select": {
+          "family": "press"
+        }
+      },
+      {
+        "id": "press-ram",
+        "select": {
+          "family": "ram"
+        },
+        "kind": "dynamic",
+        "density": 2700
       }
     ],
     "ignore": [
@@ -290,6 +541,79 @@
         "b": {
           "mesh": "plate_10000x10000x200"
         }
+      }
+    ],
+    "holds": [
+      {
+        "id": "robot-grippers",
+        "by": {
+          "mesh": "robot_link_150_*"
+        },
+        "take": {
+          "family": "crate"
+        },
+        "when": {
+          "signal": "gripper/{root.n}/on"
+        },
+        "reach": 0.1,
+        "limit": {
+          "signal": "gripper/{root.n}/limit"
+        },
+        "load": "gripper/{root.n}/load"
+      }
+    ],
+    "slides": [
+      {
+        "id": "press-ram",
+        "select": {
+          "family": "ram"
+        },
+        "axis": "z",
+        "range": [
+          -0.7,
+          0
+        ],
+        "to": {
+          "signal": "press/{n}/to"
+        },
+        "speed": 0.15,
+        "force": {
+          "signal": "press/{n}/force"
+        }
+      }
+    ],
+    "yields": [
+      {
+        "id": "small-crates",
+        "select": {
+          "mesh": "crate_400"
+        },
+        "stages": [
+          {
+            "over": 2000,
+            "mesh": "crate_400_p300"
+          },
+          {
+            "over": 4500,
+            "mesh": "crate_400_p200"
+          }
+        ]
+      },
+      {
+        "id": "large-crates",
+        "select": {
+          "mesh": "crate_600"
+        },
+        "stages": [
+          {
+            "over": 2500,
+            "mesh": "crate_600_p450"
+          },
+          {
+            "over": 6000,
+            "mesh": "crate_600_p300"
+          }
+        ]
       }
     ],
     "forces": [
