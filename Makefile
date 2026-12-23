@@ -351,9 +351,9 @@ cell-viewer: ## Interactive handling cell: the cycle repeats in a viewer window;
 	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(ARGS)
 
 .PHONY: line-check
-line-check: ## Self-running line: runtime with documents/line.json and a PHYSICS_PARTS factory with a LINE_STOCK of crates; passes when crates come in at the set interval, ride the belt at its speed, leave at the end and are counted, a reset puts them back, and a viewer's button stops the infeed (shots/line)
+line-check: ## Self-running line: runtime with documents/line.json and a PHYSICS_PARTS factory with a LINE_STOCK of crates; passes when crates come in at the set interval, the press flattens them, robots put them in their bins, a breakdown stops the press for its repair, a reset puts all back, and a viewer's buttons stop the infeed and a robot (shots/line)
 	$(CARGO) build --release -p dt-runtime -p dt-viewer
-	@mkdir -p shots/line/infeed shots/line/outfeed
+	@mkdir -p shots/line/infeed shots/line/robot
 	@set -e; \
 	$(LINE) --free; \
 	$(RUN) ./target/release/dt-runtime --listen $(LINE_API) --document $(LINE_DOC) $(LINE_SCENE) --render & rt=$$!; \
@@ -363,12 +363,12 @@ line-check: ## Self-running line: runtime with documents/line.json and a PHYSICS
 	$(LINE) --out shots/line $(ARGS); \
 	look=$$($(LINE) --look infeed); \
 	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(CELL_SHOT) --press infeed:2.0 --shots shots/line/infeed; \
-	look=$$($(LINE) --look outfeed); \
-	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(CELL_SHOT) --shots shots/line/outfeed; \
+	look=$$($(LINE) --look robot); \
+	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(CELL_SHOT) --press robot:2.0 --shots shots/line/robot; \
 	$(LINE) --viewer --out shots/line
 
 .PHONY: line-viewer
-line-viewer: ## Interactive line: it runs by itself in a viewer window; click a hood for its count and the infeed's rate, a roller for the belt's speed, the press's grey ram for its force
+line-viewer: ## Interactive line: it runs by itself in a viewer window; click a hood for its count and the infeed's rate, a roller for the belt's speed, the press's grey ram or a robot's base for what it did and its buttons
 	$(CARGO) build --release -p dt-runtime -p dt-viewer
 	@set -e; \
 	$(LINE) --free; \

@@ -8,6 +8,7 @@ use crate::force::ForceSpec;
 use crate::handling::{HoldSpec, SlideSpec};
 use crate::motion::{Drive, MotionPart, MotionSelect, MotionSpec, StepSpec};
 use crate::shape::YieldSpec;
+use crate::station::{Poses, SensorSpec, StationSpec};
 use crate::ui::{Action, Rule};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,6 +57,15 @@ pub struct PhysicsSpec {
     /// Zones where they leave it (record D40).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exits: Vec<ExitSpec>,
+    /// Zones whose parts are counted in a signal (record D48).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sensors: Vec<SensorSpec>,
+    /// What runs the line: steps that wait on signals and set them (record D48).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stations: Vec<StationSpec>,
+    /// Signal values the stations move to together, by name.
+    #[serde(default, skip_serializing_if = "Poses::is_empty")]
+    pub poses: Poses,
     /// Signals the runtime writes when it builds the world, unless they have a value: how the line
     /// runs before anybody sets it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

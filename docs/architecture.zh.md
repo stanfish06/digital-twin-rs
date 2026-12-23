@@ -357,6 +357,7 @@ flowchart LR
 | `dt.force.over`、`dt.force.clear` | 来自运行时（D37）：`body`、以 N 为单位的 `force` 和 `limit`、`sim_time` |
 | `dt.hold.begin`、`dt.hold.end` | 来自运行时（D47）：`by`、`body`、`limit`、`sim_time`；结束事件另含 `reason`（`release`、`over`、`reset`）和 `force` |
 | `dt.flow.in`、`dt.flow.out` | 来自运行时（D40）：`at`（入口或出口）、`body`、`count`、`sim_time`；离开事件另含 `stay`（s） |
+| `dt.station.down`、`dt.station.up` | 来自运行时（D48）：`station`、`failures`、`sim_time`；故障事件另含 `repair`（s） |
 | `dt.shape.change` | 来自运行时（D39）：`body`、`stage`（0 为零件自身形状）、`mesh`、`force`、`reason`（`yield`、`reset`）、`sim_time` |
 
 ### API
@@ -476,14 +477,14 @@ trait Solver {
 
 ### 刚体
 
-以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，把 `forces` 计算为作用于动态刚体的力（D37），驱动传送带表面，夹紧或松开 `holds`（D47），驱动 `slides`（D39），让零件从 `sources` 进入、从 `exits` 离开（D40），以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对以及超过限值的力转换为事件、规则写入和信号。零件所受挤压力超过其 `yields` 条目的某一阶段时，在求解器和所有查看器中换用该阶段的网格。不需要 GPU；浏览器构建不链接 rapier。
+以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，把 `forces` 计算为作用于动态刚体的力（D37），驱动传送带表面，夹紧或松开 `holds`（D47），驱动 `slides`（D39），让零件从 `sources` 进入、从 `exits` 离开（D40），读取 `sensors` 并运行 `stations`（D48），以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对以及超过限值的力转换为事件、规则写入和信号。零件所受挤压力超过其 `yields` 条目的某一阶段时，在求解器和所有查看器中换用该阶段的网格。不需要 GPU；浏览器构建不链接 rapier。
 
 ```mermaid
 flowchart LR
   SIG["Hub 信号"] --> W["RigidWorld.step"]
   CMD["冲量、重置"] --> W
-  BTN["dt.ui.button"] -->|"力、传送带、夹持和滑轨的输入"| SIG
-  W --> EV["dt.contact.*、dt.force.*、dt.hold.*、dt.shape.*、dt.flow.*"]
+  BTN["dt.ui.button"] -->|"力、传送带、夹持、滑轨、来源和工位的输入"| SIG
+  W --> EV["dt.contact.*、dt.force.*、dt.hold.*、dt.shape.*、dt.flow.*、dt.station.*"]
   EV --> RU["规则"]
   W --> OUT["接触计数、力、姿态、形状"]
   RU --> SIG
@@ -499,12 +500,16 @@ flowchart LR
 | `slides` | `id`、`select`（动态刚体）、`axis`、`range`（相对静止位置，m）、`to`（m）、`speed`（m/s）、`force`（N） |
 | `yields` | `id`、`select`（动态刚体）、`axis`（默认 `z`）、`stages`：每项含 `over`（N，递增）和 `mesh`（名称） |
 | `sources` | `id`、`take`（零件池，动态刚体）、`by`（入口）、`at`、`every`（s）、`gap`（m，默认 0.05）、`when` |
-| `exits` | `id`、`by`、`zone`（零件坐标系中的 `min`、`max`，m） |
+| `exits` | `id`、`by`、`zone`（零件坐标系中的 `min`、`max`，m）、`after`（在区域内停留的秒数，默认 0） |
+| `sensors` | `id`、`by`、`take`（动态刚体）、`zone`、`signal`（计数的路径） |
+| `stations` | `id`、`each`（`{name}` 的取值组）、`when`、`steps`、`fails`（`after` 为忙碌秒数，`for` 为修复秒数） |
+| `steps` | 以下之一：`set`（信号）、`until`（`signal` 加 `at_least` 或 `below`，以及 `any`、`all`）、`move`（姿态）加 `over`（s）、`for`（s）；`as`：`waiting`、`busy`、`blocked` |
+| `poses` | 按姿态名称给出的信号值 |
 | `defaults`、`seed` | 尚无值时写入的信号；随机抽样的种子 |
 | `ignore` | 最多 64 个互不接触的选择对 |
 | `rules` | `on`、可选 `select`（主体一方）、`do` 中为 `set` 或 `toggle` |
 
-信号：`physics/{part_id}/contacts`、`physics/{part_id}/force`（其接触法向力之和，N）、每个夹持的 `load`（N）、`physics/{part_id}/shape`（屈服零件的阶段）、`physics/{part_id}/count`（通过入口或出口的零件数），以及动态刚体的 `physics/{part_id}/{x,y,z,qx,qy,qz,qw}`，`Document::all_motions` 将其转换为 `pose` 运动。
+信号：`physics/{part_id}/contacts`、`physics/{part_id}/force`（其接触法向力之和，N）、每个夹持的 `load`（N）、`physics/{part_id}/shape`（屈服零件的阶段）、`physics/{part_id}/count`（通过入口或出口的零件数）、`station/{id}/state`（0 等待、1 忙碌、2 阻塞、3 故障、4 关闭）、`station/{id}/cycles` 和 `station/{id}/failures`，以及动态刚体的 `physics/{part_id}/{x,y,z,qx,qy,qz,qw}`，`Document::all_motions` 将其转换为 `pose` 运动。
 
 ## Web 嵌入
 

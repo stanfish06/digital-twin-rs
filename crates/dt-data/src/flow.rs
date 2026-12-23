@@ -49,6 +49,9 @@ pub struct ExitSpec {
     pub by: MotionSelect,
     /// A part leaves once its center of mass is in this box and nothing holds it.
     pub zone: ZoneSpec,
+    /// Seconds it stays there first.
+    #[serde(default)]
+    pub after: f64,
 }
 
 /// A box in a part's frame, m.
@@ -167,6 +170,9 @@ impl Flow {
         for (entry, e) in exits.iter().enumerate() {
             let fail = |m: String| format!("physics exit {:?}: {m}", e.id);
             e.zone.check().map_err(fail)?;
+            if !(e.after.is_finite() && e.after >= 0.0) {
+                return Err(fail("after must be finite and not negative".into()));
+            }
             let by = stands(&e.by).map_err(fail)?;
             if by.is_empty() {
                 out.empty.push(e.id.clone());

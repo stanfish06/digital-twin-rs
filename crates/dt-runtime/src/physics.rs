@@ -12,12 +12,14 @@
 //!   `dt.shape.change`,
 //! - publishes `dt.flow.in` and `dt.flow.out` for parts that enter and leave, and writes the count
 //!   of each gate and exit (`physics/<part>/count`),
+//! - counts parts in the zones of `sensors`, runs the `stations` (record D48), which set signals
+//!   and move joints by steps, and publishes `dt.station.down` and `dt.station.up`,
 //! - runs the entry's rules on them, writing signals in the hub,
 //! - writes each moved dynamic body's pose (`physics/<part>/x` ... `/qw`, which viewers read
 //!   through a motion `pose` step), each body's count of touching bodies
 //!   (`physics/<part>/contacts`) and the sum of its contact forces (`physics/<part>/force`),
 //! - runs the `set` and `toggle` actions of buttons pressed in viewers whose signal is an input
-//!   of a force, belt, hold or slide; a viewer writes its own store only,
+//!   of a force, belt, hold, slide, source or station; a viewer writes its own store only,
 //! - answers the impulse and reset commands of `dt_api::physics` between steps and publishes its
 //!   status and contact list there.
 //!
@@ -32,7 +34,7 @@ use dt_api::server::Hub;
 use dt_data::{
     Action, BodyKind, CONTACTS_SIGNAL, Catalog, Document, EndNow, Event, FORCE_SIGNAL, Flow, ForceNow, Forces, Frame,
     HoldNow, Holds, KindSpec, Model, MotionPart, Motions, Node, POSE_FIELDS, PanelSpec, PhysicsSpec, Rule,
-    SHAPE_SIGNAL, Sample, SignalId, Slides, Store, Subject, Surfaces, Yields, expand,
+    SHAPE_SIGNAL, Sample, Sensors, SignalId, Slides, Stations, Store, Subject, Surfaces, Yields, expand,
 };
 use dt_sim::Scheduler;
 use dt_sim::rigid::{
@@ -118,6 +120,8 @@ struct Line {
     inside: BTreeMap<BodyId, f64>,
     /// Parts each gate, then each exit, let through, and the count last written.
     counts: Vec<(u64, f64)>,
+    /// Bodies in the zone of an exit (by index), and since when.
+    leaving: BTreeMap<(usize, BodyId), f64>,
 }
 
 /// A pool body that went through a gate or an exit.
@@ -150,6 +154,10 @@ struct Running {
     /// Axis each yielding body is pressed together in.
     squeezed: BTreeMap<BodyId, Vec3>,
     line: Line,
+    sensors: Sensors,
+    /// Count each sensor last wrote.
+    sensed: Vec<Option<usize>>,
+    stations: Stations,
     /// Paths of the signals the entry's amounts read, which viewer buttons may set.
     inputs: HashSet<String>,
     /// Bodies with a `force_limit`: the limit in N and whether the force is over it.
@@ -273,7 +281,7 @@ impl Sim {
     /// Builds the world for document `d`, or none with the reason.
     fn rebuild(&mut self, d: &Document) {
         if let Some(old) = self.running.take() {
-            self.withdraw(&old);
+            self.withdraw(old);
         }
         self.off.clear();
         self.catalog = Catalog::default();
@@ -321,9 +329,9 @@ impl Sim {
     }
 
     /// Puts what `old` wrote in the hub back to the start: no contacts, forces, loads on holds or
-    /// counts, dynamic bodies at rest in their own shape.
+    /// counts, dynamic bodies at rest in their own shape, station signals at their start values.
     /// The next world starts there and writes only changes, and may leave some of the bodies out.
-    fn withdraw(&self, old: &Running) {
+    fn withdraw(&self, mut old: Running) {
         let mut writes = Vec::new();
         for ((&(part, kind), &contacts), &load) in old.bodies.iter().zip(&old.written).zip(&old.loads) {
             let id = self.parts[part].part_id;
@@ -352,6 +360,14 @@ impl Sim {
                 writes.push(sample(path.to_owned(), 0.0));
             }
         }
+        for (k, n) in old.sensed.iter().enumerate() {
+            if n.is_some_and(|n| n != 0) {
+                writes.push(sample(old.sensors.signal(k).to_owned(), 0.0));
+            }
+        }
+        let mut back = Vec::new();
+        old.stations.restart(&mut back);
+        writes.extend(back.into_iter().map(|(path, v)| sample(path, v)));
         if !writes.is_empty() {
             self.hub.write(&writes);
         }
@@ -389,11 +405,20 @@ impl Sim {
             &mut self.catalog,
             spec.seed,
         )?;
+        let sensors = Sensors::resolve(&spec.sensors, &parts, &resolved)?;
+        let stations = Stations::resolve(
+            &spec.stations,
+            &spec.poses,
+            &spec.defaults,
+            &mut self.catalog,
+            spec.seed,
+        )?;
         let inputs = (forces.signals().into_iter())
             .chain(surfaces.signals())
             .chain(holds.signals())
             .chain(slides.signals())
             .chain(flow.signals())
+            .chain(stations.signals())
             .filter_map(|id| self.catalog.path(id).map(str::to_owned))
             .collect();
         let mut problems: Vec<String> = resolved
@@ -423,6 +448,12 @@ impl Sim {
                 flow.empty
                     .iter()
                     .map(|id| format!("source or exit entry {id:?} selects no part")),
+            )
+            .chain(
+                sensors
+                    .empty
+                    .iter()
+                    .map(|id| format!("sensor entry {id:?} selects no part")),
             )
             .collect();
         let mut world = RigidWorld::new(RigidConfig {
@@ -491,6 +522,7 @@ impl Sim {
             flow,
             waiting,
             inside: BTreeMap::new(),
+            leaving: BTreeMap::new(),
         };
         let mut yielding = Vec::new();
         for &(part, entry) in yields.items() {
@@ -543,6 +575,9 @@ impl Sim {
             yielding,
             squeezed,
             line,
+            sensed: vec![None; sensors.len()],
+            sensors,
+            stations,
             inputs,
             limits,
             counts: vec![0; n],
@@ -607,6 +642,10 @@ impl Sim {
                     l.waiting = l.flow.pooled().into_iter().map(|b| BodyId(b as u32)).collect();
                     l.flow.restart(r.scheduler.sim_time());
                     l.counts.iter_mut().for_each(|c| c.0 = 0);
+                    let mut back = Vec::new();
+                    r.stations.restart(&mut back);
+                    let back: Vec<WriteSample> = back.into_iter().map(|(path, v)| sample(path, v)).collect();
+                    self.hub.write(&back);
                 }
             }
         }
@@ -676,174 +715,194 @@ impl Sim {
         self.store.write(&samples);
     }
 
-    /// Runs the steps due after `real` seconds and writes what changed to the hub.
+    /// Runs the steps due after `real` seconds. Each step reads what the one before wrote, however many
+    /// are due at once, so a run does not depend on how it is timed.
     fn advance(&mut self, real: f32) {
         let Some(r) = &mut self.running else { return };
         let mut due = Vec::new();
         r.scheduler.advance(real, |t, dt| due.push((t, dt)));
-        let mut writes = Vec::new();
         for (t, dt) in due {
-            r.motions
-                .evaluate(t, dt as f64, &self.store, self.model.rest(), &mut r.poses);
-            for &k in &r.kinematic {
-                let part = r.bodies[k.0 as usize].0;
-                r.world.set_kinematic_pose(k, &r.poses[part]);
-            }
-            let now: Vec<(BodyId, Force)> = r
-                .forces
-                .evaluate(t, dt as f64, &self.store)
-                .into_iter()
-                .map(|(_, b, f)| (BodyId(b as u32), force(&r.world, BodyId(b as u32), f)))
-                .collect();
-            for p in pass(r, t, dt as f64, &self.store) {
-                let at = &self.parts[p.at];
-                let mut data = serde_json::json!({
-                    "at": { "part_id": at.part_id, "name": at.name, "family": at.family, "n": at.n },
-                    "body": body_ref(&self.parts, r, p.body),
-                    "count": p.count,
-                    "sim_time": r.world.time(),
-                });
-                let kind = match p.stay {
-                    None => "dt.flow.in",
-                    Some(stay) => {
-                        data["stay"] = stay.into();
-                        "dt.flow.out"
-                    }
-                };
-                let event = Event::now(SOURCE, self.seq, kind, data);
-                self.seq += 1;
-                let parts = [r.bodies[p.body.0 as usize].0, p.at];
-                run_rules(&r.spec.rules, &event, &parts, &self.parts, &self.hub, &mut writes);
-                self.hub.publish(event);
-            }
-            for (b, v) in r.surfaces.evaluate(t, dt as f64, &self.store) {
-                r.world.set_surface(BodyId(b as u32), v.into());
-            }
-            for s in r.slides.evaluate(t, dt as f64, &self.store) {
-                r.world.drive(BodyId(s.body as u32), s.to, s.speed, s.force);
-            }
-            let t0 = Instant::now();
-            let on = r.holds.evaluate(t, dt as f64, &self.store);
-            let mut handled = grip(r, &on);
-            r.world.apply_forces(&now);
-            let events = r.world.step();
-            if r.times.len() == TIMES {
-                r.times.pop_front();
-            }
-            handled.extend(check_grips(r, &on, dt));
-            let reshaped = crush(r, dt);
-            r.times.push_back(t0.elapsed().as_secs_f32() * 1e3);
-            for g in handled {
-                let by = BodyId(r.holds.by(g.holder) as u32);
-                let mut data = serde_json::json!({
-                    "by": body_ref(&self.parts, r, by),
-                    "body": body_ref(&self.parts, r, g.body),
-                    "limit": on[g.holder].limit,
-                    "sim_time": r.world.time(),
-                });
-                let kind = match g.end {
-                    None => "dt.hold.begin",
-                    Some((reason, force)) => {
-                        data["reason"] = reason.into();
-                        data["force"] = force.into();
-                        "dt.hold.end"
-                    }
-                };
-                let event = Event::now(SOURCE, self.seq, kind, data);
-                self.seq += 1;
-                let parts = [by, g.body].map(|b| r.bodies[b.0 as usize].0);
-                run_rules(&r.spec.rules, &event, &parts, &self.parts, &self.hub, &mut writes);
-                self.hub.publish(event);
-            }
-            for k in reshaped {
-                let y = &r.yielding[k];
-                let part = r.bodies[y.body.0 as usize].0;
-                let mesh = r.yields.mesh(y.entry, y.stage).unwrap_or(self.model.part_mesh(part));
-                let data = serde_json::json!({
-                    "body": body_ref(&self.parts, r, y.body),
-                    "stage": y.stage,
-                    "mesh": self.model.meshes()[mesh].name,
-                    "force": y.over,
-                    "reason": if y.stage == 0 { "reset" } else { "yield" },
-                    "sim_time": r.world.time(),
-                });
-                writes.push(sample(part_path(SHAPE_SIGNAL, &self.parts[part]), y.stage as f64));
-                let event = Event::now(SOURCE, self.seq, "dt.shape.change", data);
-                self.seq += 1;
-                run_rules(&r.spec.rules, &event, &[part], &self.parts, &self.hub, &mut writes);
-                self.hub.publish(event);
-            }
-            for e in events {
-                let (kind, a, b, data) = match e {
-                    ContactEvent::Begin(c) => (
-                        "dt.contact.begin",
-                        c.a,
-                        c.b,
-                        serde_json::json!({
-                            "point": c.point.to_array(),
-                            "normal": c.normal.to_array(),
-                            "depth": c.depth,
-                            "speed": c.speed,
-                            "force": c.force,
-                        }),
-                    ),
-                    ContactEvent::End { a, b, steps } => (
-                        "dt.contact.end",
-                        a,
-                        b,
-                        serde_json::json!({ "duration": steps as f64 * dt as f64 }),
-                    ),
-                };
-                let delta: i64 = if kind == "dt.contact.begin" { 1 } else { -1 };
-                for x in [a, b] {
-                    let c = &mut r.counts[x.0 as usize];
-                    *c = (*c as i64 + delta).max(0) as u32;
+            self.step(t, dt);
+            self.sync();
+        }
+    }
+
+    /// Runs one step and writes what changed to the hub.
+    fn step(&mut self, t: f64, dt: f32) {
+        let Some(r) = &mut self.running else { return };
+        let mut writes = Vec::new();
+        r.motions
+            .evaluate(t, dt as f64, &self.store, self.model.rest(), &mut r.poses);
+        for &k in &r.kinematic {
+            let part = r.bodies[k.0 as usize].0;
+            r.world.set_kinematic_pose(k, &r.poses[part]);
+        }
+        let now: Vec<(BodyId, Force)> = r
+            .forces
+            .evaluate(t, dt as f64, &self.store)
+            .into_iter()
+            .map(|(_, b, f)| (BodyId(b as u32), force(&r.world, BodyId(b as u32), f)))
+            .collect();
+        for p in pass(r, t, dt as f64, &self.store) {
+            let at = &self.parts[p.at];
+            let mut data = serde_json::json!({
+                "at": { "part_id": at.part_id, "name": at.name, "family": at.family, "n": at.n },
+                "body": body_ref(&self.parts, r, p.body),
+                "count": p.count,
+                "sim_time": r.world.time(),
+            });
+            let kind = match p.stay {
+                None => "dt.flow.in",
+                Some(stay) => {
+                    data["stay"] = stay.into();
+                    "dt.flow.out"
                 }
-                let mut data = data;
-                let (pa, pb) = (r.bodies[a.0 as usize], r.bodies[b.0 as usize]);
-                data["a"] = serde_json::to_value(body_ref(&self.parts, r, a)).expect("body json");
-                data["b"] = serde_json::to_value(body_ref(&self.parts, r, b)).expect("body json");
-                data["sim_time"] = serde_json::json!(r.world.time());
-                let event = Event::now(SOURCE, self.seq, kind, data);
-                self.seq += 1;
-                run_rules(
-                    &r.spec.rules,
-                    &event,
-                    &[pa.0, pb.0],
-                    &self.parts,
-                    &self.hub,
-                    &mut writes,
-                );
-                self.hub.publish(event);
+            };
+            let event = Event::now(SOURCE, self.seq, kind, data);
+            self.seq += 1;
+            let parts = [r.bodies[p.body.0 as usize].0, p.at];
+            run_rules(&r.spec.rules, &event, &parts, &self.parts, &self.hub, &mut writes);
+            self.hub.publish(event);
+        }
+        sense(r, &mut writes);
+        let mut set = Vec::new();
+        let failures = r.stations.run(t, dt as f64, &self.store, &mut set);
+        writes.extend(set.into_iter().map(|(path, v)| sample(path, v)));
+        for f in failures {
+            let mut data = serde_json::json!({
+                "station": r.stations.id(f.station),
+                "failures": r.stations.totals(f.station).failures,
+                "sim_time": r.world.time(),
+            });
+            if f.down {
+                data["repair"] = f.seconds.into();
             }
-            if r.limits.is_empty() {
-                continue;
+            let kind = if f.down { "dt.station.down" } else { "dt.station.up" };
+            self.hub.publish(Event::now(SOURCE, self.seq, kind, data));
+            self.seq += 1;
+        }
+        for (b, v) in r.surfaces.evaluate(t, dt as f64, &self.store) {
+            r.world.set_surface(BodyId(b as u32), v.into());
+        }
+        for s in r.slides.evaluate(t, dt as f64, &self.store) {
+            r.world.drive(BodyId(s.body as u32), s.to, s.speed, s.force);
+        }
+        let t0 = Instant::now();
+        let on = r.holds.evaluate(t, dt as f64, &self.store);
+        let mut handled = grip(r, &on);
+        r.world.apply_forces(&now);
+        let events = r.world.step();
+        if r.times.len() == TIMES {
+            r.times.pop_front();
+        }
+        handled.extend(check_grips(r, &on, dt));
+        let reshaped = crush(r, dt);
+        r.times.push_back(t0.elapsed().as_secs_f32() * 1e3);
+        for g in handled {
+            let by = BodyId(r.holds.by(g.holder) as u32);
+            let mut data = serde_json::json!({
+                "by": body_ref(&self.parts, r, by),
+                "body": body_ref(&self.parts, r, g.body),
+                "limit": on[g.holder].limit,
+                "sim_time": r.world.time(),
+            });
+            let kind = match g.end {
+                None => "dt.hold.begin",
+                Some((reason, force)) => {
+                    data["reason"] = reason.into();
+                    data["force"] = force.into();
+                    "dt.hold.end"
+                }
+            };
+            let event = Event::now(SOURCE, self.seq, kind, data);
+            self.seq += 1;
+            let parts = [by, g.body].map(|b| r.bodies[b.0 as usize].0);
+            run_rules(&r.spec.rules, &event, &parts, &self.parts, &self.hub, &mut writes);
+            self.hub.publish(event);
+        }
+        for k in reshaped {
+            let y = &r.yielding[k];
+            let part = r.bodies[y.body.0 as usize].0;
+            let mesh = r.yields.mesh(y.entry, y.stage).unwrap_or(self.model.part_mesh(part));
+            let data = serde_json::json!({
+                "body": body_ref(&self.parts, r, y.body),
+                "stage": y.stage,
+                "mesh": self.model.meshes()[mesh].name,
+                "force": y.over,
+                "reason": if y.stage == 0 { "reset" } else { "yield" },
+                "sim_time": r.world.time(),
+            });
+            writes.push(sample(part_path(SHAPE_SIGNAL, &self.parts[part]), y.stage as f64));
+            let event = Event::now(SOURCE, self.seq, "dt.shape.change", data);
+            self.seq += 1;
+            run_rules(&r.spec.rules, &event, &[part], &self.parts, &self.hub, &mut writes);
+            self.hub.publish(event);
+        }
+        for e in events {
+            let (kind, a, b, data) = match e {
+                ContactEvent::Begin(c) => (
+                    "dt.contact.begin",
+                    c.a,
+                    c.b,
+                    serde_json::json!({
+                        "point": c.point.to_array(),
+                        "normal": c.normal.to_array(),
+                        "depth": c.depth,
+                        "speed": c.speed,
+                        "force": c.force,
+                    }),
+                ),
+                ContactEvent::End { a, b, steps } => (
+                    "dt.contact.end",
+                    a,
+                    b,
+                    serde_json::json!({ "duration": steps as f64 * dt as f64 }),
+                ),
+            };
+            let delta: i64 = if kind == "dt.contact.begin" { 1 } else { -1 };
+            for x in [a, b] {
+                let c = &mut r.counts[x.0 as usize];
+                *c = (*c as i64 + delta).max(0) as u32;
             }
-            // Every step, so an impact between two writes of the force signals counts.
-            let loads = r.world.loads();
-            for k in 0..r.limits.len() {
-                let (id, limit, over) = r.limits[k];
-                let force = loads.get(&id).copied().unwrap_or(0.0);
-                let kind = match over {
-                    false if force > limit => "dt.force.over",
-                    true if force < limit * LIMIT_CLEAR => "dt.force.clear",
-                    _ => continue,
-                };
-                r.limits[k].2 = !over;
-                let data = serde_json::json!({
-                    "body": body_ref(&self.parts, r, id),
-                    "force": force,
-                    "limit": limit,
-                    "sim_time": r.world.time(),
-                });
-                let event = Event::now(SOURCE, self.seq, kind, data);
-                self.seq += 1;
-                let part = r.bodies[id.0 as usize].0;
-                run_rules(&r.spec.rules, &event, &[part], &self.parts, &self.hub, &mut writes);
-                self.hub.publish(event);
-            }
+            let mut data = data;
+            let (pa, pb) = (r.bodies[a.0 as usize], r.bodies[b.0 as usize]);
+            data["a"] = serde_json::to_value(body_ref(&self.parts, r, a)).expect("body json");
+            data["b"] = serde_json::to_value(body_ref(&self.parts, r, b)).expect("body json");
+            data["sim_time"] = serde_json::json!(r.world.time());
+            let event = Event::now(SOURCE, self.seq, kind, data);
+            self.seq += 1;
+            run_rules(
+                &r.spec.rules,
+                &event,
+                &[pa.0, pb.0],
+                &self.parts,
+                &self.hub,
+                &mut writes,
+            );
+            self.hub.publish(event);
         }
         let loads = r.world.loads();
+        for k in 0..r.limits.len() {
+            let (id, limit, over) = r.limits[k];
+            let force = loads.get(&id).copied().unwrap_or(0.0);
+            let kind = match over {
+                false if force > limit => "dt.force.over",
+                true if force < limit * LIMIT_CLEAR => "dt.force.clear",
+                _ => continue,
+            };
+            r.limits[k].2 = !over;
+            let data = serde_json::json!({
+                "body": body_ref(&self.parts, r, id),
+                "force": force,
+                "limit": limit,
+                "sim_time": r.world.time(),
+            });
+            let event = Event::now(SOURCE, self.seq, kind, data);
+            self.seq += 1;
+            let part = r.bodies[id.0 as usize].0;
+            run_rules(&r.spec.rules, &event, &[part], &self.parts, &self.hub, &mut writes);
+            self.hub.publish(event);
+        }
         for (b, was) in r.loads.iter_mut().enumerate() {
             let now = loads.get(&BodyId(b as u32)).copied().unwrap_or(0.0);
             if force_changed(now, *was) {
@@ -967,6 +1026,7 @@ fn restore(r: &mut Running, id: BodyId) {
         (y.stage, y.load, y.over) = (0, 0.0, 0.0);
     }
     if r.line.inside.remove(&id).is_some() {
+        r.line.leaving.retain(|(_, b), _| *b != id);
         r.world.take_out(id);
         r.line.waiting.push_back(id);
     } else {
@@ -982,11 +1042,18 @@ fn pass(r: &mut Running, t: f64, dt: f64, store: &Store) -> Vec<Passed> {
         let at = r.line.flow.exit_part(e);
         let to_exit = r.poses[at].inverse();
         let zone = r.line.flow.exit_spec(e).zone;
-        let there: Vec<BodyId> = (r.line.inside.keys().copied())
-            .filter(|b| !held.contains(b))
-            .filter(|&b| zone.holds(to_exit.transform_point3(r.world.center_of_mass(b)).to_array()))
-            .collect();
+        let (there, away): (Vec<BodyId>, Vec<BodyId>) = (r.line.inside.keys().copied()).partition(|b| {
+            !held.contains(b) && zone.holds(to_exit.transform_point3(r.world.center_of_mass(*b)).to_array())
+        });
+        for body in away {
+            r.line.leaving.remove(&(e, body));
+        }
+        let (now, after) = (r.world.time(), r.line.flow.exit_spec(e).after);
         for body in there {
+            // Half a step of slack, so rounding does not cost one.
+            if now - *r.line.leaving.entry((e, body)).or_insert(now) < after - 0.5 * dt {
+                continue;
+            }
             let stay = r.world.time() - r.line.inside[&body];
             restore(r, body);
             let count = r.line.flow.gates() + e;
@@ -1024,6 +1091,23 @@ fn pass(r: &mut Running, t: f64, dt: f64, store: &Store) -> Vec<Passed> {
         });
     }
     out
+}
+
+/// Counts the bodies in each sensor's zone and writes the counts that changed.
+fn sense(r: &mut Running, writes: &mut Vec<WriteSample>) {
+    for k in 0..r.sensors.len() {
+        let to_sensor = r.poses[r.sensors.part(k)].inverse();
+        let sees = |&b: &usize| {
+            let b = BodyId(b as u32);
+            let at = to_sensor.transform_point3(r.world.center_of_mass(b));
+            !r.world.is_out(b) && r.sensors.zone(k).holds(at.to_array())
+        };
+        let n = r.sensors.takes(k).iter().filter(|b| sees(b)).count();
+        if r.sensed[k] != Some(n) {
+            r.sensed[k] = Some(n);
+            writes.push(sample(r.sensors.signal(k).to_owned(), n as f64));
+        }
+    }
 }
 
 /// A body a holder took or, with the reason and the force it carried, let go.
@@ -1328,10 +1412,19 @@ mod tests {
 
     /// A 20 000-part factory with a document of `documents/`.
     fn load(document: &str, change: impl FnOnce(&mut dt_scenegen::FactoryParams)) -> (Sim, Hub) {
+        load_with(document, change, |_| {})
+    }
+
+    fn load_with(
+        document: &str,
+        change: impl FnOnce(&mut dt_scenegen::FactoryParams),
+        edit: impl FnOnce(&mut PhysicsSpec),
+    ) -> (Sim, Hub) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("documents")
             .join(document);
-        let doc: Document = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut doc: Document = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        edit(doc.physics.as_mut().unwrap());
         let mut params = dt_scenegen::FactoryParams {
             parts: 20_000,
             ..Default::default()
@@ -2209,7 +2302,19 @@ mod tests {
     #[test]
     fn crates_enter_the_line_at_their_interval_leave_at_its_end_and_enter_again() {
         let line = || {
-            let (sim, hub) = load("line.json", |p| p.stock = 6);
+            // Without its stations nothing stops a crate on its way.
+            let (sim, hub) = load_with(
+                "line.json",
+                |p| p.stock = 6,
+                |s| {
+                    s.stations.clear();
+                    for b in &mut s.bodies {
+                        if let Some(v) = &mut b.surface {
+                            v[0] = serde_json::from_value(serde_json::json!({"signal": "belt/speed"})).unwrap();
+                        }
+                    }
+                },
+            );
             hub.write(&[sample("belt/speed".into(), 0.4), sample("infeed/every".into(), 10.0)]);
             let rx = hub.subscribe_events();
             (sim, hub, rx)
@@ -2281,5 +2386,112 @@ mod tests {
         assert_eq!(sim.command(push), Err(CommandError::Out(first)));
         hub.write(&[sample("infeed/on".into(), 1.0)]);
         assert_eq!(trips(&mut sim, &mut rx, 1).len(), 1);
+    }
+
+    #[test]
+    fn stations_run_the_line_break_down_and_repeat() {
+        const SECONDS: usize = 150;
+        let line = || {
+            let (sim, hub) = load("line.json", |p| p.stock = 10);
+            hub.write(&[
+                sample("robot/2/on".into(), 1.0),
+                sample("press/0/mtbf".into(), 30.0),
+                sample("press/0/repair".into(), 5.0),
+            ]);
+            let rx = hub.subscribe_events();
+            (sim, hub, rx)
+        };
+        let watch = |sim: &mut Sim, rx: &mut tokio::sync::broadcast::Receiver<Event>| {
+            let mut out = Vec::new();
+            for _ in 0..SECONDS * 4 {
+                run(sim, 0.25);
+                out.extend(events(rx).into_iter().filter(|e| {
+                    ["dt.flow.", "dt.station.", "dt.shape."]
+                        .iter()
+                        .any(|k| e.kind.starts_with(k))
+                }));
+            }
+            out.into_iter().map(|e| (e.kind, e.data)).collect::<Vec<_>>()
+        };
+        let (mut sim, hub, mut rx) = line();
+        let seen = watch(&mut sim, &mut rx);
+        let r = sim.running.as_ref().unwrap();
+        assert_eq!(r.problems, [""; 0]);
+        let total = |id: &str| {
+            let k = (0..r.stations.len()).find(|&k| r.stations.id(k) == id).unwrap();
+            r.stations.totals(k)
+        };
+        for k in 0..r.stations.len() {
+            let t = r.stations.totals(k);
+            assert!((t.seconds.iter().sum::<f64>() - SECONDS as f64).abs() < 0.1, "{t:?}");
+        }
+
+        // Every crate that left was pressed once, and a robot put it in its bin.
+        let of = |kind: &str| -> Vec<&serde_json::Value> {
+            seen.iter().filter(|(k, _)| k == kind).map(|(_, d)| d).collect()
+        };
+        let (out, pressed) = (of("dt.flow.out"), of("dt.shape.change"));
+        let robots = ["robot-1", "robot-2"].map(|id| total(id).cycles);
+        assert!(
+            out.len() >= 8 && robots.iter().all(|&n| n >= 3),
+            "{} out, {robots:?} moved",
+            out.len()
+        );
+        assert!(out.iter().all(|d| d["at"]["family"] == "pallet"));
+        assert!(pressed.len() as u64 >= total("press").cycles && pressed.len() >= out.len());
+        assert!(out.len() as u64 <= robots.iter().sum());
+
+        // The press breaks down, stands for its repair and goes on.
+        let press = total("press");
+        let failures: Vec<_> = (seen.iter())
+            .filter(|(k, d)| k.starts_with("dt.station.") && d["station"] == "press")
+            .collect();
+        assert!(press.failures >= 1 && press.seconds[3] > 1.0, "{press:?}");
+        for w in failures.as_chunks::<2>().0 {
+            assert_eq!((w[0].0.as_str(), w[1].0.as_str()), ("dt.station.down", "dt.station.up"));
+            let [down, up, repair] =
+                [&w[0].1["sim_time"], &w[1].1["sim_time"], &w[0].1["repair"]].map(|v| v.as_f64().unwrap());
+            assert!((up - down - repair).abs() < 0.04, "{failures:?}");
+        }
+
+        // The same document and signals give the same run.
+        let (mut sim2, _hub2, mut rx2) = line();
+        assert_eq!(watch(&mut sim2, &mut rx2), seen);
+
+        // The conveyor's button acts on belts that run, and a reset starts every station over.
+        hub.write(&[sample("belt/speed".into(), 0.0)]);
+        run(&mut sim, 0.1);
+        for belt in ["feed", "buffer", "press", "store-1", "robot-1", "store-2", "robot-2"] {
+            assert_eq!(hub.value(&format!("belt/{belt}")), Some(0.0), "{belt}");
+        }
+        sim.command(Command::Reset(Reset { part_ids: None })).unwrap();
+        run(&mut sim, 0.1);
+        assert_eq!(hub.value("station/press/cycles"), Some(0.0));
+        let home = sim.running.as_ref().unwrap().spec.defaults["robot/1/j1"];
+        assert_eq!(hub.value("robot/1/j1"), Some(home));
+        assert_eq!(hub.value("robot/1/away"), Some(0.0));
+
+        // A document without physics puts the line back too.
+        run(&mut sim, 60.0);
+        let r = sim.running.as_ref().unwrap();
+        let counts: Vec<String> = (0..r.sensors.len())
+            .map(|k| r.sensors.signal(k).to_owned())
+            .chain(r.line.flow.counts().map(|p| p.to_string()))
+            .chain(["station/press/cycles".to_owned()])
+            .collect();
+        assert!(
+            counts.iter().any(|p| hub.value(p).is_some_and(|v| v > 0.0)),
+            "{counts:?}"
+        );
+        let without = Document {
+            physics: None,
+            ..sim.document.borrow().clone()
+        };
+        hub.set_document(without).unwrap();
+        run(&mut sim, 0.1);
+        for p in &counts {
+            assert_eq!(hub.value(p), Some(0.0), "{p}");
+        }
+        assert_eq!(hub.value("robot/1/j1"), Some(home));
     }
 }

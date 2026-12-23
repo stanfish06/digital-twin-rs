@@ -1,6 +1,6 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Bindings, Motion, Events, Rigid bodies) and records D14 to D16, D23, D31 and D33 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Bindings, Events, Rigid bodies) and records D14 to D16, D23, D31 and D33 in `docs/design.md`.
 
 ## Layout
 
@@ -17,6 +17,7 @@ Signals in, instance state and UI events out: the signal store, the document's e
 - `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, `evaluate` per step, `signals` that drive it). Amounts are motion `Drive`s.
 - `src/handling.rs`: `Surfaces` (belt speeds), `HoldSpec` with `Holds` (grippers) and `SlideSpec` with `Slides` (rams, lifts), resolved and evaluated like `Forces`.
 - `src/flow.rs`: `SourceSpec` and `ExitSpec` with `Flow` (which part goes in when, where parts leave, counts). `src/chance.rs`: `TimeSpec`, a duration given or drawn from a seeded stream.
+- `src/station.rs`: `SensorSpec` with `Sensors` (what each counts) and `StationSpec` with `Stations` (steps, breakdowns, time per state; `run` returns the signals to write).
 - `src/groups.rs`: `GroupKeys` (the groups each part is in, for a selector's `group`).
 - `src/shape.rs`: `YieldSpec` and `Yields` (stages of force and mesh, for the runtime), `Shapes` (the mesh each part has now, from `SHAPE_SIGNAL`, for viewers and `Live`).
 - `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model`, `GroupSpec` and `Member` (the document's `groups`), `Graph` (containment edges, one topological order, extents, generation, `subgraph`), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings, motions and shapes evaluated on a copy of the signals).

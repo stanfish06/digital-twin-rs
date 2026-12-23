@@ -32,6 +32,7 @@ mod signal;
 mod sim;
 mod splat;
 mod state;
+mod station;
 mod ui;
 
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
@@ -61,6 +62,10 @@ pub use sim::{
 };
 pub use splat::SplatSpec;
 pub use state::{InstanceState, InstanceStates};
+pub use station::{
+    Condition, FailSpec, Failure, Poses, SensorSpec, Sensors, StationSpec, StationState, StationStep, StationTotals,
+    Stations,
+};
 pub use ui::{
     Action, Align, ArchEdge, BoxSpec, ButtonVariant, Coord, DeviceSpec, DitherSpec, Dock, Document, Finish, GlassKind,
     GlassLook, GlassSpec, Justify, LineSpec, MISSING, MarkerShape, Mode, Node, NumberFormat, Paint, PanelSpec,
