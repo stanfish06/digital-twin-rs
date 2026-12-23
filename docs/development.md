@@ -277,6 +277,25 @@ A `map` node in a panel shows a `.glb` mesh of the whole site (D46). `make map-v
 
 `nodes` is the name of nodes in the file; `area` is a rectangle on the ground in world meters, for files without a node per building. Without `at`, `pivot`, `yaw` and `scale` the file is in world coordinates; `"fly": false` keeps the main camera where it is. Files lie in the folder of the scans: `--scans` natively, `target/web/scans/` for the browser viewer, and the `assets` attribute of `<digital-twin>`. Draco and meshopt compression and KTX2 images are not read.
 
+## Agents
+
+An agent searches and reads the running twin over MCP (D43). Start `make runtime`, then connect one, for example Claude Code:
+
+```sh
+claude mcp add --transport http twin http://127.0.0.1:8320/mcp
+```
+
+It gets the tools `twin_find` and `twin_read`. Clients with the Skills extension also load the `twin-use` skill; others see its files as resources. The same calls work without MCP:
+
+```sh
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:read     # overview of the twin
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:find \
+  -d '{"family": "motor", "signal": {"path": "temp", "above": 80}, "sort": "highest", "limit": 5}'
+make find-check                                                              # scripted check, time and size of each call
+```
+
+The skill is in `crates/dt-api/skills/twin-use` and is compiled into the runtime.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.

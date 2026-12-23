@@ -1018,7 +1018,7 @@ pub struct PartRecord<'a> {
     pub signals: Option<Vec<SignalRecord<'a>>>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct StateRecord {
     /// `#RRGGBBAA` sRGB; alpha is the blend over the material.
     pub color: Option<String>,
@@ -1028,7 +1028,7 @@ pub struct StateRecord {
 }
 
 impl StateRecord {
-    fn new(s: InstanceState) -> Self {
+    pub fn new(s: InstanceState) -> Self {
         let hex = |c: u32| {
             let [r, g, b, a] = c.to_le_bytes();
             (a != 0).then(|| format!("#{r:02X}{g:02X}{b:02X}{a:02X}"))
@@ -1157,7 +1157,32 @@ impl Live {
         }
     }
 
-    fn signals_of(&self, part: usize) -> Vec<SignalRecord<'_>> {
+    /// What the bindings make of `part` now.
+    pub fn state(&self, part: usize) -> InstanceState {
+        self.states.get(part)
+    }
+
+    /// World box of `part` where its motions put it now.
+    pub fn bounds(&self, model: &Model, part: usize) -> Aabb {
+        transform_box(&model.mesh_bounds(model.part_mesh(part)), &self.poses[part])
+    }
+
+    /// For each of the document's first `count` bindings, the latest value for every part that it
+    /// drives; `None` where the signal has none.
+    pub fn binding_values(&self, count: usize) -> Vec<Vec<Option<f64>>> {
+        let value = |id| {
+            let known = self.store.get(id).is_some();
+            known.then(|| self.store.sample(id).value).filter(|v| !v.is_nan())
+        };
+        let lists = self
+            .bindings
+            .as_ref()
+            .map_or_else(|| vec![Vec::new(); count], |b| b.signals_by_binding(count));
+        lists.into_iter().map(|l| l.into_iter().map(value).collect()).collect()
+    }
+
+    /// The signals that drive `part`, with their latest values.
+    pub fn signals_of(&self, part: usize) -> Vec<SignalRecord<'_>> {
         let Some(list) = self.by_part.get(&(part as u32)) else {
             return Vec::new();
         };

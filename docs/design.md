@@ -47,6 +47,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
+| D43 | Agents find and read parts in short text, over HTTP and MCP | Screenshots and clicks, as computer-use agents work |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
 
@@ -1106,6 +1107,40 @@ decision D41
   at crates/dt-viewer/src/layer.rs "pub const PER_FRAME"
   at crates/dt-viewer/tests/clicks.rs "fn a_click_finds_a_shape_that_changes_in_every_frame"
   at crates/dt-api/tests/layers.rs "fn changes_reach_viewers_and_bad_shapes_do_not"
+```
+
+## D43. Agents find and read parts in short text, over HTTP and MCP
+
+Context: an AI agent, working alone or beside a person at a viewer, has to learn what the twin holds and what happens in it. The model API (D33) is made for catalogs: a walk of 100 000 parts with live fields is 50 MB of JSON, and `GET /v1/signals` returns every path. An agent reads by the token, so it could not get past the first step.
+
+Decision: two calls, `POST /v1/model:find` and `POST /v1/model:read`, that filter and summarize on the server. The same functions answer the HTTP routes, the MCP tools `twin_find` and `twin_read` at `/mcp`, and Rust code in the process (`Hub::find`, `Hub::read`).
+
+- **Find.** Conditions on words, kind, family, properties, place in the model, marks, live signal values and distance, all in one call. Words match whole numbers, so "motor 1" does not find motor 12. An answer without nodes names the condition that ruled everything out, and gives the range of the values when it was a limit.
+- **Read.** Up to 20 nodes with position, properties, signals and their trend, contents, and distance and heading from another node, which models compute badly from coordinates. Signals can also be read by path. Without keys it gives an overview: group and signal names with numbers replaced by `*`, families, and how many parts are in each band of each binding.
+- **Marked.** A part counts as marked when a binding highlights or outlines it, so the document alone says what an alarm looks like.
+- **Trends.** The hub keeps the first, last, smallest, largest and mean value of every 2 s for the last 5 minutes, for at most 4096 signals.
+- **Text.** JSON by default, and lines of text for `Accept: text/plain` and MCP. Names from the scene are quoted with control characters escaped, and so are keys, paths, families and ids that are not one plain word, so scene text cannot pose as a line of the answer. An overview lists at most 40 bindings with 10 bands each. The tools and the skill tell the agent to treat them as data.
+- **Skill.** The MCP server ships the `twin-use` skill through the Skills extension (SEP-2640): when to use which call, how to read the answers, and worked questions. It is compiled in, so it matches the tools of the same build, and a test parses every call that it shows.
+- **Access.** `/mcp` answers only loopback host names and refuses requests with an `Origin`, so a web page cannot use it.
+
+Alternatives:
+
+- Screenshots and clicks, as computer-use agents work: the twin already holds the names, positions and values that a model would have to guess from pixels. Pictures stay for what only a picture shows (D34).
+- One MCP tool per route: the agent would page through walks and pay for every node.
+- A query language: more ways to be wrong, and errors that are harder to explain.
+- A skill file installed by hand: it would describe another version of the tools sooner or later.
+
+Consequences: on an Apple M1 Pro with 100 000 parts, the overview is 1,316 characters and takes 9 ms; a search takes 1 to 3 ms, or 52 ms when words have to be compared with every part. A call holds the model lock, so calls run one after the other. Boxes of groups are measured at rest. Trends start with the runtime. The tools only read; acting, drawing and looking through MCP are still to come.
+
+```claim
+decision D43
+  at crates/dt-data/src/find.rs "pub fn find"
+  at crates/dt-data/src/signal.rs "pub struct Trends"
+  at crates/dt-api/src/agent.rs "fn why_nothing"
+  at crates/dt-api/src/mcp.rs "enforce_origin_validation"
+  at crates/dt-api/src/mcp.rs "fn the_calls_in_the_skill_parse"
+  at crates/dt-api/tests/agent.rs "fn mcp_serves_the_tools_and_the_skill"
+  at scripts/check-find.ts "OVERVIEW_CHARS"
 ```
 
 ## D45. Point clouds as oriented Gaussian disks, drawn without sorting

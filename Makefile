@@ -121,6 +121,9 @@ CHECK_MOTION := $(RUN) deno run --allow-read scripts/check-motion.ts
 MODEL_PARTS ?= 100000
 MODEL_API ?= 127.0.0.1:8321
 CHECK_MODEL := $(RUN) deno run --allow-net --allow-write scripts/check-model.ts --url http://$(MODEL_API)
+# Agent endpoint checks (D43) over the MODEL_PARTS factory on their own port. The script writes the signals.
+FIND_API ?= 127.0.0.1:8324
+CHECK_FIND := $(RUN) deno run --allow-net --allow-write scripts/check-find.ts --url http://$(FIND_API)
 # Snapshot checks: the runtime renders the SNAPSHOT_PARTS factory (D34) on its own port.
 SNAPSHOT_PARTS ?= $(VIEW_PARTS)
 SNAPSHOT_API ?= 127.0.0.1:8322
@@ -266,6 +269,17 @@ model-check: ## Model API run: runtime with a MODEL_PARTS factory, signals at 30
 	kill -0 $$rt; \
 	$(DENO) scripts/signal-gen.ts --url ws://$(MODEL_API)/v1/stream --hz 30 --seconds 120 > /dev/null & gen=$$!; \
 	$(CHECK_MODEL) --parts $(MODEL_PARTS) --out shots/model $(ARGS)
+
+.PHONY: find-check
+find-check: ## Agent endpoint run: runtime with a MODEL_PARTS factory and fixed signals; passes when searches by words, place, signal, alarm and distance match a full walk, the overview fits its size, calls stay fast, and /mcp answers the same and ships its skill (shots/find)
+	$(CARGO) build --release -p dt-runtime
+	@set -e; \
+	$(CHECK_MODEL) --url http://$(FIND_API) --free; \
+	./target/release/dt-runtime --listen $(FIND_API) --document $(DOCUMENT) --parts $(MODEL_PARTS) & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(CHECK_MODEL) --url http://$(FIND_API) --wait; \
+	kill -0 $$rt; \
+	$(CHECK_FIND) $(ARGS)
 
 .PHONY: snapshot-check
 snapshot-check: ## Snapshot API run: runtime with --render and a SNAPSHOT_PARTS factory, signals at 30 Hz; passes when views render at size, a fitted robot alone fills and centers its reported box against the empty background, moves between shots, highlight and fade change the right pixels, subjects match walks, and a motor shows its binding color (shots/snapshot)
