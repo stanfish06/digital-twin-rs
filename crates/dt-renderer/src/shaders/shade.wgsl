@@ -3,14 +3,7 @@
 // position, normal and their screen derivatives, evaluates the material and lights it.
 
 @group(0) @binding(0) var<uniform> camera: Camera;
-@group(0) @binding(1) var<storage, read> instances: array<Instance>;
-@group(0) @binding(2) var<storage, read> clusters: array<Cluster>;
-@group(0) @binding(3) var<storage, read> cluster_vertices: array<u32>;
-@group(0) @binding(4) var<storage, read> cluster_triangles: array<u32>;
-@group(0) @binding(5) var<storage, read> vertices: array<vec4<u32>>;
-@group(0) @binding(6) var<storage, read> visible: array<vec2<u32>>;
 
-@group(1) @binding(0) var<storage, read> materials: array<Material>;
 @group(1) @binding(1) var<uniform> light: Lighting;
 @group(1) @binding(2) var vis_tex: texture_2d<u32>;
 @group(1) @binding(3) var ao_tex: texture_2d<f32>;
@@ -20,9 +13,6 @@
 @group(1) @binding(7) var spec_cube: texture_cube<f32>;
 @group(1) @binding(8) var dfg_lut: texture_2d<f32>;
 @group(1) @binding(9) var lin: sampler;
-// Per instance: x color override (sRGB RGBA8, alpha = blend), y flags (STATE_*), z outline
-// color (read by the outline pass), w unused.
-@group(1) @binding(10) var<storage, read> states: array<vec4<u32>>;
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
@@ -158,10 +148,10 @@ fn fs_shade(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (ids.x == 0u) {
         return vec4<f32>(background(ray), 1.0);
     }
-    let item = visible[ids.x - 1u];
-    let inst = instances[item.x];
-    let cl = clusters[item.y];
-    let packed = cluster_triangles[cl.triangle_offset + ids.y];
+    let item = load_visible(ids.x - 1u);
+    let inst = load_instance(item.x);
+    let cl = load_cluster(item.y);
+    let packed = load_triangle(cl.triangle_offset + ids.y);
     var la: vec3<f32>;
     var lb: vec3<f32>;
     var lc: vec3<f32>;
@@ -169,9 +159,9 @@ fn fs_shade(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     var nb: vec3<f32>;
     var nc: vec3<f32>;
     {
-        let va = vertices[cluster_vertices[cl.vertex_offset + (packed & 0xffu)]];
-        let vb = vertices[cluster_vertices[cl.vertex_offset + ((packed >> 8u) & 0xffu)]];
-        let vc = vertices[cluster_vertices[cl.vertex_offset + ((packed >> 16u) & 0xffu)]];
+        let va = load_vertex(load_cluster_vertex(cl.vertex_offset + (packed & 0xffu)));
+        let vb = load_vertex(load_cluster_vertex(cl.vertex_offset + ((packed >> 8u) & 0xffu)));
+        let vc = load_vertex(load_cluster_vertex(cl.vertex_offset + ((packed >> 16u) & 0xffu)));
         la = bitcast<vec3<f32>>(va.xyz);
         lb = bitcast<vec3<f32>>(vb.xyz);
         lc = bitcast<vec3<f32>>(vc.xyz);
@@ -206,10 +196,11 @@ fn fs_shade(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         n_obj = -n_obj;
     }
 
-    let m = materials[inst.material];
+    let m = load_material(inst.material);
     var surf = eval_pattern(m, po, n_obj, footprint, (inst.part_lo * 2654435761u) ^ inst.part_hi);
     // Color override from bindings: replaces the base color but keeps the pattern's shading.
-    let state = states[item.x];
+    // x: color override (sRGB RGBA8, alpha = blend). y: STATE_* flags. z: outline color.
+    let state = load_state(item.x);
     let over = unpack4x8unorm(state.x);
     if (over.a > 0.0) {
         surf.albedo = mix(surf.albedo, srgb_to_linear(over.rgb), over.a);

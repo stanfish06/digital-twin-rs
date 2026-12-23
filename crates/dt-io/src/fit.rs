@@ -58,12 +58,15 @@ fn spread(v: u64) -> u64 {
     (x | x << 2) & 0x1249_2492_4924_9249
 }
 
+/// Smallest cell edge: keeps a cloud without extent from dividing by zero.
+const MIN_CELL: f64 = 1e-9;
+
 /// (Morton key, point index) in key order, with one point per cell when `spacing` > 0. Points
 /// outside the box at `lo` count to its border cells. The kept point is the first in the file, so
 /// results do not depend on thread timing.
 fn sorted_cells(local: &[Vec3], lo: DVec3, extent: f64, spacing: f64) -> Vec<(u64, u32)> {
     let last = ((1u64 << 21) - 1) as f64;
-    let cell = (extent / last).max(spacing).max(1e-9);
+    let cell = (extent / last).max(spacing).max(MIN_CELL);
     let mut keys: Vec<(u64, u32)> = local
         .par_iter()
         .zip(0u32..local.len() as u32)
@@ -92,7 +95,7 @@ fn thin(local: &[Vec3], lo: DVec3, extent: f64, spacing: f64, limit: usize) -> V
     // Too fine so far, and coarse enough so far.
     let (mut fine, mut coarse) = (spacing, f64::INFINITY);
     let mut best = Vec::new();
-    let mut s = (extent / goal.sqrt()).max(spacing * 1.05);
+    let mut s = (extent / goal.sqrt()).max(spacing * 1.05).max(MIN_CELL);
     for step in 0.. {
         let cells = sorted_cells(local, lo, extent, s);
         let n = cells.len();
@@ -593,6 +596,16 @@ mod tests {
             .map(|i| scan.disk(i).unwrap().radius.x)
             .fold(0.0, f32::max);
         assert!(largest < 0.02, "{largest}");
+    }
+
+    #[test]
+    fn a_limit_on_coinciding_points_ends() {
+        let options = FitOptions {
+            max_disks: 10,
+            ..Default::default()
+        };
+        let all_one = fit(&cloud(vec![[1.0; 3]; 50]), "one place", &options);
+        assert!(all_one.unwrap_err().to_string().contains("1 distinct points"));
     }
 
     #[test]

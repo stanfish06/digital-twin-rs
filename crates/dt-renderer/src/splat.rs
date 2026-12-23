@@ -22,6 +22,8 @@ pub const MAX_DRAWN_SPLATS: usize = (128 << 20) / SPLAT_BYTES;
 const MAX_CHUNKS: usize = u32::MAX as usize / SPLAT_CHUNK;
 /// Splats per instance of the draw; `BATCH` in splat.wgsl.
 const BATCH: u32 = 1024;
+/// Size of the pick's answer.
+const NAMED_BYTES: u64 = 16;
 /// Splats that the pick compares under a pixel; `PLACES` in splat.wgsl.
 const PICK_LAYERS: u64 = 4096;
 /// Most bytes of view-dependent color per splat.
@@ -221,8 +223,9 @@ pub(crate) struct SplatPass {
     view: wgpu::Buffer,
     /// Indices of the two triangles of each splat in a batch.
     quads: wgpu::Buffer,
-    /// Splats under the picked pixel.
+    /// Splats under the picked pixel, and which of them the pick names.
     under: wgpu::Buffer,
+    named: wgpu::Buffer,
     parts: Vec<Part>,
     shared: Option<Shared>,
     targets: Option<Targets>,
@@ -406,6 +409,7 @@ impl SplatPass {
             sort: RadixSort::new(device),
             view: empty_buffer(device, "splat view", VIEW, U::UNIFORM | U::COPY_DST),
             under: empty_buffer(device, "splat pick", 16 + PICK_LAYERS * 16, U::STORAGE),
+            named: empty_buffer(device, "picked splat", NAMED_BYTES, U::STORAGE | U::COPY_SRC),
             project_layout,
             draw_layout,
             composite_layout,
@@ -430,12 +434,12 @@ impl SplatPass {
     }
 
     /// Allocates the size-dependent targets while there are splats and frees them otherwise.
-    /// `pick` holds the picked pixel and the pick's result, `scene_depth` is the target of `encode`.
+    /// `pick_at` holds the picked pixel, `scene_depth` is the target of `encode`.
     pub fn rebuild_targets(
         &mut self,
         device: &wgpu::Device,
         lighting: &wgpu::Buffer,
-        pick: (&wgpu::Buffer, &wgpu::Buffer),
+        pick_at: &wgpu::Buffer,
         scene_depth: &wgpu::TextureView,
         hdr_format: wgpu::TextureFormat,
         size: (u32, u32),
@@ -463,10 +467,10 @@ impl SplatPass {
                 &self.pick_layout,
                 &[
                     self.view.as_entire_binding(),
-                    pick.0.as_entire_binding(),
+                    pick_at.as_entire_binding(),
                     shared.projected.as_entire_binding(),
                     self.under.as_entire_binding(),
-                    pick.1.as_entire_binding(),
+                    self.named.as_entire_binding(),
                     TextureView(&color),
                     TextureView(&depth),
                     TextureView(scene_depth),
@@ -748,15 +752,23 @@ impl SplatPass {
         pass.draw(0..3, 0..1);
     }
 
-    /// Runs after the pick of parts and scans and replaces its result where splats cover the pixel.
-    pub fn encode_pick(&self, pass: &mut wgpu::ComputePass) {
-        let Some(t) = &self.targets else { return };
-        if self.count == 0 {
+    /// Writes (3, depth bits, splat number, 0) to `to` at byte `at` where splats cover the picked
+    /// pixel, and zeros elsewhere.
+    pub fn encode_pick(&self, encoder: &mut wgpu::CommandEncoder, to: &wgpu::Buffer, at: u64) {
+        let Some(t) = self.targets.as_ref().filter(|_| self.count > 0) else {
+            encoder.clear_buffer(to, at, Some(NAMED_BYTES));
             return;
+        };
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("splat pick result"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &t.pick_bg, &[]);
+            pass.set_pipeline(&self.name);
+            pass.dispatch_workgroups(1, 1, 1);
         }
-        pass.set_bind_group(0, &t.pick_bg, &[]);
-        pass.set_pipeline(&self.name);
-        pass.dispatch_workgroups(1, 1, 1);
+        encoder.copy_buffer_to_buffer(&self.named, 0, to, at, NAMED_BYTES);
     }
 
     /// (placement, place of the splat within it) of a number from the pick.

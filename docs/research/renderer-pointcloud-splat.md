@@ -84,7 +84,7 @@ All pin wgpu 30; wgpu is at 31.0.1, 2026-12-05 [5].
 ## 8. Drawing raw points as surfaces, and the choice of sort
 
 - **Points to disks.** Neighbours of a point give a plane by principal component analysis; the disk lies in it. GARD-GS lifts lidar points this way (k = 30) and reports 19.56 dB PSNR on MatrixCity Aerial, against 27.43 dB for CityGaussianV2 trained on photos [40]. Surfaces that the scanner missed stay empty.
-- **Drawing disks.** Botsch et al. draw opaque disks in three passes: depth, additive accumulation of weighted attributes near that depth, and normalization [41]. It needs no sort, and D38 uses it.
+- **Drawing disks.** Botsch et al. draw opaque disks in three passes: depth, additive accumulation of weighted attributes near that depth, and normalization [41]. It needs no sort, and D45 uses it.
 - **Sorts that wait.** `wgpu_sort` spins on earlier partitions (`while true`) and `web-splat` keeps that lookback [42][33]. Apple and ARM GPUs do not guarantee that a spinning workgroup lets others proceed. PlayCanvas uses its one-sweep sort on NVIDIA only and a multipass 4-bit sort elsewhere, which needs at most 5 storage buffers and no subgroups [39].
 - **Subgroups.** `brush-sort` needs them, and wgpu 30 does not expose them in browsers [U: read in the wgpu 30.0.1 source, not tested].
 

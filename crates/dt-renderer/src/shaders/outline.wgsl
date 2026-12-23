@@ -13,9 +13,6 @@ struct Fx {
 
 @group(0) @binding(0) var<uniform> fx: Fx;
 @group(0) @binding(1) var vis_tex: texture_2d<u32>;
-@group(0) @binding(2) var<storage, read> visible: array<vec2<u32>>;
-// Per instance: x color, y flags, z outline (sRGB RGBA8, alpha = intensity), w unused.
-@group(0) @binding(3) var<storage, read> states: array<vec4<u32>>;
 
 const NONE: u32 = 0xffffffffu;
 // Outline colors scale by this in HDR so they read bright after PBR Neutral tone mapping.
@@ -44,14 +41,15 @@ fn instance_at(p: vec2<i32>, size: vec2<i32>) -> u32 {
     if (e == 0u) {
         return NONE;
     }
-    return visible[e - 1u].x;
+    return load_visible(e - 1u).x;
 }
 
 fn outline_of(i: u32) -> u32 {
     if (i == NONE) {
         return 0u;
     }
-    return states[i].z;
+    // x: color. y: flags. z: outline (sRGB RGBA8, alpha = intensity).
+    return load_state(i).z;
 }
 
 @fragment

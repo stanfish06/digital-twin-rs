@@ -6,6 +6,7 @@
 //! hooks (built-in ones and the document's rules) and sends every event to the runtime, then
 //! `upload` restyles changed instances and `sync_panels` hands panel content to `dt_ui`.
 
+use crate::map::MapNode;
 use crate::present::{self, Ctx, Parts};
 use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg};
 use dt_data::{
@@ -64,6 +65,8 @@ pub struct World {
     /// Instances whose style changed outside `states` (selection).
     restyle: Vec<usize>,
     pub open: Vec<Open>,
+    /// What lies over the maps in open panels, from `MapManager::sync`.
+    pub(crate) maps: crate::map::Faces,
     resolver: Resolver,
 }
 
@@ -104,8 +107,9 @@ impl World {
             }
         };
         self.states.mark_all();
-        // Preserve integrated motion state across HUD-only document reloads.
-        if document.motions != self.document.motions || document.physics != self.document.physics {
+        // Integrated motions keep their state unless the reload changes a motion: the panels or
+        // the physics settings alone do not.
+        if document.all_motions() != self.document.all_motions() {
             self.load_motions(&document);
         }
         self.open = document
@@ -257,18 +261,39 @@ impl World {
         }
     }
 
+    /// The panel and the node path that an event names.
+    fn event_node(&self, e: &Event) -> Option<(usize, Vec<usize>)> {
+        let panel = e.data.get("panel")?.as_str()?;
+        let path = serde_json::from_value(e.data.get("node")?.clone()).ok()?;
+        Some((self.document.panels.iter().position(|p| p.id == panel)?, path))
+    }
+
+    /// Runs the actions of the place that a click on a map hit.
+    fn press_place(&mut self, e: &Event) {
+        let Some((spec, path)) = self.event_node(e) else {
+            return;
+        };
+        let Some(Node::Map { spec: map, .. }) = self.document.panels[spec].node_at(&path) else {
+            return;
+        };
+        let place = e.data["place_index"].as_u64().and_then(|i| map.places.get(i as usize));
+        let actions = place.map(|p| p.actions.clone()).unwrap_or_default();
+        let subject = self
+            .open
+            .iter()
+            .find(|o| o.spec == spec)
+            .and_then(|o| self.subject_of(o));
+        let at = serde_json::from_value(e.data["position"].clone()).ok();
+        for a in &actions {
+            self.run(a, subject, at);
+        }
+    }
+
     fn press_button(&mut self, e: &Event) {
-        let (Some(panel), Some(path)) = (
-            e.data.get("panel").and_then(|v| v.as_str()),
-            e.data
-                .get("node")
-                .and_then(|v| serde_json::from_value::<Vec<usize>>(v.clone()).ok()),
-        ) else {
+        let Some((spec, path)) = self.event_node(e) else {
             return;
         };
-        let Some(spec) = self.document.panels.iter().find(|p| p.id == panel) else {
-            return;
-        };
+        let spec = &self.document.panels[spec];
         let Some((_, actions)) = spec.pressed(&path) else {
             return;
         };
@@ -447,6 +472,7 @@ impl Twin {
             selected: None,
             restyle: Vec::new(),
             open: Vec::new(),
+            maps: Default::default(),
             resolver: Resolver::default(),
         };
         let mut bus = Bus::new(source, 256);
@@ -456,6 +482,7 @@ impl Twin {
             w.select(i);
         });
         bus.on("dt.ui.button", |e, w, _| w.press_button(e));
+        bus.on("dt.map.click", |e, w, _| w.press_place(e));
         bus.on("dt.key.down", |e, w, _| {
             if e.data.get("key").and_then(|k| k.as_str()) == Some("Escape") {
                 w.run(&Action::Close("*".into()), None, None);
@@ -753,6 +780,51 @@ impl Twin {
     }
 
     /// Resolves the open panels and hands them to `ui`; panels that closed are removed.
+    /// The maps in open panels, with the colors that signals give their places now.
+    pub(crate) fn map_nodes(&mut self) -> Vec<MapNode> {
+        fn walk<'a>(
+            nodes: impl Iterator<Item = &'a Node>,
+            path: &mut Vec<usize>,
+            out: &mut Vec<(Vec<usize>, &'a Node)>,
+        ) {
+            for (i, n) in nodes.enumerate() {
+                path.push(i);
+                if matches!(n, Node::Map { .. }) {
+                    out.push((path.clone(), n));
+                }
+                walk(n.children().unwrap_or(&[]).iter(), path, out);
+                path.pop();
+            }
+        }
+        let w = &mut self.world;
+        let mut out = Vec::new();
+        for o in &w.open {
+            let panel = &w.document.panels[o.spec];
+            let mut found = Vec::new();
+            walk(panel.nodes(), &mut Vec::new(), &mut found);
+            let subject = w.subject_of(o);
+            let s = subject.and_then(|i| subject_at(&w.part_ids, &w.families, &w.ordinals, i));
+            for (path, node) in found {
+                let Node::Map { map, spec, boxed } = node else {
+                    continue;
+                };
+                let colors = spec.places.iter().map(|p| {
+                    let v = Resolver::value(p.signal.as_ref()?, s.as_ref(), &mut w.catalog, &w.store)?;
+                    v.is_finite().then(|| dt_data::map_color(&p.colors, v))?
+                });
+                out.push(MapNode {
+                    panel: panel.id.clone(),
+                    path,
+                    source: map.clone(),
+                    colors: colors.collect(),
+                    spec: spec.clone(),
+                    size: (boxed.width, boxed.height),
+                });
+            }
+        }
+        out
+    }
+
     pub fn sync_panels(&mut self, ui: &mut dt_ui::Ui) {
         let w = &mut self.world;
         let opens = w.open.clone();
@@ -767,6 +839,8 @@ impl Twin {
                 history: &mut w.history,
                 resolver: &mut w.resolver,
                 bindings: w.bindings.as_ref(),
+                maps: &w.maps,
+                panel: &spec.id,
             };
             let anchor = match (spec.place, &spec.at, o.anchor) {
                 (Place::Hud(d), ..) => dt_ui::Anchor::Screen(present::dock(d)),
@@ -814,6 +888,8 @@ impl Twin {
             history: &mut w.history,
             resolver: &mut w.resolver,
             bindings: w.bindings.as_ref(),
+            maps: &w.maps,
+            panel: "",
         };
         let marks = ctx.marks(&w.document.scene, &parts, time);
         let paths: Vec<dt_renderer::Path> = marks.iter().map(|m| m.path()).collect();
@@ -976,6 +1052,40 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_map_runs_the_actions_of_its_place() {
+        for file in ["site.json", "site-scan.json"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dt-runtime/documents");
+            let doc = std::fs::read_to_string(path.join(file)).unwrap();
+            let mut twin = test_twin();
+            twin.load_document(serde_json::from_str(&doc).unwrap());
+            let nodes = twin.map_nodes();
+            assert_eq!(
+                (nodes.len(), nodes[0].path.as_slice()),
+                (1, [0, 0].as_slice()),
+                "{file}"
+            );
+            // No signal has a value yet, so no place has a color.
+            assert!(nodes[0].colors.iter().all(Option::is_none));
+            let place = nodes[0].spec.places[2].clone();
+            let signal = place.signal.unwrap();
+            twin.write([(signal.as_str(), 2.0)], 1_000_000_000);
+            assert!(twin.map_nodes()[0].colors[2].is_some());
+
+            let click = |place: Option<usize>| serde_json::json!({ "panel": "site", "node": [0, 0], "place_index": place, "position": [1.0, 2.0, 0.0] });
+            twin.emit("dt.map.click", click(None));
+            twin.update();
+            assert_eq!(
+                twin.world.open.len(),
+                1,
+                "{file}: a click beside the places opens nothing"
+            );
+            twin.emit("dt.map.click", click(Some(2)));
+            twin.update();
+            assert_eq!(twin.world.open.len(), 2, "{file}");
+        }
+    }
+
+    #[test]
     fn hud_only_document_reload_preserves_motion_state() {
         let mut twin = test_twin();
         let doc_a: Document = serde_json::from_str(
@@ -1008,6 +1118,31 @@ mod tests {
 
         let doc_c: Document = serde_json::from_str(r#"{ "motions": [] }"#).unwrap();
         twin.load_document(doc_c);
+        assert_eq!(twin.world.motion_time, None);
+    }
+
+    #[test]
+    fn a_physics_reload_resets_motions_only_when_it_changes_which_bodies_are_dynamic() {
+        let mut twin = test_twin();
+        let doc = |gravity: f32, kind: &str| -> Document {
+            serde_json::from_value(serde_json::json!({
+                "motions": [{
+                    "id": "rollers",
+                    "select": { "family": "roller" },
+                    "motion": [{ "rotate": "y", "angle": { "signal": "belt/speed", "integrate": true } }]
+                }],
+                "physics": {
+                    "gravity": [0.0, 0.0, gravity],
+                    "bodies": [{ "id": "crates", "select": { "family": "crate" }, "kind": kind }]
+                }
+            }))
+            .unwrap()
+        };
+        twin.load_document(doc(-9.81, "dynamic"));
+        twin.world.motion_time = Some(12.5);
+        twin.load_document(doc(-1.62, "dynamic"));
+        assert_eq!(twin.world.motion_time, Some(12.5));
+        twin.load_document(doc(-1.62, "static"));
         assert_eq!(twin.world.motion_time, None);
     }
 }

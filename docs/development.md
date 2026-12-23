@@ -50,7 +50,7 @@ make viewer-shots
 make snapshot-check
 ```
 
-`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply; its `dt-browser` opens the installed Google Chrome on Metal, or the executable in `DT_CHROMIUM`. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. Scripted browser shots such as `make styles-check-web` run through `dt-browser`; `make embed-test` is configured for Linux Chromium/Vulkan.
+`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply; its `dt-browser` opens the installed Google Chrome on Metal, or the executable in `DT_CHROMIUM`. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. Scripted browser shots such as `make styles-check-web` run through `dt-browser`; `make embed-test` uses the installed Google Chrome.
 
 ### Windows
 
@@ -207,7 +207,7 @@ make particles-check      # four views with timed frames to shots/particles-nati
 
 ## Point clouds
 
-`documents/scan.json` places a laser-scanned room and a lidar stadium in the factory (D38). `make scan-viewer` downloads and converts them on the first run (77 MB).
+`documents/scan.json` places a laser-scanned room and a lidar stadium in the factory (D45). `make scan-viewer` downloads and converts them on the first run (77 MB).
 
 ```sh
 make scan-viewer                          # runtime and native viewer with the two scans
@@ -258,6 +258,22 @@ curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
 
 `PATCH` with `{ "set": [...], "remove": ["zone"] }` changes single shapes. For motion, send `{ "type": "layer", "change": { "layer": "plan", "set": [...] } }` over `/v1/stream`, where `dt.layer.click` events arrive too. A color can follow signals: `"values": { "of": [{ "signal": "line/temp" }], "range": [20, 90] }`.
 
+## Site maps
+
+A `map` node in a panel shows a `.glb` mesh of the whole site (D46). `make map-viewer` opens one of the generated factory, `make site-viewer` a photographed one ("Site minier d'Arenberg" by nicolas-lissarrague, Zenodo 10235021, CC BY 4.0). Drag turns the map, right drag moves it, the wheel zooms and a click flies the main camera there.
+
+```json
+{ "map": "map/factory.glb", "width": 480, "height": 330, "from": { "yaw": -115, "pitch": 42 },
+  "places": [
+    { "name": "Line 0", "nodes": "Line 0", "signal": "line/0/state",
+      "colors": { "thresholds": [[0.5, "#9A9EA3"], [1.5, "#77AC30"]], "else": "#FF453A" },
+      "do": [{ "open": "line" }] },
+    { "name": "Gate", "area": { "at": [12, 40], "size": [8, 5], "yaw": 0 } }
+  ] }
+```
+
+`nodes` is the name of nodes in the file; `area` is a rectangle on the ground in world meters, for files without a node per building. Without `at`, `pivot`, `yaw` and `scale` the file is in world coordinates; `"fly": false` keeps the main camera where it is. Files lie in the folder of the scans: `--scans` natively, `target/web/scans/` for the browser viewer, and the `assets` attribute of `<digital-twin>`. Draco and meshopt compression and KTX2 images are not read.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.
@@ -265,9 +281,10 @@ curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
 ```sh
 make web-embed     # build the wasm module, the packages and the example's scene
 make embed-dev     # example app on http://127.0.0.1:5173; open with dt-browser on Linux or a WebGPU-capable browser on macOS
+make webgl-check   # every named view with WebGPU and with WebGL2, compared pixel by pixel
 ```
 
-Pages: `/` (plain HTML fed by the page), `/react.html` (React), `/runtime.html?runtime=ws://...` (fed by a runtime).
+Pages: `/` (plain HTML fed by the page), `/react.html` (React), `/runtime.html?runtime=ws://...` (fed by a runtime). `?backend=webgl` or `?backend=webgpu` forces one graphics API on any of them; `make viewer-web ARGS="--backend webgl"` does the same for the viewer.
 
 ## Checks
 
@@ -279,9 +296,10 @@ make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-w
 make scan-check    # scans in the factory: occlusion, picked point, particles, budgets (scan-check-web in Chromium)
 make splat-check   # trained splats: pixels against a CPU rendering, picks, particles, budgets (splat-check-web in Chromium)
 make layers-check  # shapes from a scripted agent: pixels against a ray tracer, click and answer, snapshot (layers-check-web in Chromium)
+make map-check     # site map in a panel: colors by signal, click and flight, redraws, budgets (map-check-web in Chromium)
 make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
 make styles-page   # render the panel images of docs/design-panel-styles.html again
 make embed-test    # Playwright tests of the element and React component in Chromium
 ```
 
-Screenshots and UI trees from the checks go to `shots/`. Browser targets need Chromium/Vulkan on Linux or Google Chrome on macOS; `make embed-test` needs Linux.
+Screenshots and UI trees from the checks go to `shots/`. Browser targets need Chromium/Vulkan on Linux or Google Chrome on macOS.

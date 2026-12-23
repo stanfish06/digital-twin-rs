@@ -1,11 +1,13 @@
 // Streams synthetic signals to a dt-runtime over its WebSocket.
 //
 //   deno run --allow-net scripts/signal-gen.ts [--url ws://127.0.0.1:8320/v1/stream]
-//     [--mode factory|launch|scifi|particles] [--hz 10] [--seconds 0 (run until stopped)]
+//     [--mode factory|launch|scifi|particles|site] [--hz 10] [--seconds 0 (run until stopped)]
 //     factory:   [--motors 200] [--cabinets 120] [--agvs 2] [--robots 40]
 //     launch:    [--met -15 (mission clock at start, seconds)] [--rate 1 (clock speed)]
 //     scifi:     factory signals plus plant command-deck telemetry (clock, OEE, power, cell 2)
 //     particles: factory motor temperatures plus HVAC supply wind/turbulence and exhaust thermal plumes
+//     site:      factory signals plus the state of each production line [--lines 8] and the power of
+//                each building of a second site [--buildings 5]
 //
 // factory (crates/dt-runtime/documents/factory.json): motor temperatures swing between 25 and
 // 95 degC with a different phase per motor, so they cross the 60 and 80 thresholds; each cabinet
@@ -28,6 +30,8 @@ const args = parseArgs(Deno.args, {
     cabinets: 120,
     agvs: 2,
     robots: 40,
+    lines: 8,
+    buildings: 5,
     hz: 10,
     seconds: 0,
     met: -15,
@@ -38,6 +42,8 @@ const motors = Number(args.motors);
 const cabinets = Number(args.cabinets);
 const agvs = Number(args.agvs);
 const robots = Number(args.robots);
+const lines = Number(args.lines);
+const buildings = Number(args.buildings);
 const hz = Number(args.hz);
 const seconds = Number(args.seconds);
 const metStart = Number(args.met);
@@ -208,6 +214,22 @@ function particles(t: number): Sample[] {
   return samples;
 }
 
+// Production lines (crates/dt-runtime/documents/site.json): 0 stopped, 1 running, 2 fault. Most run;
+// every 8 s another line has a fault and the one two places on stands still. The power of the buildings
+// (documents/site-scan.json) swings between 0 and 100 kW in steps of 5.
+function site(t: number): Sample[] {
+  const samples = factory(t);
+  const turn = Math.floor(t / 8);
+  for (let i = 0; i < lines; i++) {
+    const at = (i + 3 * turn) % lines;
+    samples.push({ path: `line/${i}/state`, value: at === 2 ? 2 : at === 4 ? 0 : 1 });
+  }
+  for (let i = 0; i < buildings; i++) {
+    samples.push({ path: `site/${i}/power`, value: 5 * Math.round(10 + 10 * Math.sin(0.1 * t + phase(i))) });
+  }
+  return samples;
+}
+
 const ws = new WebSocket(args.url);
 ws.onerror = (e) => {
   console.error("websocket error", (e as ErrorEvent).message ?? e);
@@ -226,6 +248,8 @@ ws.onopen = () => {
       ? scifi(t)
       : args.mode === "particles"
       ? particles(t)
+      : args.mode === "site"
+      ? site(t)
       : factory(t);
     ws.send(JSON.stringify({ type: "write", samples }));
     if (++frames % (hz * 5) === 0) console.log(`t=${t.toFixed(0)}s, ${samples.length} signals per frame`);

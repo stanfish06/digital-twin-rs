@@ -1,13 +1,14 @@
 // Instanced velocity-aligned particle billboards drawn into HDR after paths, depth-tested
-// against the scene without writing depth. Reads the 48-byte Particle record written by dt-sim.
+// against the scene without writing depth. The 48-byte Particle record written by dt-sim is an
+// instance-rate vertex buffer, which every backend can read.
 
-struct Particle {
+struct ParticleIn {
     // xyz: world position (m). w: normalized age in [0, 1].
-    pos_age: vec4<f32>,
+    @location(0) pos_age: vec4<f32>,
     // xyz: world velocity (m/s). w: scalar attribute (e.g. temperature degC).
-    vel_scalar: vec4<f32>,
+    @location(1) vel_scalar: vec4<f32>,
     // x: unit seed. y: emitter index. z: lifetime (s). w: size scale.
-    info: vec4<f32>,
+    @location(2) info: vec4<f32>,
 }
 
 struct ParticleParams {
@@ -21,7 +22,6 @@ struct ParticleParams {
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<uniform> params: ParticleParams;
-@group(0) @binding(2) var<storage, read> particles: array<Particle>;
 
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
@@ -49,10 +49,7 @@ fn sample_ramp(t_in: f32) -> vec3<f32> {
 }
 
 @vertex
-fn vs_particle(
-    @builtin(vertex_index) vid: u32,
-    @builtin(instance_index) iid: u32,
-) -> ParticleOut {
+fn vs_particle(@builtin(vertex_index) vid: u32, p: ParticleIn) -> ParticleOut {
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(1.0, -1.0),
@@ -62,7 +59,6 @@ fn vs_particle(
         vec2<f32>(-1.0, 1.0),
     );
     let corner = corners[vid];
-    let p = particles[iid];
     let pos = p.pos_age.xyz;
     let age = p.pos_age.w;
     let vel = p.vel_scalar.xyz;
