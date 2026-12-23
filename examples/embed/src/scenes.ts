@@ -81,7 +81,7 @@ const { motor: motors = 0 } = await twin.parts();
 const ids = await Promise.all(Array.from({ length: motors }, (_, n) => twin.partId("motor", n)));
 const [lineX, lineY] = line.camera.target as [number, number, number];
 const spheres = await Promise.all(ids.map((id) => (id === null ? null : twin.partSphere(id))));
-const far = spheres.map((s) => (s ? Math.hypot(s.center[0] - lineX, s.center[1] - lineY) : 1e9));
+const far = spheres.map((s) => (s ? Math.hypot(s[0] - lineX, s[1] - lineY) : 1e9));
 entrance = ids[far.indexOf(Math.min(...far))] ?? undefined;
 motor.addEventListener("click", async () => {
   const { motor: here = 0 } = await twin.parts();
