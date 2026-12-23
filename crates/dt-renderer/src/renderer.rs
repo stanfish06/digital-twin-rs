@@ -8,7 +8,7 @@ use crate::gpu::{
     bind_group_entries, compute_with_layout, empty_buffer, fullscreen_pipeline, init_buffer, layout, pipeline_layout,
     sampler, shader, storage, target, texture, uniform, wgsl_section, wgsl_sections,
 };
-use crate::scan::{ScanDraw, ScanPass, ScanStats};
+use crate::scan::{ScanDraw, ScanKey, ScanPass, ScanPoolFull, ScanStats, ScanTree};
 use crate::scene::{CLASS_TRIS, GpuInstance, RenderScene};
 use crate::shadow::{self, CASCADES};
 use crate::splat::{SplatDraw, SplatPass, SplatStats};
@@ -203,6 +203,8 @@ pub struct Settings {
     pub scan_spacing_px: f32,
     /// Most scan disks drawn per frame; past it, all scans get coarser.
     pub scan_budget: usize,
+    /// Most scan chunks on the GPU, 64 KB each; past it, those unused for the longest time leave.
+    pub scan_pool: usize,
     /// Most splats drawn per frame, up to `MAX_DRAWN_SPLATS`; past it, the least visible are left out.
     pub splat_budget: usize,
     /// Smooths edges in the final image.
@@ -223,7 +225,8 @@ impl Default for Settings {
             outline_width: 2.0,
             outline_glow: 8.0,
             scan_spacing_px: 1.5,
-            scan_budget: 3_000_000,
+            scan_budget: 2_000_000,
+            scan_pool: 4096,
             splat_budget: 2_000_000,
             fxaa: true,
         }
@@ -913,6 +916,8 @@ pub struct PickHit {
 pub struct ScanHit {
     /// Index in the slice given to `set_scans`.
     pub scan: usize,
+    /// Chunk of the scan and disk within it.
+    pub node: u32,
     pub disk: u32,
     /// World position of the surface under the pixel.
     pub position: Vec3,
@@ -2862,14 +2867,47 @@ impl Renderer {
     }
 
     /// Replaces the scans drawn by `encode`; an empty slice clears them and frees their targets.
-    /// Does nothing on `Tier::WebGl2`, which draws no scans.
+    /// Their chunks come with `load_scan_chunk`, and stay until `forget_scan` or until others need
+    /// the room. Does nothing on `Tier::WebGl2`, which draws no scans.
     pub fn set_scans(&mut self, device: &wgpu::Device, scans: &[ScanDraw]) {
         let Some(scan) = &mut self.scan else { return };
         let was_empty = scan.is_empty();
         self.pick_outdated = true;
-        scan.set(device, camera_binding(&self.cameras), &self.lighting, scans);
+        scan.set(
+            device,
+            camera_binding(&self.cameras),
+            &self.lighting,
+            scans,
+            self.settings.scan_pool,
+        );
         if scan.is_empty() != was_empty {
             self.rebuild_targets(device);
+        }
+    }
+
+    /// Chunks that the last `prepare` needed and lacked, the most missed first.
+    pub fn wanted_scan_chunks(&self) -> &[ScanKey] {
+        self.scan.as_ref().map_or(&[], ScanPass::wanted)
+    }
+
+    /// Hands over the disks of a chunk (the 16-byte records of dt-io's `PackedDisk`). Returns the
+    /// chunk that left the GPU for it. An error means that there is no room now: try again next frame.
+    pub fn load_scan_chunk(
+        &mut self,
+        queue: &wgpu::Queue,
+        tree: &ScanTree,
+        node: u32,
+        disks: &[[u32; 4]],
+    ) -> Result<Option<ScanKey>, ScanPoolFull> {
+        let scan = self.scan.as_mut().ok_or(ScanPoolFull)?;
+        scan.load(queue, tree, node, disks)
+    }
+
+    /// Drops all chunks of the scan with this `ScanTree::id`.
+    pub fn forget_scan(&mut self, id: u64) {
+        self.pick_outdated = true;
+        if let Some(scan) = &mut self.scan {
+            scan.forget(id);
         }
     }
 
@@ -2922,6 +2960,9 @@ impl Renderer {
         });
         self.pick_state = PickState::Mapping(x, y);
         self.pick_outdated = false;
+        if let Some(scan) = &mut self.scan {
+            scan.pin(true);
+        }
     }
 
     /// The pick result once its readback has landed. Natively the device must be polled
@@ -2932,6 +2973,9 @@ impl Renderer {
         };
         let ok = (*self.pick_slot.lock().expect("pick slot"))?;
         self.pick_state = PickState::Idle;
+        if let Some(scan) = &mut self.scan {
+            scan.pin(false);
+        }
         if !ok {
             return None;
         }
@@ -2970,8 +3014,9 @@ impl Renderer {
             .as_ref()
             .filter(|_| kind == PICK_SCAN)
             .and_then(|s| s.locate(id))
-            .map(|(scan, disk)| ScanHit {
+            .map(|(scan, node, disk)| ScanHit {
                 scan,
+                node,
                 disk,
                 position: position(),
             });

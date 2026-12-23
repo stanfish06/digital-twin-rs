@@ -1,6 +1,6 @@
 //! Serves the browser builds of the G1 benchmarks and collects their results.
 //!
-//! GET serves files under --root. The page reports back with:
+//! GET serves files under --root, whole or in parts (HTTP ranges). The page reports back with:
 //! - POST /results/<path>: writes the body to <results dir>/<path> (reports, screenshots);
 //! - POST /log: prints the body (progress lines and errors);
 //! - POST /done: ends the run; body "ok" exits 0, anything else exits 1.
@@ -10,7 +10,8 @@
 
 use clap::Parser;
 use g1_common::results_dir;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
@@ -83,6 +84,48 @@ fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> st
     stream.write_all(body)
 }
 
+/// First and last byte that a `Range: bytes=` header asks of a file with `len` bytes. None for forms
+/// that no page here sends (several ranges) and for ranges outside the file.
+fn range(header: &str, len: u64) -> Option<(u64, u64)> {
+    let (first, last) = header.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let end = len.checked_sub(1)?;
+    let (first, last) = match (first.is_empty(), last.is_empty()) {
+        // The last n bytes.
+        (true, false) => (len.saturating_sub(last.parse().ok()?), end),
+        (false, true) => (first.parse().ok()?, end),
+        _ => (first.parse().ok()?, last.parse::<u64>().ok()?.min(end)),
+    };
+    (first <= last).then_some((first, last))
+}
+
+/// Sends a file, or the part of it that `asked` names, without reading all of it into memory.
+fn send_file(stream: &mut TcpStream, path: &Path, asked: Option<&str>) -> std::io::Result<()> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let part = asked.map(|h| range(h, len));
+    let (status, first, n, says) = match part {
+        Some(None) => {
+            let says = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\n");
+            return write!(stream, "{says}Content-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        Some(Some((a, b))) => (
+            "206 Partial Content",
+            a,
+            b - a + 1,
+            format!("Content-Range: bytes {a}-{b}/{len}\r\n"),
+        ),
+        None => ("200 OK", 0, len, String::new()),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {n}\r\n{says}Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        content_type(path)
+    )?;
+    file.seek(SeekFrom::Start(first))?;
+    std::io::copy(&mut file.take(n), stream)?;
+    Ok(())
+}
+
 /// Handles one request. Returns the /done body when the page ends the run.
 fn handle(stream: TcpStream, root: &Path, results: &Path) -> std::io::Result<Option<String>> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -91,15 +134,18 @@ fn handle(stream: TcpStream, root: &Path, results: &Path) -> std::io::Result<Opt
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
     let mut len = 0usize;
+    let mut asked = None;
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h == "\r\n" {
             break;
         }
-        if let Some((k, v)) = h.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("range") {
+                asked = Some(v.trim().to_owned());
+            }
         }
     }
     let mut body = vec![0u8; len];
@@ -114,8 +160,8 @@ fn handle(stream: TcpStream, root: &Path, results: &Path) -> std::io::Result<Opt
             {
                 file = Some(f.join("index.html"));
             }
-            match file.and_then(|f| std::fs::read(&f).ok().map(|b| (f, b))) {
-                Some((f, b)) => respond(&mut stream, "200 OK", content_type(&f), &b)?,
+            match file.filter(|f| f.is_file()) {
+                Some(f) => send_file(&mut stream, &f, asked.as_deref())?,
                 None => respond(&mut stream, "404 Not Found", "text/plain", b"not found")?,
             }
         }
@@ -230,5 +276,29 @@ fn main() -> std::process::ExitCode {
             eprintln!("no result after {} s", args.timeout_s);
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::range;
+
+    #[test]
+    fn ranges_stay_in_the_file() {
+        assert_eq!(range("bytes=0-23", 100), Some((0, 23)));
+        assert_eq!(range("bytes=90-200", 100), Some((90, 99)));
+        assert_eq!(range("bytes=90-", 100), Some((90, 99)));
+        assert_eq!(range("bytes=-10", 100), Some((90, 99)));
+        for bad in [
+            "bytes=100-120",
+            "bytes=5-4",
+            "bytes=a-b",
+            "bytes=-",
+            "bytes=0-1,5-6",
+            "lines=0-1",
+        ] {
+            assert_eq!(range(bad, 100), None, "{bad}");
+        }
+        assert_eq!(range("bytes=0-0", 0), None);
     }
 }

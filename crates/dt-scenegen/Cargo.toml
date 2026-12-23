@@ -5,6 +5,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+default-run = "scenegen"
 
 [dependencies]
 clap.workspace = true
@@ -13,16 +14,25 @@ glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow = { workspace = true, optional = true }
+las = { version = "0.11.3", features = ["laz-parallel"], optional = true }
+parry3d = { version = "0.31.1", optional = true }
 png = { workspace = true, optional = true }
+rayon = { version = "1.12", optional = true }
 
 [features]
-
+# The laser scanner simulation (native).
+scan = ["dep:anyhow", "dep:las", "dep:parry3d", "dep:rayon"]
 # The factory as a GLB site map.
 map = ["dep:anyhow", "dep:png"]
 
 [[bin]]
 name = "scenegen"
 path = "src/main.rs"
+
+[[bin]]
+name = "scene-scan"
+path = "src/scan.rs"
+required-features = ["scan"]
 
 [[bin]]
 name = "scene-map"

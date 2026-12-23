@@ -52,7 +52,7 @@
       "title": "Line 2",
       "surface": {
         "world_size": [16, 8],
-        "rotation": [-125, 0, 0]
+        "rotation": [-40, -20, 0]
       },
       "rows": [
         {

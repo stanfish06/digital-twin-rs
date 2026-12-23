@@ -56,8 +56,8 @@ impl Asset for MapFile {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn read(_name: &str, bytes: &[u8]) -> anyhow::Result<Self> {
-        Self::new(bytes)
+    async fn fetch(url: String, _name: String) -> anyhow::Result<Self> {
+        Self::new(&g1_common::web::fetch_bytes(&url).await.map_err(anyhow::Error::msg)?)
     }
 }
 

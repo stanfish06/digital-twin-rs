@@ -1,18 +1,27 @@
-//! The packed scan: disks, chunks and the file that carries them.
+//! The packed scan: disks, chunks, the detail tree over them and the file that carries them.
+//!
+//! A `.dtscan` file is a head of `HEAD` bytes, the data of every chunk, and an index with the tree
+//! and all chunk bounds. A reader takes the head and the index and then any chunk by its byte range,
+//! so a scan can be larger than memory (record D8).
 
 use anyhow::{Context, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 
 const MAGIC: &[u8; 4] = b"DTSC";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+/// Largest index that is read, in bytes: more than the 100 MB of a scan with 2^32 points.
+const MAX_INDEX: u64 = 512 << 20;
+/// Bytes at the start of a file: magic, version, and the byte position and length of the index.
+pub const HEAD: usize = 24;
+/// Bytes per disk in a file: the packed disk and the index of its point in the source file.
+const DISK_BYTES: usize = size_of::<PackedDisk>() + 4;
 /// Extension of packed scan files.
-#[cfg(feature = "convert")]
 pub const EXTENSION: &str = "dtscan";
 
-/// Disks per chunk; every chunk but the last is full, so a disk's chunk is its index divided by
-/// this. `scan.wgsl` in dt-renderer relies on it.
+/// Most disks in a chunk.
 pub const CHUNK_DISKS: usize = 4096;
 
 /// Radii are stored as 8-bit exponents below the chunk's largest one, R: R * 2^((v - 255) * RADIUS_STEP),
@@ -45,7 +54,7 @@ pub struct PackedDisk(pub [u32; 4]);
 /// Detail levels of a chunk. Level l has a cell edge of `size / 2^l`.
 pub const LEVELS: usize = 12;
 
-/// A run of `CHUNK_DISKS` disks near each other, coarse to fine: the first `levels[l]` disks hold
+/// Up to `CHUNK_DISKS` disks near each other, coarse to fine: the first `levels[l]` disks hold
 /// one from every cell of level l that any disk of the chunk lies in. A distant chunk is drawn from
 /// such a prefix, with disks at least as large as the cells.
 #[repr(C)]
@@ -60,6 +69,21 @@ pub struct ScanChunk {
     pub levels: [u16; LEVELS],
 }
 
+/// Place of a chunk in the file and in the tree. The children of a node hold the same surface in
+/// more detail, so a view draws either the node or its children. The leaves hold every kept point.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct ScanNode {
+    /// Byte position of the chunk's data in the file.
+    pub offset: u64,
+    /// Edge of the cells that hold one disk each here, in source units; 0 in a leaf.
+    pub spacing: f32,
+    /// Node number of the first child; the others follow it. Parents come before their children.
+    pub first: u32,
+    pub children: u32,
+    pub reserved: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScanMeta {
     /// File name of the point cloud.
@@ -72,6 +96,8 @@ pub struct ScanMeta {
     pub max: [f32; 3],
     /// Points in the source file.
     pub source_points: u64,
+    /// Points kept: the disks of all leaves.
+    pub disks: u64,
     pub has_rgb: bool,
     pub has_intensity: bool,
     pub has_class: bool,
@@ -80,13 +106,21 @@ pub struct ScanMeta {
     pub median_radius: f32,
 }
 
+/// All of a scan but its disks.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Scan {
+pub struct ScanIndex {
     pub meta: ScanMeta,
+    /// Node 0 is the root.
     pub chunks: Vec<ScanChunk>,
+    pub nodes: Vec<ScanNode>,
+}
+
+/// The disks of one chunk.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScanData {
     pub disks: Vec<PackedDisk>,
     /// Index of each disk's point in the source file.
-    pub source_index: Vec<u32>,
+    pub source: Vec<u32>,
 }
 
 /// Two unit vectors that complete `n` to a right-handed frame, without a branch on its
@@ -176,40 +210,63 @@ impl PackedDisk {
     }
 }
 
-impl Scan {
-    pub fn disk(&self, i: usize) -> Option<Disk> {
-        Some(self.disks.get(i)?.unpack(self.chunks.get(i / CHUNK_DISKS)?))
+impl ScanData {
+    #[cfg(feature = "convert")]
+    pub(crate) fn write(&self, out: &mut impl std::io::Write) -> std::io::Result<u64> {
+        out.write_all(bytemuck::cast_slice(&self.disks))?;
+        out.write_all(bytemuck::cast_slice(&self.source))?;
+        Ok((self.disks.len() * DISK_BYTES) as u64)
+    }
+}
+
+/// The first bytes of a file whose index is at `index`.
+#[cfg(feature = "convert")]
+pub(crate) fn head(index: Range<u64>) -> [u8; HEAD] {
+    let mut out = [0; HEAD];
+    out[..4].copy_from_slice(MAGIC);
+    out[4..8].copy_from_slice(&VERSION.to_le_bytes());
+    out[8..16].copy_from_slice(&index.start.to_le_bytes());
+    out[16..].copy_from_slice(&(index.end - index.start).to_le_bytes());
+    out
+}
+
+impl ScanIndex {
+    /// Where the index of a file is, from its first `HEAD` bytes.
+    pub fn locate(head: &[u8]) -> anyhow::Result<Range<u64>> {
+        ensure!(
+            head.starts_with(MAGIC),
+            "not a packed scan; convert point clouds with `make scan-convert`"
+        );
+        let word = |at: usize| -> anyhow::Result<u64> {
+            let bytes = head.get(at..at + 8).context("scan file truncated")?;
+            Ok(u64::from_le_bytes(bytes.try_into()?))
+        };
+        let version = (word(4)? & 0xffff_ffff) as u32;
+        if version != VERSION {
+            bail!("scan file version {version}, expected {VERSION}; convert it again");
+        }
+        let (start, len) = (word(8)?, word(16)?);
+        let end = start.checked_add(len).context("scan file has a bad length")?;
+        ensure!(start >= HEAD as u64, "scan file index lies in its head");
+        ensure!(len <= MAX_INDEX, "scan file has an index of {len} bytes");
+        Ok(start..end)
     }
 
-    /// Source coordinate of disk `i`, to the quantization step of its chunk.
-    pub fn source_position(&self, i: usize) -> Option<[f64; 3]> {
-        let p = self.disk(i)?.position;
-        let o = self.meta.origin;
-        Some([o[0] + p.x as f64, o[1] + p.y as f64, o[2] + p.z as f64])
-    }
-
-    /// Magic, version, JSON metadata length and bytes, then chunks, disks and source indices, each
-    /// as a u64 byte length and its bytes. Little endian.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Bytes of the index: JSON metadata length and bytes, node count, chunks, nodes. Little endian.
+    #[cfg(feature = "convert")]
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let json = serde_json::to_vec(&self.meta).expect("scan metadata serializes");
-        let mut out = Vec::with_capacity(64 + json.len() + self.disks.len() * 20 + self.chunks.len() * 32);
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        let mut out = Vec::with_capacity(8 + json.len() + self.nodes.len() * 72);
         out.extend_from_slice(&(json.len() as u32).to_le_bytes());
         out.extend_from_slice(&json);
-        let sections: [&[u8]; 3] = [
-            bytemuck::cast_slice(&self.chunks),
-            bytemuck::cast_slice(&self.disks),
-            bytemuck::cast_slice(&self.source_index),
-        ];
-        for s in sections {
-            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
-            out.extend_from_slice(s);
-        }
+        out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(&self.chunks));
+        out.extend_from_slice(bytemuck::cast_slice(&self.nodes));
         out
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+    /// Reads the index from the bytes that `locate` named; `start` is where they were in the file.
+    pub fn parse(bytes: &[u8], start: u64) -> anyhow::Result<Self> {
         let mut at = 0usize;
         let mut take = |n: usize| -> anyhow::Result<&[u8]> {
             let end = at.checked_add(n).context("scan file has a bad length")?;
@@ -217,57 +274,97 @@ impl Scan {
             at = end;
             Ok(s)
         };
-        ensure!(
-            take(4)? == MAGIC,
-            "not a packed scan; convert point clouds with `make scan-convert`"
-        );
-        let version = u32::from_le_bytes(take(4)?.try_into()?);
-        if version != VERSION {
-            bail!("scan file version {version}, expected {VERSION}; convert it again");
-        }
-        let json_len = u32::from_le_bytes(take(4)?.try_into()?) as usize;
-        let meta: ScanMeta = serde_json::from_slice(take(json_len)?)?;
-        let mut section = |item: usize| -> anyhow::Result<&[u8]> {
-            let n = usize::try_from(u64::from_le_bytes(take(8)?.try_into()?))?;
-            ensure!(n.is_multiple_of(item), "scan file section of {n} bytes");
-            take(n)
-        };
+        let json = u32::from_le_bytes(take(4)?.try_into()?) as usize;
+        let meta: ScanMeta = serde_json::from_slice(take(json)?)?;
+        let n = u32::from_le_bytes(take(4)?.try_into()?) as usize;
         // pod_collect_to_vec copies, so the file bytes need no alignment.
-        let chunks: Vec<ScanChunk> = bytemuck::pod_collect_to_vec(section(size_of::<ScanChunk>())?);
-        let disks: Vec<PackedDisk> = bytemuck::pod_collect_to_vec(section(size_of::<PackedDisk>())?);
-        let source_index: Vec<u32> = bytemuck::pod_collect_to_vec(section(4)?);
-        // Draws and picks index by these, so a damaged file must not get past here.
-        ensure!(
-            chunks.len() == disks.len().div_ceil(CHUNK_DISKS),
-            "scan file chunks do not match its disks"
-        );
-        ensure!(
-            source_index.len() == disks.len(),
-            "scan file indices do not match its disks"
-        );
-        for (i, c) in chunks.iter().enumerate() {
-            let expected = (disks.len() - i * CHUNK_DISKS).min(CHUNK_DISKS);
-            ensure!(c.count as usize == expected, "scan chunk {i} has {} disks", c.count);
+        let chunks: Vec<ScanChunk> = bytemuck::pod_collect_to_vec(take(n.saturating_mul(size_of::<ScanChunk>()))?);
+        let nodes: Vec<ScanNode> = bytemuck::pod_collect_to_vec(take(n.saturating_mul(size_of::<ScanNode>()))?);
+        let index = Self { meta, chunks, nodes };
+        index.check(start)?;
+        Ok(index)
+    }
+
+    /// Draws, picks and the walk through the tree rely on these, so a damaged file must not get past
+    /// here.
+    fn check(&self, data_end: u64) -> anyhow::Result<()> {
+        ensure!(!self.nodes.is_empty(), "scan file without chunks");
+        let mut leaves = 0u64;
+        // Children are numbered through in the order of their parents: every node but the root then
+        // has one parent, which comes before it.
+        let mut next = 1u64;
+        for (i, (c, n)) in self.chunks.iter().zip(&self.nodes).enumerate() {
+            ensure!(
+                (1..=CHUNK_DISKS as u32).contains(&c.count),
+                "scan chunk {i} has {} disks",
+                c.count
+            );
+            let end = n.offset.checked_add(c.count as u64 * DISK_BYTES as u64);
+            ensure!(
+                n.offset >= HEAD as u64 && end.is_some_and(|e| e <= data_end),
+                "scan chunk {i} lies outside the file"
+            );
             ensure!(
                 c.origin.iter().all(|v| v.is_finite()) && c.size.is_finite() && c.size > 0.0,
                 "scan chunk {i} has no valid box"
             );
             ensure!(
-                c.radius.is_finite() && c.radius >= 0.0,
-                "scan chunk {i} has a bad radius"
+                c.radius.is_finite() && c.radius >= 0.0 && n.spacing.is_finite() && n.spacing >= 0.0,
+                "scan chunk {i} has a bad radius or spacing"
             );
             // Level 0 is one cell. The renderer coarsens until its budget holds and relies on that.
             ensure!(
-                c.levels[0] == 1 && c.levels.is_sorted() && c.levels[LEVELS - 1] as usize <= expected,
+                c.levels[0] == 1 && c.levels.is_sorted() && c.levels[LEVELS - 1] as u32 <= c.count,
                 "scan chunk {i} has bad detail levels"
             );
+            if n.children == 0 {
+                leaves += c.count as u64;
+                continue;
+            }
+            ensure!(
+                n.first as u64 == next && next > i as u64,
+                "scan chunk {i} has bad children"
+            );
+            next += n.children as u64;
+            let children = self
+                .nodes
+                .get(n.first as usize..next as usize)
+                .with_context(|| format!("scan chunk {i} has children outside the file"))?;
+            ensure!(
+                children.iter().all(|k| k.spacing <= n.spacing),
+                "scan chunk {i} is finer than its children"
+            );
         }
-        Ok(Self {
-            meta,
-            chunks,
-            disks,
-            source_index,
+        ensure!(next == self.nodes.len() as u64, "scan file has chunks outside its tree");
+        ensure!(leaves == self.meta.disks, "scan file disks do not match its index");
+        Ok(())
+    }
+
+    /// Where the data of chunk `i` is in the file.
+    pub fn range(&self, i: u32) -> Range<u64> {
+        let start = self.nodes[i as usize].offset;
+        start..start + self.chunks[i as usize].count as u64 * DISK_BYTES as u64
+    }
+
+    /// The disks of chunk `i` from the bytes at `range(i)`.
+    pub fn read(&self, i: u32, bytes: &[u8]) -> anyhow::Result<ScanData> {
+        let n = self.chunks[i as usize].count as usize;
+        ensure!(
+            bytes.len() == n * DISK_BYTES,
+            "scan chunk {i} came with {} bytes",
+            bytes.len()
+        );
+        let (disks, source) = bytes.split_at(n * size_of::<PackedDisk>());
+        Ok(ScanData {
+            disks: bytemuck::pod_collect_to_vec(disks),
+            source: bytemuck::pod_collect_to_vec(source),
         })
+    }
+
+    /// Source coordinate of a disk position.
+    pub fn source_position(&self, p: Vec3) -> [f64; 3] {
+        let o = self.meta.origin;
+        [o[0] + p.x as f64, o[1] + p.y as f64, o[2] + p.z as f64]
     }
 }
 
@@ -338,44 +435,82 @@ mod tests {
         }
     }
 
-    #[test]
-    fn file_round_trip_and_damage() {
-        let scan = Scan {
+    /// A root over two leaves of one disk each, with their data.
+    fn index() -> ScanIndex {
+        let node = |i: u64, spacing, first, children| ScanNode {
+            offset: HEAD as u64 + i * DISK_BYTES as u64,
+            spacing,
+            first,
+            children,
+            reserved: 0,
+        };
+        ScanIndex {
             meta: ScanMeta {
                 source: "a.las".into(),
                 origin: [494_000.0, 4_877_000.5, 130.0],
                 min: [0.0; 3],
                 max: [1.0; 3],
                 source_points: 9,
+                disks: 2,
                 has_rgb: true,
                 has_intensity: false,
                 has_class: false,
                 intensity_range: [0.0, 1.0],
                 median_radius: 0.01,
             },
-            chunks: vec![chunk()],
-            disks: vec![PackedDisk([1, 2, 3, 4])],
-            source_index: vec![5],
-        };
-        let bytes = scan.to_bytes();
-        assert_eq!(Scan::from_bytes(&bytes).unwrap(), scan);
-        assert!(Scan::from_bytes(&bytes[..bytes.len() - 1]).is_err());
-        assert!(
-            Scan::from_bytes(b"ply\n")
-                .unwrap_err()
-                .to_string()
-                .contains("scan-convert")
-        );
-        let damage: [fn(&mut ScanChunk); 4] = [
-            |c| c.count = 4000,
-            |c| c.levels = [0; LEVELS],
-            |c| c.size = f32::NAN,
-            |c| c.radius = f32::INFINITY,
+            chunks: vec![chunk(); 3],
+            nodes: vec![node(2, 0.5, 1, 2), node(0, 0.0, 0, 0), node(1, 0.0, 0, 0)],
+        }
+    }
+
+    #[cfg(feature = "convert")]
+    #[test]
+    fn file_round_trip_and_damage() {
+        let index = index();
+        let end = HEAD as u64 + 3 * DISK_BYTES as u64;
+        let bytes = index.to_bytes();
+        assert_eq!(ScanIndex::parse(&bytes, end).unwrap(), index);
+        assert!(ScanIndex::parse(&bytes[..bytes.len() - 1], end).is_err());
+        assert!(ScanIndex::parse(&bytes, end - 1).is_err(), "data past its end");
+        let head = head(end..end + bytes.len() as u64);
+        assert_eq!(ScanIndex::locate(&head).unwrap(), end..end + bytes.len() as u64);
+        assert!(ScanIndex::locate(&head[..20]).is_err());
+        let mut old = head;
+        old[4] = 2;
+        for (bytes, says) in [(&old[..], "convert it again"), (b"ply\n", "scan-convert")] {
+            let e = ScanIndex::locate(bytes).unwrap_err().to_string();
+            assert!(e.contains(says), "{e}");
+        }
+        let damage: [fn(&mut ScanIndex); 11] = [
+            |s| s.chunks[1].count = 0,
+            |s| s.chunks[1].count = 5000,
+            |s| s.chunks[2].levels = [0; LEVELS],
+            |s| s.chunks[0].size = f32::NAN,
+            |s| s.chunks[0].radius = f32::INFINITY,
+            |s| s.nodes[1].offset = u64::MAX,
+            |s| s.nodes[0].children = 3,
+            |s| s.nodes[0].children = 1,
+            |s| s.nodes[0].first = 0,
+            |s| s.nodes[2].spacing = 0.6,
+            |s| s.meta.disks = 3,
         ];
         for (i, f) in damage.iter().enumerate() {
-            let mut bad = scan.clone();
-            f(&mut bad.chunks[0]);
-            assert!(Scan::from_bytes(&bad.to_bytes()).is_err(), "damage {i}");
+            let mut bad = index.clone();
+            f(&mut bad);
+            assert!(ScanIndex::parse(&bad.to_bytes(), end).is_err(), "damage {i}");
         }
+    }
+
+    #[cfg(feature = "convert")]
+    #[test]
+    fn chunk_data_round_trip() {
+        let data = ScanData {
+            disks: vec![PackedDisk([1, 2, 3, 4])],
+            source: vec![5],
+        };
+        let mut bytes = Vec::new();
+        assert_eq!(data.write(&mut bytes).unwrap(), DISK_BYTES as u64);
+        assert_eq!(index().read(1, &bytes).unwrap(), data);
+        assert!(index().read(1, &bytes[1..]).is_err());
     }
 }

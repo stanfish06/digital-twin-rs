@@ -502,6 +502,8 @@ impl Stage {
             || self.flight.is_some()
             || self.twin.has_wishes()
             || self.assets.loading()
+            // The last frame lacked parts of a scan, which the next one requests.
+            || self.renderer.scan_stats().wanted > 0
             || self.ui.as_ref().is_some_and(|ui| self.assets.maps.working(ui))
             || self.sims.has_active()
             || !self.twin.world.document.sim.is_empty()
@@ -572,7 +574,7 @@ impl Stage {
         let sun = self.lighting.sun_direction;
         self.assets
             .sync(&self.device, &self.queue, &mut self.renderer, twin, sun);
-        self.sims.sync(&self.device, twin, &self.assets);
+        self.sims.sync(&self.device, twin, &mut self.assets);
         self.renderer.prepare(&self.queue, &cam, &self.lighting);
         if let Some(ui) = &mut self.ui {
             ui.place(self.renderer.view_proj(), cam.eye, self.renderer.size());

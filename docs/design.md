@@ -15,7 +15,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D5 | Dense scene tables, no ECS | Bevy ECS |
 | D6 | Offline converter, packs at runtime | A CAD kernel inside the runtime |
 | D7 | Part identity synthesized by the converter | Source-system IDs |
-| D8 | COPC point streaming, one point path first | A compute point rasterizer first |
+| D8 | Large scans streamed as fitted disks by byte range | COPC streaming, or a compute point rasterizer |
 | D9 | Splat passes written in-house | Existing Rust splat renderers |
 | D10 | Own retained UI layer | egui, Slint or Masonry |
 | D11 | The scene file is the control-plane document | None recorded |
@@ -232,23 +232,39 @@ Consequences: renaming or reordering a STEP assembly breaks bindings to it. Each
 
 Sources: [research/io-cad-ingest.md](research/io-cad-ingest.md).
 
-## D8. COPC point streaming, one point path first
+## D8. Large scans streamed as fitted disks by byte range
 
 Context:
 
 - COPC is one LAZ 1.4 file with an octree, readable by byte range. `copc-streaming` 0.2.0 fetches hierarchy pages and chunks asynchronously and builds for wasm.
 - The compute rasterizer of Schuetz et al. draws 1B points in 1.9 ms with LOD on an RTX 3090 at 2560x1140. It needs 64-bit atomic min, which wgpu offers on native only. No 4K or mid-range figure exists.
 - Scans are context in a factory scene.
+- D45 draws disks, and a disk takes a fit over the 16 nearest neighbours of its point: about 1.5M points a second on an Apple M1 Pro with all cores.
 
-Decision: stream COPC and draw octree nodes with a point budget, on both targets, through the disk passes of D45. D45 came first and loads whole scans; it replaced the squares with eye-dome lighting planned here. COPC streaming is not built yet.
+Decision: `scan-convert` fits a scan once and writes a tree of disks into one `.dtscan` file, and the viewer reads the parts of that file which the camera needs, on both targets, through the disk passes of D45. The first plan was to stream COPC and fit its nodes in the viewer.
+
+- **Tree.** Leaves hold runs of up to 4,096 disks along a Z-order curve. Every 8 neighbours merge into one coarser chunk of at most 4,096 disks, one per filled cell of the finest grid that allows it, up to one root. A merged disk stands on a measured point, so a click names one from afar too. Children replace their parent, and the coarser levels add about 14% to the file.
+- **File.** The index is at the end; a chunk is 16 bytes a disk and 4 bytes for its point's number in the source. The viewer reads the head, the index and then chunks, neighbours in one request.
+- **Converter.** Up to 12M points are fitted in memory. A larger cloud is read twice: once for its box and density, once to sort the points into tiles on disk, which are fitted one after the other with the points around them.
+- **Choice.** Each frame the CPU walks from the roots to the chunks whose disks project to at most 1.5 pixels, or coarser ones when the view needs more than 2M disks. A parent is drawn until all its children in view have arrived, so detail appears without holes. Chunks live in a pool of 256 MB, and those unseen the longest make room.
+- **Particles.** A simulation loads the level with 10 points across a grid cell, whatever the camera sees.
 
 Alternatives:
 
+- COPC, as first planned: the viewer would decode LAZ and fit disks for each node while the camera moves, in the browser on one thread (D18). COPC files are LAZ files, so `scan-convert` reads them.
 - The compute rasterizer first on native, as the research note recommends: it runs on native only, and a second point renderer doubles the test matrix.
 
-Consequences: one point path to test on both targets. Octree nodes need disks, fitted when a node loads or stored beside the file. Reverse if gate G2 shows the quad path cannot hold a usable point budget.
+Consequences: one point path to test on both targets. Measured on an Apple M1 Pro with a simulated scan of 100M points: `scan-convert` takes 68 s and 4.7 GB of memory; a view inside the hall loads in 0.4 s, reads 7% of the file and draws 2M disks at 25 ms a frame (p95). The file is large: 23 bytes a point, 2.3 GB where the LAZ file has 0.2 GB. A web server must answer range requests; from one that does not, only files up to 512 MB load. Sources have at most 2^32 points. Reverse if gate G2 shows the quad path cannot hold a usable point budget.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
+
+```claim
+decision D8
+  at crates/dt-io/src/tree.rs "fn merge"
+  at crates/dt-io/src/convert.rs "fn fit_tiles"
+  at crates/dt-renderer/src/scan.rs "fn choose"
+  at crates/dt-viewer/src/stream.rs "async fn read_run"
+```
 
 ## D9. Splat passes written in-house
 
@@ -1100,7 +1116,7 @@ Context: a twin has to show laser scans next to the CAD model: they hide each ot
 Decision: `dt-io` fits each point with a flat Gaussian disk and `dt-renderer` draws the disks in two passes that need no order.
 
 - **Fit.** The 16 nearest neighbours of a point give a plane, a long axis and the local point spacing. The disk lies in that plane with a standard deviation of 0.6 spacings. Points whose spacing is over 4 times that of their neighbours are dropped, and no disk is over 8 times the median. A disk takes 16 bytes; a chunk holds 4,096 of them, coarse to fine, with the length of the prefix that fills each cell size.
-- **Draw.** The first pass writes depth and a disk id. The second moves the disks one radius toward the eye, tests them against that depth and adds weight * color and weight; a full-screen pass divides the two (Botsch et al. 2005). Per chunk the CPU picks the prefix whose cells project to at most 1.5 pixels; past 3M disks all chunks get coarser.
+- **Draw.** The first pass writes depth and a disk id. The second moves the disks one radius toward the eye, tests them against that depth and adds weight * color and weight; a full-screen pass divides the two (Botsch et al. 2005). Per chunk the CPU picks the prefix whose cells project to at most 1.5 pixels; past 2M disks all chunks get coarser (D8).
 - **Color.** Scan colors are photos of a lit room. The resolve pass inverts the exposure and the tone curve (D22), so that they show as captured. Intensity, height, class and a solid color are shaded by the disk normal instead.
 - **Document.** `scans` lists a file, a placement (`at`, `pivot`, `yaw`, `up`, `scale`), what colors it, a `visible` value or signal, and `obstacle`. The placement is computed in f64, as georeferenced scans lie millions of meters from their origin. The document only names files below the viewer's own scan folder; names that lead out of it are refused.
 - **Pick.** `dt.scan.click` carries the point's index and coordinates in the source file. The part click of the same press reports no part, so it clears the selection as empty space does.
@@ -1113,7 +1129,7 @@ Alternatives:
 - Mesh reconstruction: it closes openings that the scan left open and drops thin parts such as cables.
 - Automatic alignment with the CAD model: left for later; the placement in the document is set by hand.
 
-Consequences: on an Apple M1 Pro at 1600 x 900, 5.6M points in two scans add 1.9 ms to the median frame seen from outside and 4.7 ms from inside the room. The whole scan is in GPU memory at 16 bytes a point, and the viewer keeps a copy for picks; COPC streaming (D8) is for scans that do not fit. Scans cast no shadows and take no ambient occlusion. A surface that the scanner missed stays open. WebGL2 (D38) draws no scans, as the disks are read from storage buffers. The embedded viewer (`dt-web`) and the runtime's snapshots do not draw scans yet.
+Consequences: on an Apple M1 Pro at 1600 x 900, 5.6M points in two scans add 1.9 ms to the median frame seen from outside and 4.7 ms from inside the room. The viewer keeps a copy of the chunks in GPU memory for picks; D8 says which are loaded. Scans cast no shadows and take no ambient occlusion. A surface that the scanner missed stays open. WebGL2 (D38) draws no scans, as the disks are read from storage buffers. The embedded viewer loads them from the folder that its `assets` names; the runtime's snapshots do not draw scans yet.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
 
