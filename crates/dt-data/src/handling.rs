@@ -1,5 +1,5 @@
 //! How a document's `physics` entry carries and moves parts: `surface` speeds of belts and
-//! rollers, `holds` that join a dynamic body to a gripper while a signal is on (record D38), and
+//! rollers, `holds` that join a dynamic body to a gripper while a signal is on (record D47), and
 //! `slides` that drive one along an axis with a limited force (record D39). All are
 //! resolved against the bodies here and evaluated each step; the runtime hands the results to the
 //! solver (`dt_sim::rigid`).

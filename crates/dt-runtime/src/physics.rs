@@ -1,7 +1,7 @@
 //! Rigid-body simulation of the document's `physics` entry (record D35) on its own thread.
 //!
 //! The thread copies the hub's signals, evaluates the document's motions to pose kinematic
-//! bodies, its `forces` (record D37) on dynamic ones, its belts and `holds` (record D38) and its
+//! bodies, its `forces` (record D37) on dynamic ones, its belts and `holds` (record D47) and its
 //! `slides` (record D39), lets parts in at its `sources` and out at its `exits` (record D40),
 //! steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
 //! - publishes `dt.contact.begin` and `dt.contact.end` on the hub's event stream, and
@@ -12,7 +12,7 @@
 //!   `dt.shape.change`,
 //! - publishes `dt.flow.in` and `dt.flow.out` for parts that enter and leave, and writes the count
 //!   of each gate and exit (`physics/<part>/count`),
-//! - counts parts in the zones of `sensors`, runs the `stations` (record D41), which set signals
+//! - counts parts in the zones of `sensors`, runs the `stations` (record D48), which set signals
 //!   and move joints by steps, and publishes `dt.station.down` and `dt.station.up`,
 //! - runs the entry's rules on them, writing signals in the hub,
 //! - writes each moved dynamic body's pose (`physics/<part>/x` ... `/qw`, which viewers read
