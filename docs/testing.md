@@ -97,6 +97,17 @@ The agent endpoints (D43) are compared with a walk. `make find-check` starts the
 | --- | --- |
 | `make find-check` | `check-find` prints all checks ok, the time and the size of each call; `shots/find/overview.txt` is what an agent reads first |
 
+### Agent checks
+
+The agent SDK (D44) has unit tests for wake conditions, the run cycle, tools and the Claude adapter with a faked API (`make js-test`, part of `make test`). `make agent-check` runs agents against the runtime on its own port (`AGENT_API`, default 127.0.0.1:8326) with 20 000 parts, a simulated plant and no model. It passes when a motor over 80 degrees wakes the agent of its line once, within 3 s at a hold time of 1 s, and not the agent of the next line; the report names the motor and the cabinet in alarm; the marks stand at both and go when the motor cools; a motor without an alarm gets no cause; a click on the agent's shape and a question are answered; the agent wakes again after its connection was cut; a scripted model cannot read outside its scope and is told which field or shape is wrong; and the tools have the fields of the MCP tools.
+
+| Run | Passes when |
+| --- | --- |
+| `make agent-check` | all checks print ok; `shots/agent/agents.jsonl` is the log of the agents, `shots/agent/agent.json` the wake time |
+| `make agent-shots` | `shots/agent/machine.png` shows a yellow arrow at the motor of machine 2 and a red box around its cabinet |
+
+### Snapshot checks
+
 Snapshots (D34) are checked the same way. `make snapshot-check` starts the runtime with `--render` on its own port (`SNAPSHOT_API`, default 127.0.0.1:8322) with a `SNAPSHOT_PARTS` (default `VIEW_PARTS`) factory, runs `signal-gen` at 30 Hz, and runs `scripts/check-snapshot.ts`. Each subject shot is compared with the empty background from the same camera (`root: "hall", depth: 0, others: "hide"`), so the pixels that differ are the subject's. It passes when named views render at the asked size and are not blank; a fitted robot with the other parts hidden, from two directions, draws no pixel outside the reported subject rectangle, spans at least 60% of it on each axis, and fills at least 85% of the image on its longer axis within 3% of center; two shots from the same camera a second apart differ and carry a later epoch; highlight changes a static subject's pixels; fade leaves at most a quarter of the saturated pixels outside the line that `show` has; `x-dt-parts` equals the parts of the walk with the same root and depth; a camera looking straight down draws the line; a bound motor's hue is nearest the binding color the model API reports for it; and bad requests get their error codes.
 
 | Run | Passes when |

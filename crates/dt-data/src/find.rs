@@ -16,6 +16,8 @@ pub struct Query<'a> {
     pub family: Option<&'a str>,
     /// Only nodes below this one.
     pub under: Option<u32>,
+    /// Only this node and those below it. `under` wins when both are set, so it has to be in here.
+    pub scope: Option<u32>,
     /// Properties and the values they must have, compared as text without case.
     pub properties: Option<&'a Properties>,
     /// Only parts that a binding highlights or outlines now.
@@ -33,12 +35,17 @@ pub struct Query<'a> {
 pub struct SignalTest<'a> {
     /// A `*` glob over the whole path, or words that all occur in it ("temp").
     pub path: &'a str,
+    /// `path` is one whole path. As words, "motor/1/temp" would also find "motor/1/temp_limit".
+    pub exact: bool,
     pub above: Option<f64>,
     pub below: Option<f64>,
 }
 
 impl SignalTest<'_> {
     fn path_matches(&self, path: &str) -> bool {
+        if self.exact {
+            return self.path == path;
+        }
         if self.path.contains('*') {
             return glob(self.path, path);
         }
@@ -220,7 +227,7 @@ fn center_distance(a: &Aabb, b: &Aabb) -> f32 {
 /// Runs `q` over the graph. `live` must come from the graph's model and be stepped.
 pub fn find(g: &Graph, live: &Live, q: &Query) -> Found {
     let query: Vec<&str> = words(q.words).collect();
-    let below = q.under.map(|r| g.subgraph(&[r], None));
+    let below = q.under.or(q.scope).map(|r| g.subgraph(&[r], None));
     let nodes: &[u32] = below.as_ref().map_or(g.order(), |s| &s.nodes);
     let anchor = match q.near {
         Some(Near::Node(i)) => node_box(g, live, i),
@@ -485,6 +492,7 @@ mod tests {
         let test = |above, below| {
             Some(SignalTest {
                 path: "temp",
+                exact: false,
                 above,
                 below,
             })
@@ -524,6 +532,7 @@ mod tests {
         let path = Query {
             signal: Some(SignalTest {
                 path: "motor/*/alarm",
+                exact: false,
                 above: Some(0.0),
                 below: None,
             }),
@@ -560,5 +569,36 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(keys(&g, &find(&g, &live, &below)), ["part/300"]);
+    }
+
+    #[test]
+    fn a_whole_path_is_not_read_as_words() {
+        let test = |exact| SignalTest {
+            path: "motor/1/temp",
+            exact,
+            above: None,
+            below: None,
+        };
+        assert!(test(false).path_matches("motor/1/temp_limit"));
+        assert!(!test(true).path_matches("motor/1/temp_limit"));
+        assert!(test(true).path_matches("motor/1/temp"));
+    }
+
+    #[test]
+    fn a_scope_holds_its_own_node() {
+        let g = graph();
+        let live = live(&g);
+        let within = |under: Option<&str>, scope: &str| {
+            let q = Query {
+                under: under.and_then(|k| g.find(k)),
+                scope: g.find(scope),
+                limit: 9,
+                ..Default::default()
+            };
+            keys(&g, &find(&g, &live, &q))
+        };
+        assert_eq!(within(None, "part/300"), ["part/300"]);
+        assert_eq!(within(None, "line/2"), ["line/2", "part/300"]);
+        assert_eq!(within(Some("line/2"), "line/2"), ["part/300"]);
     }
 }

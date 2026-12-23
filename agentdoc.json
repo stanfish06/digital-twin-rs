@@ -56,6 +56,14 @@
     {
       "path": "examples/embed",
       "stack": "TypeScript, Vite, React, Playwright"
+    },
+    {
+      "path": "packages/agent",
+      "stack": "TypeScript, effect, xstate"
+    },
+    {
+      "path": "examples/agent",
+      "stack": "TypeScript, Node"
     }
   ]
 }

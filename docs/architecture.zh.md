@@ -359,6 +359,7 @@ flowchart LR
 | `dt.flow.in`、`dt.flow.out` | 来自运行时（D40）：`at`（入口或出口）、`body`、`count`、`sim_time`；离开事件另含 `stay`（s） |
 | `dt.station.down`、`dt.station.up` | 来自运行时（D48）：`station`、`failures`、`sim_time`；故障事件另含 `repair`（s） |
 | `dt.shape.change` | 来自运行时（D39）：`body`、`stage`（0 为零件自身形状）、`mesh`、`force`、`reason`（`yield`、`reset`）、`sim_time` |
+| `dt.agent.report` | 来自智能体（D44），来源为 `agent/<name>`：`agent`、`text` 以及唤醒原因 |
 
 ### API
 
@@ -409,6 +410,26 @@ sequenceDiagram
 ```
 
 智能体通过提问而非分页获取信息（D43）。`Hub::find` 和 `Hub::read` 在模型锁内基于当前图和实时值执行，HTTP 路由、MCP 工具和进程内代码共用它们。信号写入时，Hub 同时记录其趋势。
+
+### 智能体
+
+孪生的智能体（`packages/agent`，D44）是在运行时旁运行的进程。它以监视者身份监听数据流，由普通代码检查唤醒条件，仅在条件满足时调用模型或函数。`find` 和 `read` 携带其范围，由运行时执行。
+
+```mermaid
+sequenceDiagram
+  participant R as 运行时
+  participant A as 智能体
+  participant M as 模型或函数
+  R->>A: 样本、事件和点击（/v1/stream）
+  A->>A: 界限保持 30 s，汇集，预算
+  A->>M: 唤醒原因，最近 5 份报告
+  M->>A: twin_find、twin_read、twin_draw
+  A->>R: 带范围的 model:find 和 model:read，自己的图层
+  M-->>A: 报告
+  A->>R: 事件 dt.agent.report
+```
+
+### 快照
 
 外部程序通过 `POST /v1/snapshots` 获取图像（D34）。API 服务端按 D33 的遍历将主体解析为零件 ID 并加入截图队列。运行时渲染线程从 Hub 复制最新信号和文档，应用绑定与运动，为主体和其他零件设置样式，放置相机并执行离屏渲染。响应头提供相机参数、主体的像素矩形、代次及信号变更代次，以便调用方重复截图或比较两张图像。
 

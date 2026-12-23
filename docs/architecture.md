@@ -475,6 +475,7 @@ flowchart LR
 | `dt.flow.in`, `dt.flow.out` | From the runtime (D40): `at` (the gate or exit), `body`, `count`, `sim_time`; the way out adds `stay` (s) |
 | `dt.station.down`, `dt.station.up` | From the runtime (D48): `station`, `failures`, `sim_time`; a breakdown adds `repair` (s) |
 | `dt.shape.change` | From the runtime (D39): `body`, `stage` (0 is the part's own shape), `mesh`, `force`, `reason` (`yield`, `reset`), `sim_time` |
+| `dt.agent.report` | From an agent (D44), source `agent/<name>`: `agent`, `text`, and what woke it |
 
 ### API
 
@@ -541,6 +542,26 @@ sequenceDiagram
 ```
 
 Agents ask instead of paging (D43). `Hub::find` and `Hub::read` run on the current graph and live values under the model lock, and the HTTP routes, the MCP tools and code in the process share them. The hub records a trend of each signal as it is written.
+
+### Agents
+
+An agent of the twin (`packages/agent`, D44) is a process next to the runtime. It listens to the stream as a monitor, checks its wake conditions in plain code, and calls a model or a function only when one is met. `find` and `read` carry its scope, which the runtime applies.
+
+```mermaid
+sequenceDiagram
+  participant R as Runtime
+  participant A as Agent
+  participant M as Model or function
+  R->>A: samples, events and clicks (/v1/stream)
+  A->>A: limit held for 30 s, settle, budget
+  A->>M: what woke it, its last 5 reports
+  M->>A: twin_find, twin_read, twin_draw
+  A->>R: model:find and model:read with scope, its layer
+  M-->>A: report
+  A->>R: event dt.agent.report
+```
+
+### Snapshots
 
 External programs take images through `POST /v1/snapshots` (D34). The API server resolves the subject to part ids with the walk of D33 and queues the shot; the runtime's render thread copies the latest signals and document from the hub, applies bindings and motions, styles the subject and the other parts, places the camera and renders offscreen. The response headers name the camera, the subject's pixel rectangle, the generation and the signal epoch, so a caller can repeat a shot or compare two.
 

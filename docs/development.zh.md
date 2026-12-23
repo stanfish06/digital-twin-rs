@@ -296,6 +296,40 @@ make find-check                                                              # �
 
 技能位于 `crates/dt-api/skills/twin-use`，编译进运行时。
 
+### 孪生的智能体
+
+`packages/agent` 是用于构建在运行时旁自主运行的智能体的 SDK（D44）。智能体在条件满足时唤醒，查看孪生中属于它的部分，在自己的图层中绘制并给出报告：
+
+```ts
+import { click, defineAgent, signal, start } from "@digital-twin-rs/agent";
+import { claude } from "@digital-twin-rs/agent/claude";
+
+const agent = defineAgent({
+  name: "line-0-supervisor",
+  scope: "line/0",
+  mode: "guide",
+  wake: [signal("line/motor/*/temp").above(80).for("30s").rearm(70), click()],
+  model: claude(),
+  instructions: "Find out why a motor is hot, mark the cause and report it.",
+});
+const running = await start(agent, {
+  url: "http://127.0.0.1:8320",
+  onReport: ({ text }) => console.log(text),
+});
+await running.ask("Which motors are hot?");
+```
+
+以 `run: async ({ twin, wakes }) => "report"` 代替 `model` 和 `instructions` 时，智能体为普通代码。`examples/agent` 包含 0 号产线监督智能体的两种版本：
+
+```sh
+make agent-demo            # 查看器；2 号机器在 5 s 后故障，此后每 90 s 另一台故障
+make agent-demo CLAUDE=1   # 由 Claude 执行，每次唤醒、点击和提问都产生费用
+make agent-shots           # 首次故障的图像，shots/agent/machine.png
+make agent-check           # 脚本化检查，不调用模型
+```
+
+在查看器中点击标记，或在终端输入问题并按 Enter；回答显示在终端中。
+
 ## Web 嵌入
 
 `packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。
