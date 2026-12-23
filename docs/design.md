@@ -47,6 +47,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 | D39 | Presses as driven slides, and parts that yield to a mesh per stage | Deforming the mesh from the contact |
+| D40 | Crates enter from a pool and leave by zones | Creating and deleting parts |
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
@@ -1113,6 +1114,41 @@ decision D39
   at crates/dt-sim/src/rigid.rs "pub fn squeeze("
   at crates/dt-runtime/src/physics.rs "fn crush("
   at crates/dt-viewer/src/twin.rs "fn reshape(&mut self)"
+```
+
+## D40. Crates enter from a pool and leave by zones
+
+Context: a throughput study needs crates that keep coming. The part list is fixed: ids, uploads and bindings refer to it (D12, D33), and so do the bodies built from it (D35).
+
+Decision: the `physics` entry says how parts enter and leave, and the runtime does it.
+
+- **Sources.** A `sources` entry takes a pool of dynamic bodies (`take`) out of the world. Out, a body waits at its rest pose, where viewers draw it, and touches nothing. Each part `by` picks is a gate: every `every` seconds, and once there is room, the part that has been out longest goes in at `at`, at rest.
+- **Exits.** An `exits` entry takes a pool part out once its center of mass is in `zone` and nothing holds it.
+- **Intervals.** `every` is a number, a signal, or a draw (`exponential`, or `lognormal` with `cv`) around a `mean`. Each gate draws from its own stream, seeded by `seed` and the entry's id, so a change elsewhere in the document leaves its draws alone.
+- **Readings.** `dt.flow.in` and `dt.flow.out` carry the crate, the count and, on the way out, the `stay` in seconds. `physics/{part}/count` counts at each gate and exit. All times are simulation time, so the same document and signals give the same run at any speed.
+- **Starting values.** `defaults` are signals the runtime writes when it builds the world, unless they have a value.
+- **Groups.** `select` takes a `group`: a glob on the keys of the source's groups a part is in. The stock's crates have the mesh of those in the racks; only their group tells them apart.
+
+Alternatives:
+
+- Creating and deleting parts: every upload, id and graph would have to change while running, and two runs would name their crates differently.
+- Moving a crate back to the start when it leaves: it couples output to input, so a slow end would starve the start.
+- Counting in a controller script over the API: its clock is not the simulation's, and a run without a server would have no counts.
+
+Consequences: the pool limits how many crates are on the line; an empty pool delays a gate until a crate comes back. A blocked gate starts its next interval when its crate goes in, so it does not catch up. An impulse on a part that is out answers 409 `BODY_OUT`. A reset or a new document takes every pool part out, sets the counts to 0 and starts the draws again. Rollers carry a crate at 99.7% of the belt's speed up to 0.5 m/s and at 85% at 1 m/s, where its front edge hits each roller. The generated factory's `--stock N` adds the crates and both hoods to line 0.
+
+```claim
+fun flow_owner() -> process
+decision D40
+  infer flow_owner(runtime)
+  infer flow_parts(fixed_pool)
+  infer flow_clock(simulation_time)
+  require flow_owner(?p) => physics_owner(?p)
+  at crates/dt-data/src/flow.rs "pub struct SourceSpec"
+  at crates/dt-data/src/chance.rs "pub enum TimeSpec"
+  at crates/dt-data/src/groups.rs "pub struct GroupKeys"
+  at crates/dt-sim/src/rigid.rs "pub fn take_out("
+  at crates/dt-runtime/src/physics.rs "fn pass("
 ```
 
 ## D41. Live layers: shapes that a program sends, drawn as splats

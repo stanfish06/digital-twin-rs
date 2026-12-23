@@ -360,11 +360,11 @@ impl Slides {
     }
 }
 
-fn read(v: &mut Value, t: f64, dt: f64, store: &Store) -> Option<f32> {
+pub(crate) fn read(v: &mut Value, t: f64, dt: f64, store: &Store) -> Option<f32> {
     v.eval(t, dt, 0.0, store).map(|a| a as f32).filter(|a| a.is_finite())
 }
 
-fn sorted(ids: impl Iterator<Item = SignalId>) -> Vec<SignalId> {
+pub(crate) fn sorted(ids: impl Iterator<Item = SignalId>) -> Vec<SignalId> {
     let mut ids: Vec<SignalId> = ids.collect();
     ids.sort_unstable();
     ids.dedup();
@@ -383,6 +383,7 @@ mod tests {
             mesh: family,
             n,
             parent,
+            groups: &[],
         };
         vec![
             p(10, "robotbase", 3, None),

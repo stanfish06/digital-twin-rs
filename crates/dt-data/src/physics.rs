@@ -3,12 +3,14 @@
 //! bodies (`dt_sim::rigid`); this module only checks and resolves the entry against the parts, so
 //! it builds without the simulation crate.
 
+use crate::flow::{ExitSpec, SourceSpec};
 use crate::force::ForceSpec;
 use crate::handling::{HoldSpec, SlideSpec};
 use crate::motion::{Drive, MotionPart, MotionSelect, MotionSpec, StepSpec};
 use crate::shape::YieldSpec;
 use crate::ui::{Action, Rule};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Path template of a dynamic body's pose signals (`<path>/x` ... `<path>/qw`, the fields of a
 /// motion `pose` step), written by the runtime and read by viewers.
@@ -48,6 +50,19 @@ pub struct PhysicsSpec {
     /// Dynamic bodies that change their shape under force (record D39).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub yields: Vec<YieldSpec>,
+    /// Gates that put dynamic bodies from a pool into the line (record D40).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceSpec>,
+    /// Zones where they leave it (record D40).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exits: Vec<ExitSpec>,
+    /// Signals the runtime writes when it builds the world, unless they have a value: how the line
+    /// runs before anybody sets it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, f64>,
+    /// Starts the random times. The same document and signals give the same run.
+    #[serde(default)]
+    pub seed: u64,
     /// Rules the runtime runs on its events, once for each body of the event
     /// that the rule's `select` picks, with that body as the template subject. Only `set` and
     /// `toggle`, which write the runtime's signals.
@@ -310,6 +325,7 @@ mod tests {
             mesh,
             n: 0,
             parent,
+            groups: &[],
         };
         vec![
             p(10, "robotbase", "robotbase_300", None),

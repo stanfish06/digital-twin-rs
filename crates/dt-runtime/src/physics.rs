@@ -2,13 +2,16 @@
 //!
 //! The thread copies the hub's signals, evaluates the document's motions to pose kinematic
 //! bodies, its `forces` (record D37) on dynamic ones, its belts and `holds` (record D47) and its
-//! `slides` (record D39), steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
+//! `slides` (record D39), lets parts in at its `sources` and out at its `exits` (record D40),
+//! steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
 //! - publishes `dt.contact.begin` and `dt.contact.end` on the hub's event stream, and
 //!   `dt.force.over` and `dt.force.clear` for bodies with a `force_limit`,
 //! - publishes `dt.hold.begin` and `dt.hold.end` and writes the force each hold carries,
 //! - gives a body of the entry's `yields` (record D39) its next shape when it is squeezed with more
 //!   than the stage takes, writes the stage (`physics/<part>/shape`) and publishes
 //!   `dt.shape.change`,
+//! - publishes `dt.flow.in` and `dt.flow.out` for parts that enter and leave, and writes the count
+//!   of each gate and exit (`physics/<part>/count`),
 //! - runs the entry's rules on them, writing signals in the hub,
 //! - writes each moved dynamic body's pose (`physics/<part>/x` ... `/qw`, which viewers read
 //!   through a motion `pose` step), each body's count of touching bodies
@@ -27,7 +30,7 @@ use dt_api::physics::{
 };
 use dt_api::server::Hub;
 use dt_data::{
-    Action, BodyKind, CONTACTS_SIGNAL, Catalog, Document, EndNow, Event, FORCE_SIGNAL, ForceNow, Forces, Frame,
+    Action, BodyKind, CONTACTS_SIGNAL, Catalog, Document, EndNow, Event, FORCE_SIGNAL, Flow, ForceNow, Forces, Frame,
     HoldNow, Holds, KindSpec, Model, MotionPart, Motions, Node, POSE_FIELDS, PanelSpec, PhysicsSpec, Rule,
     SHAPE_SIGNAL, Sample, SignalId, Slides, Store, Subject, Surfaces, Yields, expand,
 };
@@ -105,6 +108,28 @@ struct Yielding {
     over: f32,
 }
 
+/// Where the parts of the entry's `sources` are, between steps.
+#[derive(Default)]
+struct Line {
+    flow: Flow,
+    /// Pool bodies that are out, the longest first.
+    waiting: VecDeque<BodyId>,
+    /// Pool bodies that are in, and since when (simulation time).
+    inside: BTreeMap<BodyId, f64>,
+    /// Parts each gate, then each exit, let through, and the count last written.
+    counts: Vec<(u64, f64)>,
+}
+
+/// A pool body that went through a gate or an exit.
+struct Passed {
+    body: BodyId,
+    /// Part of the gate or exit, and how many it has let through with this one.
+    at: usize,
+    count: u64,
+    /// For an exit, the seconds the body was in.
+    stay: Option<f64>,
+}
+
 /// A world built from one physics entry.
 struct Running {
     spec: PhysicsSpec,
@@ -124,7 +149,8 @@ struct Running {
     yielding: Vec<Yielding>,
     /// Axis each yielding body is pressed together in.
     squeezed: BTreeMap<BodyId, Vec3>,
-    /// Paths of the signals the forces, surfaces, holds and slides read, which viewer buttons may set.
+    line: Line,
+    /// Paths of the signals the entry's amounts read, which viewer buttons may set.
     inputs: HashSet<String>,
     /// Bodies with a `force_limit`: the limit in N and whether the force is over it.
     limits: Vec<(BodyId, f32, bool)>,
@@ -272,6 +298,13 @@ impl Sim {
                 for p in &r.problems {
                     log::warn!("physics: {p}");
                 }
+                let defaults: Vec<WriteSample> = (r.spec.defaults.iter())
+                    .filter(|(path, _)| self.hub.value(path).is_none())
+                    .map(|(path, v)| sample(path.clone(), *v))
+                    .collect();
+                if !defaults.is_empty() {
+                    self.hub.write(&defaults);
+                }
                 self.running = Some(r);
             }
             Err(e) => {
@@ -287,8 +320,8 @@ impl Sim {
         self.epoch = 0;
     }
 
-    /// Puts what `old` wrote in the hub back to the start: no contacts, forces or
-    /// loads on holds, dynamic bodies at rest in their own shape.
+    /// Puts what `old` wrote in the hub back to the start: no contacts, forces, loads on holds or
+    /// counts, dynamic bodies at rest in their own shape.
     /// The next world starts there and writes only changes, and may leave some of the bodies out.
     fn withdraw(&self, old: &Running) {
         let mut writes = Vec::new();
@@ -314,6 +347,11 @@ impl Sim {
             let part = old.bodies[y.body.0 as usize].0;
             writes.push(sample(part_path(SHAPE_SIGNAL, &self.parts[part]), 0.0));
         }
+        for (count, path) in old.line.counts.iter().zip(old.line.flow.counts()) {
+            if count.1 > 0.0 {
+                writes.push(sample(path.to_owned(), 0.0));
+            }
+        }
         if !writes.is_empty() {
             self.hub.write(&writes);
         }
@@ -328,6 +366,7 @@ impl Sim {
                 mesh: m.mesh_name(i),
                 n: m.ordinal(i),
                 parent: m.mount(i),
+                groups: m.groups_of(i),
             })
             .collect();
         // The document's own motions: dynamic bodies' pose motions are this thread's output.
@@ -342,10 +381,19 @@ impl Sim {
         let holds = Holds::resolve(&spec.holds, &parts, &resolved, &mut self.catalog)?;
         let slides = Slides::resolve(&spec.slides, &parts, &resolved, &mut self.catalog)?;
         let yields = Yields::resolve(&spec.yields, &parts, |name| m.find_mesh(name))?;
+        let flow = Flow::resolve(
+            &spec.sources,
+            &spec.exits,
+            &parts,
+            &resolved,
+            &mut self.catalog,
+            spec.seed,
+        )?;
         let inputs = (forces.signals().into_iter())
             .chain(surfaces.signals())
             .chain(holds.signals())
             .chain(slides.signals())
+            .chain(flow.signals())
             .filter_map(|id| self.catalog.path(id).map(str::to_owned))
             .collect();
         let mut problems: Vec<String> = resolved
@@ -371,6 +419,11 @@ impl Sim {
                     .map(|id| format!("slide entry {id:?} selects no part")),
             )
             .chain(yields.problems.iter().cloned())
+            .chain(
+                flow.empty
+                    .iter()
+                    .map(|id| format!("source or exit entry {id:?} selects no part")),
+            )
             .collect();
         let mut world = RigidWorld::new(RigidConfig {
             gravity: Vec3::from(spec.gravity),
@@ -423,6 +476,22 @@ impl Sim {
         for (body, axis, range) in slides.axes() {
             world.slide(BodyId(body as u32), axis.into(), range);
         }
+        let waiting: VecDeque<BodyId> = flow.pooled().into_iter().map(|b| BodyId(b as u32)).collect();
+        for &b in &waiting {
+            if !world.take_out(b) {
+                let id = m.part_id(bodies[b.0 as usize].0);
+                return Err(format!("physics sources: part {id} slides, so it cannot come and go"));
+            }
+        }
+        let line = Line {
+            // A count nobody wrote yet is written as 0.
+            counts: (flow.counts())
+                .map(|path| (0, self.hub.value(path).unwrap_or(-1.0)))
+                .collect(),
+            flow,
+            waiting,
+            inside: BTreeMap::new(),
+        };
         let mut yielding = Vec::new();
         for &(part, entry) in yields.items() {
             let body = (body_of.get(&part).copied()).filter(|&b| world.kind(b) == rigid::BodyKind::Dynamic);
@@ -473,6 +542,7 @@ impl Sim {
             yields,
             yielding,
             squeezed,
+            line,
             inputs,
             limits,
             counts: vec![0; n],
@@ -514,10 +584,13 @@ impl Sim {
         match c {
             Command::Impulse(i) => {
                 let id = body(i.part_id)?;
-                r.world
-                    .apply_impulse(id, Vec3::from(i.impulse), i.point.map(Vec3::from));
+                let point = i.point.map(Vec3::from);
+                if !r.world.apply_impulse(id, Vec3::from(i.impulse), point) {
+                    return Err(CommandError::Out(i.part_id));
+                }
             }
             Command::Reset(Reset { part_ids }) => {
+                let all = part_ids.is_none();
                 let ids: Vec<BodyId> = match part_ids {
                     Some(list) => list.into_iter().map(body).collect::<Result<_, _>>()?,
                     None => (0..r.bodies.len() as u32)
@@ -526,13 +599,14 @@ impl Sim {
                         .collect(),
                 };
                 for &id in &ids {
-                    r.world.reset(id);
+                    restore(r, id);
                 }
-                for y in r.yielding.iter_mut().filter(|y| ids.contains(&y.body)) {
-                    if y.stage > 0 {
-                        r.world.set_shape(y.body, y.shapes[0]);
-                    }
-                    (y.stage, y.load, y.over) = (0, 0.0, 0.0);
+                if all {
+                    // The line starts over, with the pool in the order it had.
+                    let l = &mut r.line;
+                    l.waiting = l.flow.pooled().into_iter().map(|b| BodyId(b as u32)).collect();
+                    l.flow.restart(r.scheduler.sim_time());
+                    l.counts.iter_mut().for_each(|c| c.0 = 0);
                 }
             }
         }
@@ -621,6 +695,27 @@ impl Sim {
                 .into_iter()
                 .map(|(_, b, f)| (BodyId(b as u32), force(&r.world, BodyId(b as u32), f)))
                 .collect();
+            for p in pass(r, t, dt as f64, &self.store) {
+                let at = &self.parts[p.at];
+                let mut data = serde_json::json!({
+                    "at": { "part_id": at.part_id, "name": at.name, "family": at.family, "n": at.n },
+                    "body": body_ref(&self.parts, r, p.body),
+                    "count": p.count,
+                    "sim_time": r.world.time(),
+                });
+                let kind = match p.stay {
+                    None => "dt.flow.in",
+                    Some(stay) => {
+                        data["stay"] = stay.into();
+                        "dt.flow.out"
+                    }
+                };
+                let event = Event::now(SOURCE, self.seq, kind, data);
+                self.seq += 1;
+                let parts = [r.bodies[p.body.0 as usize].0, p.at];
+                run_rules(&r.spec.rules, &event, &parts, &self.parts, &self.hub, &mut writes);
+                self.hub.publish(event);
+            }
             for (b, v) in r.surfaces.evaluate(t, dt as f64, &self.store) {
                 r.world.set_surface(BodyId(b as u32), v.into());
             }
@@ -762,6 +857,12 @@ impl Sim {
                 writes.push(sample(r.holds.load(h).to_owned(), g.load as f64));
             }
         }
+        for ((now, was), path) in r.line.counts.iter_mut().zip(r.line.flow.counts()) {
+            if *now as f64 != *was {
+                *was = *now as f64;
+                writes.push(sample(path.to_owned(), *was));
+            }
+        }
         for (b, (c, w)) in r.counts.iter().zip(r.written.iter_mut()).enumerate() {
             if c != w {
                 *w = *c;
@@ -855,6 +956,74 @@ impl Sim {
 /// body any more.
 fn force_changed(now: f32, was: f32) -> bool {
     (now - was).abs() > FORCE_EPS.max(FORCE_REL * was.abs()) || (now == 0.0 && was != 0.0)
+}
+
+/// Puts a body back at rest in its own shape; a pool body goes out of the line.
+fn restore(r: &mut Running, id: BodyId) {
+    for y in r.yielding.iter_mut().filter(|y| y.body == id) {
+        if y.stage > 0 {
+            r.world.set_shape(id, y.shapes[0]);
+        }
+        (y.stage, y.load, y.over) = (0, 0.0, 0.0);
+    }
+    if r.line.inside.remove(&id).is_some() {
+        r.world.take_out(id);
+        r.line.waiting.push_back(id);
+    } else {
+        r.world.reset(id);
+    }
+}
+
+/// Takes out what is in an exit's zone, then puts a body in at each gate that is due and has room.
+fn pass(r: &mut Running, t: f64, dt: f64, store: &Store) -> Vec<Passed> {
+    let mut out = Vec::new();
+    let held: HashSet<BodyId> = r.world.held().map(|h| h.body).collect();
+    for e in 0..r.line.flow.exits() {
+        let at = r.line.flow.exit_part(e);
+        let to_exit = r.poses[at].inverse();
+        let zone = r.line.flow.exit_spec(e).zone;
+        let there: Vec<BodyId> = (r.line.inside.keys().copied())
+            .filter(|b| !held.contains(b))
+            .filter(|&b| zone.holds(to_exit.transform_point3(r.world.center_of_mass(b)).to_array()))
+            .collect();
+        for body in there {
+            let stay = r.world.time() - r.line.inside[&body];
+            restore(r, body);
+            let count = r.line.flow.gates() + e;
+            r.line.counts[count].0 += 1;
+            out.push(Passed {
+                body,
+                at,
+                count: r.line.counts[count].0,
+                stay: Some(stay),
+            });
+        }
+    }
+    for g in r.line.flow.due(t, dt, store) {
+        let at = r.line.flow.gate_part(g);
+        let spec = r.line.flow.gate_spec(g);
+        let pose = r.poses[at] * Affine3A::from_translation(spec.at.into());
+        let pool = r.line.flow.pool(g);
+        let Some(k) = (r.line.waiting.iter()).position(|b| pool.contains(&(b.0 as usize))) else {
+            continue;
+        };
+        let body = r.line.waiting[k];
+        if !r.world.room(body, &pose, spec.gap) {
+            continue;
+        }
+        r.line.waiting.remove(k);
+        r.world.put_in(body, &pose);
+        r.line.inside.insert(body, r.world.time());
+        r.line.flow.passed(g, t, dt);
+        r.line.counts[g].0 += 1;
+        out.push(Passed {
+            body,
+            at,
+            count: r.line.counts[g].0,
+            stay: None,
+        });
+    }
+    out
 }
 
 /// A body a holder took or, with the reason and the force it carried, let go.
@@ -1154,9 +1323,21 @@ mod tests {
     }
 
     fn setup_with(cell: bool) -> (Sim, Hub) {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("documents/physics.json");
+        load("physics.json", |p| p.cell = cell)
+    }
+
+    /// A 20 000-part factory with a document of `documents/`.
+    fn load(document: &str, change: impl FnOnce(&mut dt_scenegen::FactoryParams)) -> (Sim, Hub) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("documents")
+            .join(document);
         let doc: Document = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let scene = crate::factory::scene(20000, 1, 8, cell);
+        let mut params = dt_scenegen::FactoryParams {
+            parts: 20_000,
+            ..Default::default()
+        };
+        change(&mut params);
+        let scene = dt_scenegen::factory(&params);
         let model = Model::new(crate::factory::model(scene)).unwrap();
         let hub = Hub::with_model(doc, model).unwrap();
         let (p, link) = dt_api::physics::link();
@@ -1996,5 +2177,109 @@ mod tests {
             sim.command(Command::Reset(Reset { part_ids: None })).unwrap();
             run(&mut sim, 4.0);
         }
+    }
+
+    /// (seconds, "in" or "out", part, count, stay) of the crates that went through the hoods.
+    type Trips = Vec<(f64, String, u64, u64, Option<f64>)>;
+
+    /// Runs `seconds` and collects the flow events. The rollers' contact events would overrun a
+    /// reader that waits longer.
+    fn trips(sim: &mut Sim, rx: &mut tokio::sync::broadcast::Receiver<Event>, seconds: usize) -> Trips {
+        let mut out = Trips::new();
+        for _ in 0..seconds * 4 {
+            run(sim, 0.25);
+            for e in events(rx) {
+                let Some(way) = e.kind.strip_prefix("dt.flow.") else {
+                    continue;
+                };
+                let d = &e.data;
+                assert_eq!(d["at"]["family"], format!("{way}feed"));
+                out.push((
+                    d["sim_time"].as_f64().unwrap(),
+                    way.to_owned(),
+                    d["body"]["part_id"].as_u64().unwrap(),
+                    d["count"].as_u64().unwrap(),
+                    d["stay"].as_f64(),
+                ));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn crates_enter_the_line_at_their_interval_leave_at_its_end_and_enter_again() {
+        let line = || {
+            let (sim, hub) = load("line.json", |p| p.stock = 6);
+            hub.write(&[sample("belt/speed".into(), 0.4), sample("infeed/every".into(), 10.0)]);
+            let rx = hub.subscribe_events();
+            (sim, hub, rx)
+        };
+        let (mut sim, hub, mut rx) = line();
+        let model = hub.model().unwrap();
+        let of = |sim: &Sim, family: &str| -> Vec<usize> {
+            (0..sim.parts.len())
+                .filter(|&i| sim.parts[i].family == family && sim.parts[i].name.starts_with("Line 0 "))
+                .collect()
+        };
+        let stock: Vec<usize> = (of(&sim, "crate").into_iter())
+            .filter(|&i| sim.parts[i].name.contains("stock"))
+            .collect();
+        let (infeed, outfeed) = (of(&sim, "infeed")[0], of(&sim, "outfeed")[0]);
+        let count = |part: usize| hub.value(&format!("physics/{}/count", model.part_id(part)));
+        assert_eq!(sim.running.as_ref().unwrap().problems, [""; 0]);
+        assert_eq!(hub.value("infeed/on"), Some(1.0), "a default nobody had set");
+        assert_eq!(hub.value("belt/speed"), Some(0.4), "a value that was set stays");
+
+        // One every 10 s until the stock is empty.
+        let mut seen = trips(&mut sim, &mut rx, 70);
+        let times: Vec<f64> = seen.iter().map(|t| t.0).collect();
+        assert_eq!(times.len(), 6, "{seen:?}");
+        for (k, t) in times.iter().enumerate() {
+            assert!((t - 10.0 * k as f64).abs() < 0.03, "{times:?}");
+        }
+        assert_eq!((count(infeed), count(outfeed)), (Some(6.0), Some(0.0)));
+        let x = |i: usize| hub.value(&format!("physics/{}/x", model.part_id(i))).unwrap();
+        for w in stock.windows(2) {
+            assert!((x(w[0]) - x(w[1]) - 4.0).abs() < 0.05, "{} and {}", x(w[0]), x(w[1]));
+        }
+
+        // Each leaves in the outfeed after its way there, and goes in again.
+        seen.extend(trips(&mut sim, &mut rx, 90));
+        let out: Vec<_> = seen.iter().filter(|t| t.1 == "out").collect();
+        let way = (model.rest()[outfeed].translation - model.rest()[infeed].translation).x as f64;
+        assert!(out.len() >= 6, "{seen:?}");
+        for t in &out {
+            let stay = t.4.unwrap();
+            assert!((stay * 0.4 / way - 1.0).abs() < 0.01, "{stay} s for {way} m at 0.4 m/s");
+        }
+        for way in ["in", "out"] {
+            let counts: Vec<u64> = seen.iter().filter(|t| t.1 == way).map(|t| t.3).collect();
+            assert_eq!(counts, (1..=counts.len() as u64).collect::<Vec<_>>());
+        }
+        let first = model.part_id(stock[0]);
+        assert_eq!(seen.iter().filter(|t| t.1 == "in" && t.2 == first).count(), 2);
+        let inside = sim.running.as_ref().unwrap().line.inside.len() as f64;
+        assert_eq!(count(infeed).unwrap() - count(outfeed).unwrap(), inside);
+
+        // The same document and signals give the same run.
+        let (mut sim2, _hub2, mut rx2) = line();
+        assert_eq!(trips(&mut sim2, &mut rx2, 160), seen);
+
+        // A closed gate lets nothing in; a reset empties the line and its counts.
+        hub.write(&[sample("infeed/on".into(), 0.0)]);
+        sim.command(Command::Reset(Reset { part_ids: None })).unwrap();
+        assert_eq!(trips(&mut sim, &mut rx, 7), []);
+        assert_eq!((count(infeed), count(outfeed)), (Some(0.0), Some(0.0)));
+        for &i in &stock {
+            assert!((x(i) - model.rest()[i].translation.x as f64).abs() < 1e-3);
+        }
+        let push = Command::Impulse(Impulse {
+            part_id: first,
+            impulse: [0.0, 10.0, 0.0],
+            point: None,
+        });
+        assert_eq!(sim.command(push), Err(CommandError::Out(first)));
+        hub.write(&[sample("infeed/on".into(), 1.0)]);
+        assert_eq!(trips(&mut sim, &mut rx, 1).len(), 1);
     }
 }

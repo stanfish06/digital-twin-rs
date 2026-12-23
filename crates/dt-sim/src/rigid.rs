@@ -27,6 +27,9 @@
 //! `slide` guides a dynamic body along one axis and `drive` moves it there with at most a given
 //! force, as a press ram or a lift. `squeeze` reads how hard a body is pressed between others and
 //! `set_shape` gives it another shape in place (record D39).
+//!
+//! `take_out` puts a dynamic body back at rest where it touches nothing and costs nothing, and
+//! `put_in` brings it in at a pose; `room` says whether it fits there (record D40).
 
 use glam::{Affine3A, Quat, Vec3};
 use rapier3d::dynamics::SpringCoefficients;
@@ -202,6 +205,8 @@ struct Body {
     kind: BodyKind,
     rest: Pose,
     ignore: (u64, u64),
+    /// Taken out: at its rest pose, seen by no other body.
+    out: bool,
     /// Pose last returned by `moved`.
     reported: Pose,
 }
@@ -320,6 +325,8 @@ pub struct RigidWorld {
     holds: BTreeMap<u32, Hold>,
     /// By sliding body.
     slides: BTreeMap<u32, Slide>,
+    /// Contacts that ended because a body was taken out, for the next step's events.
+    ended: Vec<ContactEvent>,
     steps: u64,
 }
 
@@ -386,6 +393,7 @@ impl RigidWorld {
             applied: BTreeMap::new(),
             holds: BTreeMap::new(),
             slides: BTreeMap::new(),
+            ended: Vec::new(),
             steps: 0,
         }
     }
@@ -450,6 +458,7 @@ impl RigidWorld {
             kind: d.kind,
             rest: pose,
             ignore: d.ignore,
+            out: false,
             reported: pose,
         });
         id
@@ -471,6 +480,11 @@ impl RigidWorld {
 
     pub fn kind(&self, id: BodyId) -> BodyKind {
         self.bodies[id.0 as usize].kind
+    }
+
+    /// Whether forces move it: dynamic and not taken out.
+    fn moves(&self, id: BodyId) -> bool {
+        self.kind(id) == BodyKind::Dynamic && !self.is_out(id)
     }
 
     /// Ignore bit sets the body was added with.
@@ -496,8 +510,9 @@ impl RigidWorld {
         }
     }
 
+    /// Whether nothing moves it now. One taken out always sleeps.
     pub fn is_sleeping(&self, id: BodyId) -> bool {
-        self.world.bodies[self.bodies[id.0 as usize].handle].is_sleeping()
+        self.is_out(id) || self.world.bodies[self.bodies[id.0 as usize].handle].is_sleeping()
     }
 
     /// Where a kinematic body is at the end of the next step. Ignored for other kinds.
@@ -525,13 +540,12 @@ impl RigidWorld {
     }
 
     /// Adds `impulse` (N s) to a dynamic body at world `point`, or at its center of mass.
-    /// Returns false for other kinds.
+    /// Returns false for other kinds and for one taken out.
     pub fn apply_impulse(&mut self, id: BodyId, impulse: Vec3, point: Option<Vec3>) -> bool {
-        let b = &self.bodies[id.0 as usize];
-        if b.kind != BodyKind::Dynamic {
+        if !self.moves(id) {
             return false;
         }
-        let rb = &mut self.world.bodies[b.handle];
+        let rb = &mut self.world.bodies[self.bodies[id.0 as usize].handle];
         match point {
             Some(p) => rb.apply_impulse_at_point(vector(impulse), vector(p), true),
             None => rb.apply_impulse(vector(impulse), true),
@@ -563,7 +577,7 @@ impl RigidWorld {
 
     /// Wakes a dynamic body, or restarts the time after which it may sleep.
     fn wake(&mut self, id: BodyId) {
-        if self.kind(id) != BodyKind::Dynamic {
+        if !self.moves(id) {
             return;
         }
         let rb = &mut self.world.bodies[self.bodies[id.0 as usize].handle];
@@ -587,8 +601,11 @@ impl RigidWorld {
     }
 
     /// Distance between the surfaces of two bodies in meters, 0 when they overlap; None beyond
-    /// `most`.
+    /// `most` or when one is taken out.
     pub fn distance(&self, a: BodyId, b: BodyId, most: f32) -> Option<f32> {
+        if self.is_out(a) || self.is_out(b) {
+            return None;
+        }
         let collider = |id| self.world.colliders.get(*self.body(id).colliders().first()?);
         let (a, b) = (collider(a)?, collider(b)?);
         if !a.compute_aabb().loosened(most).intersects(&b.compute_aabb()) {
@@ -600,9 +617,9 @@ impl RigidWorld {
     }
 
     /// Joins the dynamic body `id` to `by` as the two are now. They no longer collide with each
-    /// other. Returns false when `id` is not dynamic, already held, or `by` itself.
+    /// other. Returns false when `id` is not dynamic, taken out, already held, or `by` itself.
     pub fn hold(&mut self, by: BodyId, id: BodyId) -> bool {
-        if self.kind(id) != BodyKind::Dynamic || by == id || self.holds.contains_key(&id.0) {
+        if !self.moves(id) || by == id || self.holds.contains_key(&id.0) {
             return false;
         }
         // Anchored at the center of mass, so weight alone gives no torque there.
@@ -819,7 +836,9 @@ impl RigidWorld {
         }
         let mut out = Vec::with_capacity(forces.len());
         for &(id, force) in forces {
-            if self.kind(id) != BodyKind::Dynamic {
+            // A spring to a body that is out is unhooked.
+            let loose = matches!(force, Force::Spring { to: Anchor::Body(o, _), .. } if self.is_out(o));
+            if !self.moves(id) || loose {
                 out.push(Vec3::ZERO);
                 continue;
             }
@@ -967,11 +986,12 @@ impl RigidWorld {
         out
     }
 
-    /// Puts a dynamic body back at the pose it was added with, at rest and held by nothing.
+    /// Puts a dynamic body back at the pose it was added with, at rest and held by nothing. One taken
+    /// out is there already and stays out.
     pub fn reset(&mut self, id: BodyId) -> bool {
         self.release(id);
         let b = &self.bodies[id.0 as usize];
-        if b.kind != BodyKind::Dynamic {
+        if b.kind != BodyKind::Dynamic || b.out {
             return false;
         }
         let rb = &mut self.world.bodies[b.handle];
@@ -980,6 +1000,77 @@ impl RigidWorld {
         rb.set_angvel(Vector::ZERO, true);
         self.stirred.push(id.0);
         true
+    }
+
+    /// Takes a dynamic body out: back at rest at the pose it was added with, held by nothing and
+    /// seen by no other body until `put_in`. Its contacts end with the next step. Returns false
+    /// when it is not dynamic, already out, or slides.
+    pub fn take_out(&mut self, id: BodyId) -> bool {
+        if !self.moves(id) || self.slides.contains_key(&id.0) {
+            return false;
+        }
+        // What lay on it falls.
+        self.wake_touching(|_, b| b == id);
+        self.reset(id);
+        let rb = &mut self.world.bodies[self.bodies[id.0 as usize].handle];
+        rb.reset_forces(false);
+        rb.reset_torques(false);
+        rb.set_enabled(false);
+        self.applied.remove(&id.0);
+        self.bodies[id.0 as usize].out = true;
+        self.dirty.insert(id.0);
+        let ended = &mut self.ended;
+        self.touching.retain(|&(a, b), t| {
+            let stays = a != id && b != id;
+            if !stays {
+                let steps = t.last - t.since + 1;
+                ended.push(ContactEvent::End { a, b, steps });
+            }
+            stays
+        });
+        true
+    }
+
+    /// Brings a body that is out in at `pose`, at rest. Returns false when it is not out.
+    pub fn put_in(&mut self, id: BodyId, pose: &Affine3A) -> bool {
+        if !self.is_out(id) {
+            return false;
+        }
+        let rb = &mut self.world.bodies[self.bodies[id.0 as usize].handle];
+        rb.set_enabled(true);
+        rb.set_position(to_pose(pose), true);
+        self.bodies[id.0 as usize].out = false;
+        self.stirred.push(id.0);
+        true
+    }
+
+    pub fn is_out(&self, id: BodyId) -> bool {
+        self.bodies[id.0 as usize].out
+    }
+
+    /// Whether `id` at `pose` keeps more than `gap` meters from every other kinematic and dynamic
+    /// body that is not out.
+    pub fn room(&self, id: BodyId, pose: &Affine3A, gap: f32) -> bool {
+        use rapier3d::parry::query;
+        // With its pose from the body: the collider's own follows only in the next step, and a body may
+        // have come in since the last.
+        let collider = |id| {
+            let c = self.world.colliders.get(*self.body(id).colliders().first()?)?;
+            let on = c.position_wrt_parent().copied().unwrap_or_default();
+            Some((c.shape(), *self.body(id).position() * on))
+        };
+        let Some((shape, _)) = collider(id) else { return true };
+        let pose = to_pose(pose);
+        let aabb = shape.compute_aabb(&pose).loosened(gap);
+        (0..self.bodies.len() as u32)
+            .map(BodyId)
+            .filter(|&o| o != id && self.kind(o) != BodyKind::Static && !self.is_out(o))
+            .filter_map(collider)
+            .filter(|(o, at)| aabb.intersects(&o.compute_aabb(at)))
+            .all(|(o, at)| {
+                let near = query::contact(&pose, shape, &at, o, gap);
+                matches!(near, Ok(None))
+            })
     }
 
     /// Steps taken.
@@ -1133,7 +1224,7 @@ impl RigidWorld {
                 t.last = steps;
             }
         }
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.ended);
         self.touching.retain(|&(a, b), t| {
             if now.contains_key(&(a, b)) || steps - t.last < END_STEPS {
                 return true;
@@ -1194,7 +1285,7 @@ impl RigidWorld {
                 b.reported = p;
                 out.push((BodyId(i), from_pose(&p)));
             }
-            !rb.is_sleeping()
+            !(b.out || rb.is_sleeping())
         });
         out
     }
@@ -2285,5 +2376,98 @@ mod tests {
             "{:?}",
             w.squeeze(&axes)
         );
+    }
+
+    #[test]
+    fn a_body_taken_out_leaves_no_trace_and_comes_back_at_rest() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        let f = floor(&mut w);
+        let s = cube(&mut w, 0.2);
+        let below = w.add_body(body(BodyKind::Dynamic, s, Vec3::new(0.0, 0.0, 0.2)));
+        let above = w.add_body(body(BodyKind::Dynamic, s, Vec3::new(0.0, 0.0, 0.6)));
+        let gate = Affine3A::from_translation(Vec3::new(3.0, 0.0, 0.2));
+        let run = |w: &mut RigidWorld, n: usize| -> Vec<ContactEvent> { (0..n).flat_map(|_| w.step()).collect() };
+        run(&mut w, 120);
+        assert_eq!(w.touching().count(), 2);
+
+        assert!(w.take_out(below) && w.is_out(below) && !w.take_out(below));
+        let events = run(&mut w, 120);
+        // Both of its contacts end, and the box on it falls to the floor.
+        let of_below: Vec<_> = ends(&events)
+            .into_iter()
+            .filter(|p| p.1 == below.0 || p.0 == below.0)
+            .collect();
+        assert_eq!(of_below, [(f.0, below.0), (below.0, above.0)]);
+        assert_eq!(begins(&events), [(f.0, above.0)]);
+        assert!(
+            (w.pose(above).translation.z - 0.2).abs() < 0.005,
+            "{}",
+            w.pose(above).translation.z
+        );
+        // Out, it takes no force, is not held and is in nobody's way, though it is where the other
+        // box now lies.
+        assert!(!w.apply_impulse(below, Vec3::X * 100.0, None) && !w.hold(f, below));
+        assert_eq!(w.distance(above, below, 1.0), None);
+        assert!(w.room(below, &gate, 0.05));
+        let push = Force::Push {
+            force: Vec3::X * 500.0,
+            local: false,
+            at: None,
+        };
+        let to = |to| Force::Spring {
+            to: Anchor::Body(to, None),
+            at: None,
+            length: 0.0,
+            stiffness: 100.0,
+            damping: 0.0,
+        };
+        let forces = [(below, push), (below, to(above)), (above, to(below))];
+        assert_eq!(w.apply_forces(&forces), [Vec3::ZERO; 3]);
+        let events = run(&mut w, 60);
+        assert!(events.is_empty(), "{events:?}");
+        assert!(w.is_sleeping(below));
+        assert_eq!(w.pose(below).translation, Vec3A::new(0.0, 0.0, 0.2));
+
+        // Back in: no room where the other box lies, some 5 cm beside it.
+        let beside = |x: f32| Affine3A::from_translation(Vec3::new(x, 0.0, 0.2));
+        assert!(!w.room(below, &beside(0.0), 0.05) && !w.room(below, &beside(0.44), 0.05));
+        assert!(w.room(below, &beside(0.46), 0.05));
+        assert!(w.put_in(below, &gate) && !w.put_in(below, &gate));
+        // It takes its room at once, before the next step.
+        assert!(!w.room(above, &gate, 0.05) && w.room(above, &beside(0.0), 0.05));
+        assert_eq!(w.velocity(below), Vec3::ZERO);
+        assert_eq!(begins(&run(&mut w, 60)), [(f.0, below.0)]);
+        let at = w.pose(below).translation;
+        assert!((at - gate.translation).length() < 0.005, "{at}");
+        assert!((w.loads()[&below] / (w.mass(below) * G) - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn a_belt_carries_a_box_the_same_way_each_time_it_comes_in() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        let b = belt(&mut w, 0.0);
+        w.set_surface(b, Vec3::X * 0.5);
+        let s = cube(&mut w, 0.2);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::new(0.0, 3.0, 0.2)));
+        w.take_out(c);
+        let gate = Affine3A::from_translation(Vec3::new(0.0, 0.0, 0.2));
+        let mut trip = || {
+            assert!(w.put_in(c, &gate));
+            for _ in 0..240 {
+                w.step();
+            }
+            let at = w.pose(c).translation;
+            assert!(w.take_out(c));
+            for _ in 0..30 {
+                w.step();
+            }
+            at
+        };
+        let first = trip();
+        assert!((first.x - 2.0).abs() < 0.1, "{first}");
+        for _ in 0..5 {
+            let again = trip();
+            assert!((again - first).length() < 1e-3, "{again} after {first}");
+        }
     }
 }

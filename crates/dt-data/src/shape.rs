@@ -223,6 +223,7 @@ mod tests {
                 mesh,
                 n,
                 parent: None,
+                groups: &[],
             })
             .collect()
     }

@@ -135,6 +135,13 @@ CELL_API ?= 127.0.0.1:8324
 CELL := $(RUN) deno run --allow-net --allow-write scripts/cell.ts --url http://$(CELL_API)
 CELL_VIEWER := $(RUN) deno run --allow-net --allow-read --allow-write scripts/cell.ts --url http://$(CELL_API)
 CELL_VIEW = --parts $(PHYSICS_PARTS) --cell --connect ws://$(CELL_API)/v1/stream
+LINE_API ?= 127.0.0.1:8325
+LINE_DOC ?= crates/dt-runtime/documents/line.json
+# Crates in the stock of line 0, for the line runs.
+LINE_STOCK ?= 24
+LINE := $(RUN) deno run --allow-net --allow-read --allow-write scripts/line.ts --url http://$(LINE_API)
+LINE_SCENE = --parts $(PHYSICS_PARTS) --stock $(LINE_STOCK)
+LINE_VIEW = $(LINE_SCENE) --connect ws://$(LINE_API)/v1/stream
 CELL_SHOT = --width 1280 --height 720 --views look --pick 640,360 --frames 30
 PHYSICS_VIEW = --parts $(PHYSICS_PARTS) --connect ws://$(PHYSICS_API)/v1/stream
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
@@ -342,6 +349,34 @@ cell-viewer: ## Interactive handling cell: the cycle repeats in a viewer window;
 	look=$$($(CELL) --look robot); \
 	$(CELL) --play & play=$$!; \
 	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(ARGS)
+
+.PHONY: line-check
+line-check: ## Self-running line: runtime with documents/line.json and a PHYSICS_PARTS factory with a LINE_STOCK of crates; passes when crates come in at the set interval, ride the belt at its speed, leave at the end and are counted, a reset puts them back, and a viewer's button stops the infeed (shots/line)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/line/infeed shots/line/outfeed
+	@set -e; \
+	$(LINE) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(LINE_API) --document $(LINE_DOC) $(LINE_SCENE) --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(LINE) --wait; \
+	kill -0 $$rt; \
+	$(LINE) --out shots/line $(ARGS); \
+	look=$$($(LINE) --look infeed); \
+	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(CELL_SHOT) --press infeed:2.0 --shots shots/line/infeed; \
+	look=$$($(LINE) --look outfeed); \
+	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(CELL_SHOT) --shots shots/line/outfeed; \
+	$(LINE) --viewer --out shots/line
+
+.PHONY: line-viewer
+line-viewer: ## Interactive line: it runs by itself in a viewer window; click a hood for its count and the infeed's rate, a roller for the belt's speed, the press's grey ram for its force
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(LINE) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(LINE_API) --document $(LINE_DOC) $(LINE_SCENE) --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(LINE) --wait; \
+	look=$$($(LINE) --look infeed); \
+	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(ARGS)
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)

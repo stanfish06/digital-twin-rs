@@ -10,9 +10,9 @@ use crate::map::MapNode;
 use crate::present::{self, Ctx, Parts};
 use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg};
 use dt_data::{
-    Action, Bindings, Bus, Catalog, Document, Event, History, InstanceState, InstanceStates, LayerChange, Layers,
-    MotionPart, Motions, Node, PanelSpec, PartInfo, Place, Quality, Resolver, Sample, Shapes, SignalId, Store, Subject,
-    SubjectFrom, action_sample,
+    Action, Bindings, Bus, Catalog, Document, Event, GroupKeys, History, InstanceState, InstanceStates, LayerChange,
+    Layers, MotionPart, Motions, Node, PanelSpec, PartInfo, Place, Quality, Resolver, Sample, Shapes, SignalId, Store,
+    Subject, SubjectFrom, action_sample,
 };
 use dt_renderer::{Camera, GpuInstance, InstanceStyle, Pick, RenderScene, Renderer, STATE_SELECTED};
 use glam::{Affine3A, Vec3};
@@ -54,6 +54,7 @@ pub struct World {
     spheres: Vec<[f32; 4]>,
     mesh_names: Vec<String>,
     parents: Vec<Option<usize>>,
+    groups: GroupKeys,
     motions: Motions,
     /// Instances to upload again besides the moving ones: moved by the previous document's motions,
     /// or given another mesh.
@@ -172,6 +173,7 @@ impl World {
                     .map_or(&self.families[i], |m| m),
                 n: self.ordinals[i],
                 parent: self.parents[i],
+                groups: self.groups.of(i),
             })
             .collect();
         f(&parts, &self.mesh_names, &mut self.catalog)
@@ -513,6 +515,7 @@ impl Twin {
             parents: (0..scene.instances.len())
                 .map(|i| meta.parents.get(i).copied().flatten().map(|p| p as usize))
                 .collect(),
+            groups: meta.groups.clone(),
             shapes: Shapes::default(),
             scene_mesh: HashMap::new(),
             motions: Motions::default(),
@@ -1092,6 +1095,7 @@ mod tests {
             families: vec!["roller".into()],
             meshes: vec!["roller_0".into(), "roller_0_flat".into()],
             parents: vec![None],
+            groups: Default::default(),
         };
         Twin::new("test", &scene, &meta, None)
     }

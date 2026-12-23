@@ -21,7 +21,7 @@ struct Args {
     #[arg(long)]
     document: Option<std::path::PathBuf>,
     /// Parts in the generated factory whose model `/v1/model` serves; no model without it.
-    /// Use the viewers' `--parts`, `--seed`, `--variety` and `--cell` so part ids agree.
+    /// Use the viewers' `--parts`, `--seed`, `--variety`, `--cell` and `--stock` so part ids agree.
     #[arg(long)]
     parts: Option<usize>,
     #[arg(long, default_value_t = 1)]
@@ -32,6 +32,9 @@ struct Args {
     /// Add the handling cell to line 0: crates on the conveyor and a pallet for its first robot.
     #[arg(long)]
     cell: bool,
+    /// Add a stock of this many crates to line 0, with an infeed, a press and an outfeed.
+    #[arg(long, default_value_t = 0)]
+    stock: u32,
     /// Render snapshots of the factory at `POST /v1/snapshots` (needs `--parts` and a GPU).
     #[arg(long)]
     render: bool,
@@ -58,7 +61,14 @@ async fn main() -> anyhow::Result<()> {
     let hub = match args.parts {
         Some(parts) => {
             let t = std::time::Instant::now();
-            let scene = factory::scene(parts, args.seed, args.variety, args.cell);
+            let scene = dt_scenegen::factory(&dt_scenegen::FactoryParams {
+                parts,
+                seed: args.seed,
+                variety: args.variety,
+                cell: args.cell,
+                stock: args.stock,
+                ..Default::default()
+            });
             // The renderer reads the scene before its meshes move into the model.
             let prepared = args.render.then(|| render::Prepared::new(&scene));
             let model =
