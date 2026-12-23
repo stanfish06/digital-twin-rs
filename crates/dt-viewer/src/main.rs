@@ -1093,7 +1093,7 @@ async fn open_window(
     )?;
     stage.set_asset_folder(assets);
     // --look names a view that the document's start must not replace.
-    let show = Show::new(stage, format, "", start == "look", None);
+    let show = Show::new(stage, format, "", (start == "look").then_some("look"), None);
     Ok(Open { screen, show })
 }
 

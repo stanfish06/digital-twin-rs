@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { type Page, expect, test } from "@playwright/test";
+import { type Page, type Route, expect, test } from "@playwright/test";
 import { INSECURE_HOST, PORT } from "../vite.config";
 
 // Transitions between two scenes and the way back (record D55), on the page scenes.html.
@@ -156,6 +156,71 @@ test("a scene that does not load leaves the old one in place", async ({ page }) 
     .poll(() => page.evaluate(() => document.querySelector("digital-twin")!.moving()))
     .toBe(false);
   await near(page, before);
+});
+
+test("only the last call opens a scene, and the way back ends a call", async ({ page }) => {
+  await open(page);
+  // Holds each request for the line until the test answers it.
+  const held: Route[] = [];
+  await page.route("**/line.bin", (r) => void held.push(r));
+  const call = (n: number) =>
+    page.evaluate((i) => {
+      const w = window as unknown as { calls: string[] };
+      w.calls ??= [];
+      w.calls[i] = "open";
+      document
+        .querySelector("digital-twin")!
+        .openScene("line")
+        .then(
+          () => (w.calls[i] = "came"),
+          (e: Error) => (w.calls[i] = e.message),
+        );
+    }, n);
+  const calls = () => page.evaluate(() => (window as unknown as { calls: string[] }).calls);
+  await call(0);
+  await expect.poll(() => held.length).toBe(1);
+  await call(1);
+  await expect.poll(() => held.length).toBe(2);
+  // The old file fails while the new one is on its way.
+  await held[0]!.fulfill({ status: 404 });
+  await page.waitForTimeout(300);
+  expect(await calls()).toEqual(["another scene was opened", "open"]);
+  await held[1]!.continue();
+  await expect.poll(calls).toEqual(["another scene was opened", "came"]);
+  await settled(page);
+  expect((await place(page)).scene).toBe("line");
+
+  await page.evaluate(() => document.querySelector("digital-twin")!.back());
+  await expect.poll(async () => (await place(page)).scene).toBe("hall");
+  await settled(page);
+  await call(2);
+  await expect.poll(() => held.length).toBe(3);
+  await page.evaluate(() => document.querySelector("digital-twin")!.back());
+  await expect.poll(async () => (await calls())[2]).toBe("the way to the scene was cancelled");
+  await held[2]!.continue();
+  await settled(page);
+  expect((await place(page)).scene).toBe("hall");
+});
+
+test("an element made by script starts with its scene's document and a view of it", async ({
+  page,
+}) => {
+  await open(page);
+  const got = await page.evaluate(async () => {
+    const old = document.querySelector("digital-twin")!;
+    const twin = document.createElement("digital-twin");
+    twin.scenes = old.scenes;
+    twin.setAttribute("scene", "hall");
+    twin.setAttribute("view", "line 2");
+    old.replaceWith(twin);
+    await twin.ready;
+    // The view is found with the first frame.
+    await new Promise((r) => setTimeout(r, 500));
+    const panels = (await twin.panels()) as UiPanel[];
+    return { target: (await twin.camera()).target, panels: panels.map((p) => p.key) };
+  });
+  [38.9, 24.5, 2].forEach((v, i) => expect(got.target[i]).toBeCloseTo(v, 2));
+  expect(got.panels).toContain("line-2");
 });
 
 test("no picture between the scenes is blank, and none freezes the page", async ({ page }) => {

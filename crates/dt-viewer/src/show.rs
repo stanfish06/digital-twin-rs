@@ -43,12 +43,16 @@ const MAX_STOPS: usize = 64;
 /// A scene the owner has to load and hand to `open`, or give up with `fail`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Request {
+    /// Tells this jump from others to the same scene.
+    pub id: u32,
     pub scene: String,
     pub back: bool,
 }
 
 /// Leaving for another scene that is not there yet.
 struct Departure {
+    /// Of its `Request`.
+    id: u32,
     to: String,
     view: Option<CameraSpec>,
     /// The place that is left.
@@ -129,11 +133,16 @@ pub struct Show {
     stops: Vec<Stop>,
     departure: Option<Departure>,
     request: Option<Request>,
+    /// Id of the last request.
+    requests: u32,
     mix: Option<Mix>,
     /// Made for the first transition that needs two pictures.
     blend: Option<BlendPass>,
     /// The camera was given, so the document's start does not move it.
     placed: bool,
+    /// The view that the app asked for, and the camera it has without a document, which can name it
+    /// too.
+    asked: Option<(String, Orbit)>,
     /// Fades in place of flights.
     pub reduced_motion: bool,
     /// Events of scenes that are gone.
@@ -158,9 +167,17 @@ fn close_to(o: &Orbit, at: Option<[f32; 4]>) -> Orbit {
 }
 
 impl Show {
-    /// Shows `stage` as scene `name`, in the `format` that the stage was made for. `placed`: the app
-    /// chose the camera. `trail` goes on where another viewer stopped.
-    pub fn new(stage: Stage, format: wgpu::TextureFormat, name: &str, placed: bool, trail: Option<Trail>) -> Self {
+    /// Shows `stage` as scene `name`, in the `format` that the stage was made for. `view` is the one
+    /// that the app starts at, before the document's camera. `trail` goes on where another viewer
+    /// stopped.
+    pub fn new(
+        stage: Stage,
+        format: wgpu::TextureFormat,
+        name: &str,
+        view: Option<&str>,
+        trail: Option<Trail>,
+    ) -> Self {
+        let asked = view.map(|v| (v.to_owned(), stage.orbit));
         let mut show = Self {
             stage,
             format,
@@ -168,9 +185,11 @@ impl Show {
             stops: Vec::new(),
             departure: None,
             request: None,
+            requests: 0,
             mix: None,
             blend: None,
-            placed,
+            placed: asked.is_some(),
+            asked,
             reduced_motion: false,
             events: Vec::new(),
             start: Some(Wait::new()),
@@ -182,6 +201,7 @@ impl Show {
                 show.stage.jump(t.here.camera);
                 show.stage.twin.restore(t.here.saved);
                 show.placed = true;
+                show.asked = None;
             }
         }
         show
@@ -383,16 +403,25 @@ impl Show {
         home.close = Some(close);
         home.transition = transition;
         self.leave(close, &home.transition.clone());
+        let id = self.request(&link.to, false);
         self.departure = Some(Departure {
-            to: link.to.clone(),
+            id,
+            to: link.to,
             view: link.view,
             home,
             returning: Vec::new(),
         });
+    }
+
+    /// Asks the owner for a scene; the new request replaces an older one.
+    fn request(&mut self, scene: &str, back: bool) -> u32 {
+        self.requests = self.requests.wrapping_add(1);
         self.request = Some(Request {
-            scene: link.to,
-            back: false,
+            id: self.requests,
+            scene: scene.to_owned(),
+            back,
         });
+        self.requests
     }
 
     /// Starts the camera of the old scene on its way out.
@@ -429,11 +458,9 @@ impl Show {
         }
         let home = self.here(stop.transition.clone(), None);
         self.leave(home.camera.scaled(1.7), &stop.transition);
-        self.request = Some(Request {
-            scene: stop.scene.clone(),
-            back: true,
-        });
+        let id = self.request(&stop.scene, true);
         self.departure = Some(Departure {
+            id,
             to: stop.scene,
             view: None,
             home,
@@ -455,27 +482,26 @@ impl Show {
         self.stage.fly(d.home.camera, None, Ease::InOut);
     }
 
-    /// Whether the viewer still waits for scene `name`: another choice can have replaced it.
-    pub fn awaits(&self, name: &str) -> bool {
-        self.departure.as_ref().is_some_and(|d| d.to == name)
+    /// Whether the viewer still waits for the scene of request `id`: another choice or the way back
+    /// can have replaced it.
+    pub fn awaits(&self, id: u32) -> bool {
+        self.departure.as_ref().is_some_and(|d| d.id == id)
     }
 
-    /// Shows the scene that was asked for; false when it is no longer wanted. After an error the old
-    /// scene stays.
-    pub fn open(&mut self, name: &str, a: Arrival) -> Result<bool> {
-        if !self.awaits(name) {
+    /// Whether the viewer waits for a scene.
+    pub fn leaving(&self) -> bool {
+        self.departure.is_some()
+    }
+
+    /// Shows the scene of request `id`; false when it is no longer wanted. After an error the owner
+    /// calls `fail`.
+    pub fn open(&mut self, id: u32, a: Arrival) -> Result<bool> {
+        if !self.awaits(id) {
             return Ok(false);
         }
-        match self.build(a) {
-            Ok((stage, document)) => {
-                self.arrive(stage, document);
-                Ok(true)
-            }
-            Err(e) => {
-                self.fail();
-                Err(e)
-            }
-        }
+        let (stage, document) = self.build(a)?;
+        self.arrive(stage, document);
+        Ok(true)
     }
 
     fn build(&self, a: Arrival) -> Result<(Stage, Option<Document>)> {
@@ -508,6 +534,7 @@ impl Show {
         if let Some(doc) = document {
             stage.twin.load_document(doc);
         }
+        self.asked = None;
         let back = !d.returning.is_empty();
         let from = std::mem::replace(&mut self.scene, d.to);
         let transition = d.home.transition.clone();
@@ -554,6 +581,19 @@ impl Show {
 
     /// Carries out what the document asked for since the last frame.
     fn grant(&mut self) {
+        if self.stage.twin.got_document
+            && let Some((name, start)) = self.asked.take()
+        {
+            match self.stage.resolve(&CameraSpec::Named(name.clone())) {
+                // Somebody who moved the camera before the document came stays there.
+                Some(to) if self.heading().near(&start) => self.stage.jump(to),
+                Some(_) => {}
+                None => {
+                    log::warn!("no view {name:?} to start at");
+                    self.placed = false;
+                }
+            }
+        }
         for w in self.stage.twin.take_wishes() {
             match w {
                 Wish::Start(spec) => {

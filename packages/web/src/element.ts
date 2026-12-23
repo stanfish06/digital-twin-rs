@@ -5,6 +5,7 @@ import {
   type Camera,
   type CameraSpec,
   type OpenOptions,
+  type SceneRequest,
   type SceneSource,
   type Signals,
   type Sphere,
@@ -331,7 +332,7 @@ export class DigitalTwinElement extends HTMLElement {
     const to = this.#nameOf(scene);
     return new Promise<void>((resolve, reject) => {
       this.#run((v) => {
-        if (to === this.#scene && !this.#opening) {
+        if (to === this.#scene && !v.leaving()) {
           if (options.view !== undefined) {
             v.go_to(JSON.stringify(options.view), JSON.stringify(options.transition ?? "fly"));
           }
@@ -418,15 +419,15 @@ export class DigitalTwinElement extends HTMLElement {
     return () => this.removeEventListener("twin-event", listener);
   }
 
-  #replaceOpening(next: Opening | null): void {
-    this.#opening?.reject(new Error("another scene was opened"));
+  #replaceOpening(next: Opening | null, why = "another scene was opened"): void {
+    this.#opening?.reject(new Error(why));
     this.#opening = next;
   }
 
   /** Loads the scene that the viewer asked for and hands it over. */
-  async #fulfil(name: string, viewer: Viewer): Promise<void> {
-    const opening = this.#opening?.scene === name ? this.#opening : null;
-    if (!opening) this.#replaceOpening(null);
+  async #fulfil({ id, scene: name }: SceneRequest, viewer: Viewer): Promise<void> {
+    if (this.#opening?.scene !== name) this.#replaceOpening(null);
+    const opening = this.#opening;
     try {
       const source = this.#sources.get(name);
       if (!source) throw new Error(`no scene "${name}": add it to the element's scenes`);
@@ -435,14 +436,15 @@ export class DigitalTwinElement extends HTMLElement {
       if (viewer !== this.#viewer) return;
       const doc = this.#documents.get(name) ?? source.document ?? this.#document;
       const json = doc && !this.hasAttribute("runtime") ? JSON.stringify(doc) : undefined;
-      if (!viewer.open(name, bytes, json)) return;
+      if (!viewer.open(id, bytes, json)) return;
       if (this.#document) this.#documents.set(this.#scene, this.#document);
       this.#scene = name;
       this.#document = doc;
       if (doc) this.#documents.set(name, doc);
       opening?.resolve();
     } catch (e) {
-      if (viewer === this.#viewer) viewer.fail(name);
+      // The viewer restarted, or another choice or the way back took the place of this one.
+      if (viewer !== this.#viewer || !viewer.fail(id)) return;
       opening?.reject(this.#report(e));
     }
     if (this.#opening === opening) this.#opening = null;
@@ -504,15 +506,18 @@ export class DigitalTwinElement extends HTMLElement {
     this.#loader.show(true, false);
     const given = this.getAttribute("scene");
     if (!this.#scene && given) this.#scene = this.#nameOf(given);
-    const scene = this.#sources.get(this.#scene)?.scene;
-    if (!scene) return this.#fail(new Error("<digital-twin> needs a scene attribute"));
+    const source = this.#sources.get(this.#scene);
+    if (!source?.scene) return this.#fail(new Error("<digital-twin> needs a scene attribute"));
+    if (!this.#document && source.document && !this.hasAttribute("runtime")) {
+      this.load(source.document);
+    }
     const dpr = window.devicePixelRatio || 1;
     this.#sizeCanvas(this.clientWidth * dpr, this.clientHeight * dpr);
     const canvas = this.#canvas;
     try {
       const hdrUrl = this.getAttribute("hdr");
       const [bytes, hdr] = await Promise.all([
-        fetchBytes(scene, "scene"),
+        fetchBytes(source.scene, "scene"),
         hdrUrl ? fetchBytes(hdrUrl, "environment") : Promise.resolve(undefined),
         loadModule(this.getAttribute("wasm") ?? undefined),
       ]);
@@ -624,7 +629,10 @@ export class DigitalTwinElement extends HTMLElement {
       this.#loader.show(loading, this.#drawn);
       this.#drawn ||= !loading;
       const request = v.take_request();
-      if (request) void this.#fulfil(decodeRequest(request).scene, v);
+      if (request) void this.#fulfil(decodeRequest(request), v);
+      else if (this.#opening && !v.leaving()) {
+        this.#replaceOpening(null, "the way to the scene was cancelled");
+      }
       const json = v.take_events();
       if (json) {
         for (const ev of decodeEvents(JSON.parse(json))) {

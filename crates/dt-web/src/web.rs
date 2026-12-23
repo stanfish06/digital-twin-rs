@@ -82,7 +82,7 @@ impl Viewer {
             stage,
             format,
             &options.scene,
-            options.view.is_some(),
+            options.view.as_deref(),
             options.trail.clone(),
         );
         show.reduced_motion = options.reduced_motion;
@@ -102,16 +102,16 @@ impl Viewer {
         Ok(())
     }
 
-    /// The scene that the page has to load now, once per jump: `{"scene": name, "back": bool}`. The
-    /// page answers with `open` or `fail`.
+    /// The scene that the page has to load now, once per jump: `{"id": number, "scene": name, "back":
+    /// bool}`. The page answers with `open` or `fail`.
     pub fn take_request(&mut self) -> Option<String> {
         serde_json::to_string(&self.show.take_request()?).ok()
     }
 
-    /// Shows the scene file `scene` as scene `name`, with a `document` unless a runtime sends one.
-    /// False when the viewer no longer waits for it. After an error the old scene stays.
-    pub fn open(&mut self, name: &str, scene: Vec<u8>, document: Option<String>) -> Result<bool, JsError> {
-        if !self.show.awaits(name) {
+    /// Shows the scene file `scene` for request `id`, with a `document` unless a runtime sends one.
+    /// False when the viewer no longer waits for it. After an error the page calls `fail`.
+    pub fn open(&mut self, id: u32, scene: Vec<u8>, document: Option<String>) -> Result<bool, JsError> {
+        if !self.show.awaits(id) {
             return Ok(false);
         }
         let parsed = document
@@ -119,10 +119,7 @@ impl Viewer {
             .transpose()
             .and_then(|d| Ok((d, open_scene(&scene, &self.options)?)));
         drop(scene);
-        let (document, (scene, meta, twin)) = parsed.map_err(|e| {
-            self.show.fail();
-            js_err(e)
-        })?;
+        let (document, (scene, meta, twin)) = parsed.map_err(js_err)?;
         let arrival = Arrival {
             scene: &scene,
             meta,
@@ -131,14 +128,22 @@ impl Viewer {
             assets: folder(&self.options),
             document,
         };
-        self.show.open(name, arrival).map_err(js_err)
+        self.show.open(id, arrival).map_err(js_err)
     }
 
-    /// Scene `name` did not load: the camera goes back to where it left.
-    pub fn fail(&mut self, name: &str) {
-        if self.show.awaits(name) {
+    /// The scene of request `id` did not load: the camera goes back to where it left. False when the
+    /// viewer no longer waits for it.
+    pub fn fail(&mut self, id: u32) -> bool {
+        let waits = self.show.awaits(id);
+        if waits {
             self.show.fail();
         }
+        waits
+    }
+
+    /// Whether the viewer waits for a scene.
+    pub fn leaving(&self) -> bool {
+        self.show.leaving()
     }
 
     /// Goes back to the last stop, or with `scene` to where the last scene was left; false when there

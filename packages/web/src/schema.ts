@@ -39,7 +39,12 @@ export type Stop = typeof Stop.Type;
 export const decodeStops = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Stop)));
 
 /** The scene that a viewer waits for. */
-const SceneRequest = Schema.Struct({ scene: Schema.String, back: Schema.Boolean });
+const SceneRequest = Schema.Struct({
+  id: Schema.Number,
+  scene: Schema.String,
+  back: Schema.Boolean,
+});
+export type SceneRequest = typeof SceneRequest.Type;
 export const decodeRequest = Schema.decodeUnknownSync(Schema.fromJsonString(SceneRequest));
 
 export const decodeTrail = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
