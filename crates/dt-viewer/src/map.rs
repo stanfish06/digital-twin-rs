@@ -5,7 +5,8 @@
 //! origin of its mesh. World positions of georeferenced files are too large for f32.
 
 use crate::assets::{Asset, AssetFolder, Library};
-use crate::stage::{Button, Orbit};
+use crate::camera::Orbit;
+use crate::stage::Button;
 use crate::twin::Twin;
 use dt_data::{MapFrom, MapPlace, MapSpec};
 use dt_io::mesh::{Alpha, Image, Mesh, Vertex, Wrap, decode};

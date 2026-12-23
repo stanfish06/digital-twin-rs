@@ -1406,7 +1406,7 @@ fn run_actions(
             Action::Set { signal, value } => (signal, Some(*value)),
             Action::Toggle(signal) => (signal, None),
             // Panels are the viewers'; rules with these are refused when the entry resolves.
-            Action::Open(_) | Action::Close(_) => continue,
+            Action::Open(_) | Action::Close(_) | Action::View(_) | Action::Scene(_) | Action::Back(_) => continue,
         };
         let Some(path) = expand(signal, subject).filter(|p| allow(p)) else {
             continue;

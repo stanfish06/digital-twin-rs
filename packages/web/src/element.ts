@@ -1,22 +1,38 @@
 import init, { Viewer } from "../wasm/dt_web.js";
+import { LOADER_CSS, Loader } from "./loader.js";
 import {
   type Backend,
   type Camera,
+  type CameraSpec,
+  type OpenOptions,
+  type SceneRequest,
+  type SceneSource,
   type Signals,
   type Sphere,
+  type Stop,
+  type Transition,
   type TwinDocument,
   type TwinEvent,
   decodeBackend,
   decodeCamera,
   decodeEvents,
   decodeParts,
+  decodeRequest,
   decodeSphere,
+  decodeStops,
+  decodeTrail,
   decodeViews,
 } from "./schema.js";
 
+/** An `openScene` call whose scene has not come yet. */
+interface Opening {
+  scene: string;
+  resolve: () => void;
+  reject: (e: Error) => void;
+}
+
 /** Attributes read when the viewer starts; changing one restarts it. */
 const RESTART = [
-  "scene",
   "runtime",
   "wasm",
   "hdr",
@@ -71,12 +87,16 @@ function releaseContext(canvas: HTMLCanvasElement): void {
 /**
  * `<digital-twin scene="/scenes/factory.bin">`: the viewer in a canvas that fills the element.
  *
- * Attributes: `scene` (scene file URL, required), `runtime` (runtime stream URL; without it the
+ * Attributes: `scene` (scene file URL, required; a new one opens like `openScene`), `runtime` (runtime stream URL; without it the
  * app feeds the document and signals), `view` (named view), `wasm` (URL of dt_web_bg.wasm when
  * the bundler does not serve it next to the module), `hdr` (Radiance .hdr environment URL),
  * `assets` (URL of the folder with the document's scan, splat and map files),
  * `exposure`, `backend` (`auto`, the default: WebGPU, or WebGL2 where the browser has no WebGPU;
- * `webgpu` or `webgl` to use only that one). WebGL2 draws no panels.
+ * `webgpu` or `webgl` to use only that one), `loader` (loading animation: `squircle`, the default,
+ * `ring`, `dots`, `bars`, `grid`, `fold`, `line`, `sheen` or `none`). WebGL2 draws no panels.
+ *
+ * A child with `slot="loading"` takes the place of the loading animation. `--twin-loader-color` and
+ * `--twin-loader-size` style the built-in ones.
  *
  * Events: `twin-event` (detail: a TwinEvent the twin dispatched: part clicks and hovers, panel
  * buttons, keys, camera moves, app events), `twin-ready`, `twin-error` (detail: the Error).
@@ -98,6 +118,7 @@ export class DigitalTwinElement extends HTMLElement {
     "env-intensity",
     "env-yaw",
     "backend",
+    "loader",
   ];
 
   #canvas: HTMLCanvasElement;
@@ -109,7 +130,23 @@ export class DigitalTwinElement extends HTMLElement {
   #ready!: Promise<void>;
   #settle: { resolve: () => void; reject: (e: Error) => void } | null = null;
   #document: TwinDocument | null = null;
+  /** The scenes that can be opened, by name. */
+  #sources = new Map<string, SceneSource>();
+  /** The document last loaded in each scene, for the way back. */
+  #documents = new Map<string, TwinDocument>();
+  /** Name of the open scene: its key in `scenes`, or its URL. */
+  #scene = "";
+  /** Place and stops of the viewer that stopped, for the next one. */
+  #trail: unknown;
+  #opening: Opening | null = null;
+  #stillness = window.matchMedia("(prefers-reduced-motion: reduce)");
+  #onStillness = () => this.#viewer?.set_reduced_motion(this.#stillness.matches);
   #lastFrameMs = 0;
+  #loader = new Loader();
+  /** The viewer has drawn a picture, so the loader stands over a scene. */
+  #drawn = false;
+  /** The scene's URL is read, and the viewer starts or runs. */
+  #started = false;
 
   constructor() {
     super();
@@ -117,9 +154,10 @@ export class DigitalTwinElement extends HTMLElement {
     const style = document.createElement("style");
     style.textContent =
       ":host{display:block;position:relative;overflow:hidden;min-height:120px}" +
-      "canvas{position:absolute;inset:0;width:100%;height:100%;display:block;outline:none;touch-action:none}";
+      "canvas{position:absolute;inset:0;width:100%;height:100%;display:block;outline:none;touch-action:none}" +
+      LOADER_CSS;
     this.#canvas = this.#createCanvas();
-    root.append(style, this.#canvas);
+    root.append(style, this.#canvas, this.#loader.root);
     this.#resetReady();
   }
 
@@ -150,27 +188,104 @@ export class DigitalTwinElement extends HTMLElement {
     return this.#lastFrameMs;
   }
 
+  /**
+   * The scenes by the names that `openScene` and the document's `scene` actions use. A document can
+   * only open what is listed here.
+   */
+  get scenes(): Readonly<Record<string, SceneSource>> {
+    return Object.fromEntries(this.#sources);
+  }
+
+  set scenes(scenes: Readonly<Record<string, SceneSource>>) {
+    const old = this.#scene || this.getAttribute("scene");
+    const url = old ? (this.#sources.get(old)?.scene ?? old) : null;
+    const before = this.#sources;
+    this.#sources = new Map(Object.entries(scenes));
+    // A new document for a scene takes the place of the one it was left with.
+    for (const [name, source] of this.#sources) {
+      if (source.document !== before.get(name)?.document) this.#documents.delete(name);
+    }
+    if (!old || !url) return;
+    if (!this.#sources.has(old)) {
+      // The scene attribute gave a URL; from now on the open scene goes by its name.
+      const name = this.#nameOf(url);
+      this.#scene = name;
+      if (this.#viewer && name !== old) this.#viewer.rename(old, name);
+    }
+    const source = this.#sources.get(this.#scene || old);
+    if (!this.#document && source?.document && !this.hasAttribute("runtime")) {
+      this.load(source.document);
+    }
+    // The name was taken for a URL when the viewer started.
+    if (source?.scene !== url && this.#started && !this.#viewer) {
+      this.#stop();
+      void this.#start();
+    }
+  }
+
+  /** Name of the open scene: its key in `scenes`, or its URL. */
+  get currentScene(): string {
+    return this.#scene;
+  }
+
   connectedCallback(): void {
-    this.#start();
+    this.#stillness.addEventListener("change", this.#onStillness);
+    void this.#start();
   }
 
   disconnectedCallback(): void {
+    this.#stillness.removeEventListener("change", this.#onStillness);
     this.#stop();
   }
 
   attributeChangedCallback(name: string, old: string | null, value: string | null): void {
-    if (old === value || !this.isConnected) return;
+    if (old === value) return;
+    if (name === "scene") {
+      this.#sceneAttribute(value);
+      return;
+    }
+    if (name === "loader") {
+      this.#loader.style = value;
+      return;
+    }
+    if (!this.isConnected) return;
     if ((RESTART as readonly string[]).includes(name)) {
       this.#stop();
-      this.#start();
+      void this.#start();
     } else if (name === "view" && value) {
       this.goTo(value);
     }
   }
 
+  /** A new `scene` attribute: opens it from the scene on screen, or starts with it. */
+  #sceneAttribute(value: string | null): void {
+    const name = value ? this.#nameOf(value) : "";
+    if (name && name === this.#scene) return;
+    if (name && this.#viewer) {
+      // A failure is reported as twin-error.
+      this.openScene(name).catch(() => undefined);
+      return;
+    }
+    const running = this.isConnected;
+    if (running) this.#stop();
+    this.#scene = name;
+    this.#trail = undefined;
+    if (running) void this.#start();
+  }
+
+  /** The name of a scene given by name or URL; a URL of its own is added to `scenes`. */
+  #nameOf(scene: string): string {
+    if (this.#sources.has(scene)) return scene;
+    const found = [...this.#sources].find(([, s]) => s.scene === scene);
+    if (found) return found[0];
+    this.#sources.set(scene, { scene });
+    return scene;
+  }
+
   /** Replaces the document; throws (or rejects `ready`) with the viewer's schema error. */
   load(doc: TwinDocument): void {
     this.#document = doc;
+    if (this.#scene) this.#documents.set(this.#scene, doc);
     const json = JSON.stringify(doc);
     this.#run((v) => v.load(json));
   }
@@ -198,9 +313,59 @@ export class DigitalTwinElement extends HTMLElement {
     return this.#call((v) => v.focus(partId));
   }
 
-  /** Moves the camera to a named view of the scene. */
-  goTo(view: string): Promise<boolean> {
-    return this.#call((v) => v.go_to(view));
+  /**
+   * Moves the camera to a view and leaves a stop for `back`; `fly` without a transition. Resolves
+   * false when there is no such view or part.
+   */
+  goTo(view: CameraSpec, transition?: Transition): Promise<boolean> {
+    const how = transition === undefined ? undefined : JSON.stringify(transition);
+    return this.#call((v) => v.go_to(JSON.stringify(view), how));
+  }
+
+  /**
+   * Opens another scene, given by its name in `scenes` or the URL of its file, and leaves a stop for
+   * `back`. The scene on screen stays until the new one can be drawn. Resolves when the new scene
+   * comes in; rejects, with the old scene in place, when it cannot be loaded or another call
+   * replaces this one.
+   */
+  openScene(scene: string, options: OpenOptions = {}): Promise<void> {
+    const to = this.#nameOf(scene);
+    return new Promise<void>((resolve, reject) => {
+      this.#run((v) => {
+        if (to === this.#scene && !v.leaving()) {
+          if (options.view !== undefined) {
+            v.go_to(JSON.stringify(options.view), JSON.stringify(options.transition ?? "fly"));
+          }
+          resolve();
+          return;
+        }
+        this.#replaceOpening({ scene: to, resolve, reject });
+        try {
+          v.depart(JSON.stringify({ to, ...options }));
+        } catch (e) {
+          this.#opening = null;
+          reject(e instanceof Error ? e : new Error(String(e)));
+        }
+      });
+    });
+  }
+
+  /**
+   * Goes back to the last stop with its camera, selection and open panels; with `"scene"` to where
+   * the last scene was left. Resolves false when there is no stop.
+   */
+  back(to: "stop" | "scene" = "stop"): Promise<boolean> {
+    return this.#call((v) => v.back(to === "scene"));
+  }
+
+  /** The places that `back` returns to, oldest first. */
+  stops(): Promise<readonly Stop[]> {
+    return this.#call((v) => decodeStops(v.stops()));
+  }
+
+  /** Whether the camera flies, a transition runs or a scene is loading. */
+  moving(): Promise<boolean> {
+    return this.#call((v) => v.moving());
   }
 
   views(): Promise<readonly string[]> {
@@ -254,6 +419,37 @@ export class DigitalTwinElement extends HTMLElement {
     return () => this.removeEventListener("twin-event", listener);
   }
 
+  #replaceOpening(next: Opening | null, why = "another scene was opened"): void {
+    this.#opening?.reject(new Error(why));
+    this.#opening = next;
+  }
+
+  /** Loads the scene that the viewer asked for and hands it over. */
+  async #fulfil({ id, scene: name }: SceneRequest, viewer: Viewer): Promise<void> {
+    if (this.#opening?.scene !== name) this.#replaceOpening(null);
+    const opening = this.#opening;
+    try {
+      const source = this.#sources.get(name);
+      if (!source) throw new Error(`no scene "${name}": add it to the element's scenes`);
+      const bytes = await fetchBytes(source.scene, "scene");
+      // Freed by a restart, which starts at the place the camera left.
+      if (viewer !== this.#viewer) return;
+      const doc = this.#documents.get(name) ?? source.document ?? this.#document;
+      const json = doc && !this.hasAttribute("runtime") ? JSON.stringify(doc) : undefined;
+      if (!viewer.open(id, bytes, json)) return;
+      if (this.#document) this.#documents.set(this.#scene, this.#document);
+      this.#scene = name;
+      this.#document = doc;
+      if (doc) this.#documents.set(name, doc);
+      opening?.resolve();
+    } catch (e) {
+      // The viewer restarted, or another choice or the way back took the place of this one.
+      if (viewer !== this.#viewer || !viewer.fail(id)) return;
+      opening?.reject(this.#report(e));
+    }
+    if (this.#opening === opening) this.#opening = null;
+  }
+
   #resetReady(): void {
     this.#ready = new Promise<void>((resolve, reject) => {
       this.#settle = { resolve, reject };
@@ -284,6 +480,7 @@ export class DigitalTwinElement extends HTMLElement {
 
   /** A start failure: rejects `ready` and reports it. */
   #fail(e: unknown): void {
+    this.#loader.show(false, false);
     this.#settle?.reject(this.#report(e));
     this.#settle = null;
   }
@@ -301,15 +498,26 @@ export class DigitalTwinElement extends HTMLElement {
 
   async #start(): Promise<void> {
     const generation = ++this.#generation;
-    const scene = this.getAttribute("scene");
-    if (!scene) return this.#fail(new Error("<digital-twin> needs a scene attribute"));
+    // A page that sets `scenes` right after its import comes first.
+    await Promise.resolve();
+    if (generation !== this.#generation) return;
+    this.#started = true;
+    this.#drawn = false;
+    this.#loader.show(true, false);
+    const given = this.getAttribute("scene");
+    if (!this.#scene && given) this.#scene = this.#nameOf(given);
+    const source = this.#sources.get(this.#scene);
+    if (!source?.scene) return this.#fail(new Error("<digital-twin> needs a scene attribute"));
+    if (!this.#document && source.document && !this.hasAttribute("runtime")) {
+      this.load(source.document);
+    }
     const dpr = window.devicePixelRatio || 1;
     this.#sizeCanvas(this.clientWidth * dpr, this.clientHeight * dpr);
     const canvas = this.#canvas;
     try {
       const hdrUrl = this.getAttribute("hdr");
       const [bytes, hdr] = await Promise.all([
-        fetchBytes(scene, "scene"),
+        fetchBytes(source.scene, "scene"),
         hdrUrl ? fetchBytes(hdrUrl, "environment") : Promise.resolve(undefined),
         loadModule(this.getAttribute("wasm") ?? undefined),
       ]);
@@ -323,6 +531,9 @@ export class DigitalTwinElement extends HTMLElement {
       const cosmicAttr = this.getAttribute("cosmic-background");
       const options = {
         view: this.getAttribute("view") ?? undefined,
+        scene: this.#scene,
+        trail: this.#trail,
+        reducedMotion: this.#stillness.matches,
         runtime: this.getAttribute("runtime") ?? undefined,
         assets: this.getAttribute("assets") ?? undefined,
         source: this.id ? `digital-twin#${this.id}` : undefined,
@@ -342,6 +553,8 @@ export class DigitalTwinElement extends HTMLElement {
         return;
       }
       this.#viewer = viewer;
+      // `scenes` can have given the scene a name while the viewer started.
+      viewer.rename(options.scene, this.#scene);
       viewer.resize(this.canvas.width, this.canvas.height, dpr);
       // Queued calls run in order; a failing one (e.g. a bad document) is reported, the rest run.
       for (const op of this.#queue.splice(0)) {
@@ -364,10 +577,13 @@ export class DigitalTwinElement extends HTMLElement {
 
   #stop(): void {
     this.#generation++;
+    this.#started = false;
     cancelAnimationFrame(this.#frame);
     this.#resize?.disconnect();
     this.#resize = null;
+    this.#replaceOpening(null);
     if (this.#viewer) {
+      this.#trail = decodeTrail(this.#viewer.trail());
       this.#viewer.free();
       this.#viewer = null;
       releaseContext(this.#canvas);
@@ -409,6 +625,14 @@ export class DigitalTwinElement extends HTMLElement {
       if (!v) return;
       const t0 = performance.now();
       if (v.frame()) this.#lastFrameMs = performance.now() - t0;
+      const loading = v.loading();
+      this.#loader.show(loading, this.#drawn);
+      this.#drawn ||= !loading;
+      const request = v.take_request();
+      if (request) void this.#fulfil(decodeRequest(request), v);
+      else if (this.#opening && !v.leaving()) {
+        this.#replaceOpening(null, "the way to the scene was cancelled");
+      }
       const json = v.take_events();
       if (json) {
         for (const ev of decodeEvents(JSON.parse(json))) {

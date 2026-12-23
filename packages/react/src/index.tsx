@@ -1,19 +1,40 @@
 import {
   type CSSProperties,
+  type ReactNode,
   createElement,
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
 } from "react";
-import type { DigitalTwinElement, Signals, TwinDocument, TwinEvent } from "@digital-twin-rs/web";
+import type {
+  DigitalTwinElement,
+  LoaderStyle,
+  SceneSource,
+  Signals,
+  TwinDocument,
+  TwinEvent,
+} from "@digital-twin-rs/web";
 import "@digital-twin-rs/web";
 
-export type { DigitalTwinElement, Signals, TwinDocument, TwinEvent } from "@digital-twin-rs/web";
+export type {
+  CameraSpec,
+  DigitalTwinElement,
+  LoaderStyle,
+  OpenOptions,
+  SceneSource,
+  Signals,
+  Transition,
+  TwinDocument,
+  TwinEvent,
+} from "@digital-twin-rs/web";
 
 export interface DigitalTwinProps {
-  /** Scene file URL. */
+  /** Scene file URL, or a name in `scenes`; a new one opens by the document's transition. */
   scene: string;
+  /** The scenes that the document and `openScene` can open, by name (compared by reference). */
+  scenes?: Readonly<Record<string, SceneSource>>;
   /** Runtime stream URL; without it the app feeds `document` and `signals`. */
   runtime?: string;
   view?: string;
@@ -25,6 +46,10 @@ export interface DigitalTwinProps {
   exposure?: number;
   /** `auto` (default) uses WebGPU, or WebGL2 where the browser has no WebGPU. */
   backend?: "auto" | "webgpu" | "webgl";
+  /** Loading animation; `squircle` by default. */
+  loader?: LoaderStyle;
+  /** Shown while loading in place of a built-in animation. */
+  loading?: ReactNode;
   /** Loaded when it changes (compared by reference). */
   document?: TwinDocument;
   /** Written when it changes (compared by reference), stamped with the time of the write. */
@@ -37,7 +62,7 @@ export interface DigitalTwinProps {
   style?: CSSProperties;
 }
 
-/** The `<digital-twin>` element; the ref is the element, with `write`, `emit`, `select` and `on`. */
+/** The `<digital-twin>` element; the ref is the element, with `write`, `emit`, `openScene`, `back` and `on`. */
 export const DigitalTwin = forwardRef<DigitalTwinElement, DigitalTwinProps>(
   function DigitalTwin(props, ref) {
     const el = useRef<DigitalTwinElement>(null);
@@ -62,6 +87,10 @@ export const DigitalTwin = forwardRef<DigitalTwinElement, DigitalTwinProps>(
       };
     }, []);
 
+    useLayoutEffect(() => {
+      if (props.scenes && el.current) el.current.scenes = props.scenes;
+    }, [props.scenes]);
+
     useEffect(() => {
       if (props.document) el.current?.load(props.document);
     }, [props.document]);
@@ -70,7 +99,7 @@ export const DigitalTwin = forwardRef<DigitalTwinElement, DigitalTwinProps>(
       if (props.signals) el.current?.write(props.signals);
     }, [props.signals]);
 
-    return createElement("digital-twin", {
+    const attributes = {
       ref: el,
       scene: props.scene,
       runtime: props.runtime,
@@ -80,8 +109,11 @@ export const DigitalTwin = forwardRef<DigitalTwinElement, DigitalTwinProps>(
       assets: props.assets,
       exposure: props.exposure,
       backend: props.backend,
+      loader: props.loader,
       class: props.className,
       style: props.style,
-    });
+    };
+    const loading = props.loading && createElement("div", { slot: "loading" }, props.loading);
+    return createElement("digital-twin", attributes, loading);
   },
 );

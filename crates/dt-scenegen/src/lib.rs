@@ -1,6 +1,7 @@
 //! Deterministic factory scenes: a shared mesh library plus placed instances, sized to a part
 //! count. Renderer benchmarks and tests use the same scene from the same seed.
 
+mod detail;
 mod factory;
 pub mod geom;
 

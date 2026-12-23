@@ -1,6 +1,6 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Bindings, Events, Rigid bodies) and records D14 to D16, D23, D31, D33 and D43 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Bindings, Events, Rigid bodies) and records D14 to D16, D23, D31, D33, D43 and D55 in `docs/design.md`.
 
 ## Layout
 
@@ -13,6 +13,7 @@ Signals in, instance state and UI events out: the signal store, the document's e
 - `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
 - `src/layer.rs`: live layers: `Shape` and `Form` with their checks and limits, `LayerChange`, `Layers` (`apply` with limits, `changes` since a `LayersSeen`, `follow` for those changes elsewhere). `src/layer.schema.json` is the schema that agents read; a test keeps both in step.
 - `src/map.rs`: `MapSpec` (`map` nodes): file, stand in the world, first view and `MapPlace`s (nodes or a ground rectangle, color mapping, actions).
+- `src/view.rs`: `CameraSpec` (a name, `eye` and `target`, angles, a part), `ViewSpec`, `TransitionSpec`, and the targets of the `view`, `scene` and `back` actions (D55).
 - `src/physics.rs`: `PhysicsSpec` (the document's `physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
 - `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, `evaluate` per step, `signals` that drive it). Amounts are motion `Drive`s.
 - `src/find.rs`: `find` over a `Graph` and `Live` with a `Query` (D43): words, family, place, properties, marks, signal limits, distance; `Found` counts what each filter let through.

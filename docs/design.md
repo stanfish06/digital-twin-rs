@@ -56,6 +56,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
 | D47 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
 | D48 | Stations run the line by steps in the document | A controller script over the API |
+| D55 | One device draws both scenes of a transition, and jumps leave stops to go back to | A second viewer under a CSS fade |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -810,7 +811,7 @@ decision D30
   infer browser_idle_frame(skip)
   require frame_driver(browser, stage) => device_limits(webgpu_default)
   at crates/dt-viewer/src/stage.rs "pub fn wants_frame"
-  at crates/dt-web/src/web.rs "if !self.stage.wants_frame()"
+  at crates/dt-web/src/web.rs "if !self.show.wants_frame()"
   at packages/web/src/element.ts "this.#queue.splice(0)"
   at packages/react/src/index.tsx "createElement(\"digital-twin\""
 ```
@@ -1325,7 +1326,7 @@ Decision: `{ "map": "site.glb" }` is a widget. It draws a glTF file into the pan
 - **File.** `dt_io::mesh` reads `.glb`: triangles, node names, instances, colors, PNG and JPEG images, unlit materials, quantized positions. It refuses files that need an extension it does not know, and files over 4M vertices, 8M triangles or 268M pixels of images (1 GB decoded), counted before it reserves memory for them. Y up becomes Z up, and positions are kept relative to the middle of the file, so georeferenced files stay exact in f32.
 - **Frame.** `at`, `pivot`, `yaw` and `scale` stand the file in the world, as for scans. With none of them the file is in world coordinates.
 - **Places.** A place is a set of nodes by name, or a rectangle on the ground where the file has no nodes for its buildings. It has a name on the map, a color from a signal (the mappings of bindings) and actions.
-- **Pointer.** Left drag turns the map, right drag moves it, the wheel zooms towards the pointer. The map under the press keeps the drag. A click on a place or its name runs the actions of the place, emits `dt.map.click` and flies the main camera there in 0.9 s, unless `fly` is false. A click beside the site shows all of it again.
+- **Pointer.** Left drag turns the map, right drag moves it, the wheel zooms towards the pointer. The map under the press keeps the drag. A click on a place or its name runs the actions of the place, emits `dt.map.click` and flies the main camera there (D55), unless `fly` is false. A click beside the site shows all of it again.
 - **Main camera.** A dot and a cone mark where the main camera stands and looks; it is hidden when the camera is not over the site.
 - **Drawing.** `dt_renderer::MapPass`: one vertex and index buffer, 4x multisampling, one light, a texture of colors by object, a uniform list of up to 64 rectangles. It writes sRGB with premultiplied alpha into a texture that vello paints as an image. A map is drawn again only when its view, size or colors change. It uses no storage buffers.
 
@@ -1414,4 +1415,38 @@ decision D48
   at crates/dt-data/src/station.rs "pub struct SensorSpec"
   at crates/dt-runtime/src/physics.rs "fn sense("
   at crates/dt-sim/src/rigid.rs "const MAX_LEAN"
+```
+
+## D55. One device draws both scenes of a transition, and jumps leave stops to go back to
+
+Context: a new `scene` tore the viewer down and left a blank canvas until the next one drew, named views cut, and nothing brought back the place that was left. A document could not say where its camera starts.
+
+Decision: `dt_viewer::Show` owns the `Stage` of the open scene, the way to the next one and the way back.
+
+- **Cameras in the document.** `camera` is where the camera starts and `views` are named cameras. A camera is a view's name, `eye` and `target`, angles around a `target` (`yaw`, `pitch` in degrees, `distance`), or a `part`. A place that is restored comes first, then the `view` that the app gave, the document's `camera`, and the first view of the scene file. A later document moves the camera only when its `camera` changed.
+- **Actions.** `view` moves the camera, `scene` opens another scene and `back` returns to the last `stop` or to where the last `scene` was left. A scene is a name that the page registered in `scenes`. A document comes from a runtime, so it cannot give a URL.
+- **Styles.** `fly` (default), `fade`, `dip` through a color, `dither` in 8 x 8 Bayer cells, `wipe` and `cut`, with `seconds`, `color`, `cell` and `angle`. A document's `transition` sets the style of its scene changes. Moves within a scene fly unless the action names another style. The way back uses the style of the way in, and `wipe` runs the other way.
+- **Two scenes on one device.** The old stage stays live while the file loads, and `fly` moves it towards what was clicked. The new stage takes its device, fonts, lighting and signal history. The mix starts when the GPU is done with the new stage's first frame, and `BlendPass` blends two textures of the target's size. A second choice while a scene loads replaces the first. When a scene does not load, the camera flies back and the old scene stays.
+- **Flights.** The path is the one of van Wijk and Nuij (2003), which backs off on long ways; the time follows from its length, 0.5 to 2 s. The camera turns the short way and rises on high flights. A drag or the wheel ends the flight.
+- **Stops.** A jump by the app or an action leaves a stop: scene, camera, selected part and open panels, by part id. Drags leave none. Signals keep their current values on the way back. The list holds 64 stops and survives a restart of the viewer.
+- **Loading.** An animation shows over the canvas while the first scene or the next one loads longer than 0.18 s. The styles are CSS in the element's shadow root, ported from open source loaders, and a `loading` slot takes any other. Those that move only by transform and opacity keep running while the page's thread builds a scene.
+- **Less motion.** With `prefers-reduced-motion` every flight becomes a fade of 0.3 s.
+
+Alternatives:
+
+- A picture of the old canvas faded out by CSS over a new viewer: a second device and canvas, a frozen old scene, and no `dither` or flight in the native viewer.
+- All scenes in one renderer with visibility per scene: every scene stays in GPU memory, and part ids and bindings of one scene reach into the others.
+- Browser history for the way back: it would take the page's own back button.
+
+Consequences: both scenes are in GPU memory, and both are drawn, during a transition. The new scene is built on the page's thread. For the example (20,000 parts, 2,524 in the line) the longest task was 90 ms on an Apple M1 Pro. The native viewer has one scene file and reports `scene` actions in its log. WebGL2 has every style and draws no panels (D38).
+
+```claim
+decision D55
+  at crates/dt-data/src/view.rs "pub enum CameraSpec"
+  at crates/dt-data/src/view.rs "pub struct TransitionSpec"
+  at crates/dt-viewer/src/show.rs "pub struct Show"
+  at crates/dt-viewer/src/show.rs "pub fn back"
+  at crates/dt-viewer/src/camera.rs "pub struct Flight"
+  at crates/dt-renderer/src/blend.rs "pub struct BlendPass"
+  at packages/web/src/element.ts "openScene("
 ```

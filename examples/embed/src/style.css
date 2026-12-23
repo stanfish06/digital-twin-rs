@@ -38,6 +38,17 @@ input[type="number"] {
   border-radius: 6px;
   padding: 4px 6px;
 }
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+select {
+  background: transparent;
+  color: inherit;
+  border: 1px solid #ffffff33;
+  border-radius: 6px;
+  padding: 4px 6px;
+}
 button {
   background: #ffffff14;
   color: inherit;

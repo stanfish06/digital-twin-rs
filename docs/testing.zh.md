@@ -151,6 +151,8 @@ flowchart LR
 | 切换后端 | 将 `backend` 属性由 WebGL2 改为 WebGPU 再改回，孪生每次重启后点击仍能返回零件 |
 | 运行时 | 运行时页面成功连接，运行时的 line 面板显示信号值，点击事件到达页面（`shots/embed/runtime.png`） |
 | 场地地图 | 在 `/site.html` 上点击面板中的地图会产生 `dt.map.click` 事件并移动相机，拖动会旋转地图而相机不变，且没有持续达到 500 ms 的长任务 |
+| 场景 | 在 `/scenes.html` 上，每种过渡样式都能打开第二个场景，并返回相同的相机、选择和面板；文档的 `camera` 为第一个视图，其 `view`、`scene`、`back` 动作可用鼠标触发；无法加载的场景保留旧场景；没有空白画面，且没有持续达到 500 ms 的长任务；WebGL2 支持这些过渡（`shots/embed/scenes-*.png`） |
+| 加载 | 每种加载动画在第一幅画面之前显示并运动，下一个场景加载时动画显示在旧场景上方（`shots/embed/loader-*.png`） |
 
 ## 基准测试
 

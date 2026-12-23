@@ -5,8 +5,6 @@ import { type Page, expect, test } from "@playwright/test";
 // The 3D site map in a panel (record D46), with real pointer input. `make web-embed` writes the map file.
 const SHOTS = resolve(import.meta.dirname, "../../../shots/embed");
 const FREEZE_MS = 500;
-// The flight of the main camera takes 0.9 s.
-const FLIGHT_MS = 1500;
 
 interface MapLabel {
   id: number;
@@ -86,7 +84,9 @@ test("a click on a name flies the main camera there and runs the place's actions
   await page.mouse.click(x, y);
   const event = page.locator('#events li[data-type="dt.map.click"]').first();
   await expect(event).toContainText('"place":"Line 4"');
-  await page.waitForTimeout(FLIGHT_MS);
+  await expect
+    .poll(() => page.evaluate(() => document.querySelector("digital-twin")!.moving()))
+    .toBe(false);
   const after = await eye(page);
   expect(Math.hypot(...after.map((v, i) => v - before.eye[i]!))).toBeGreaterThan(20);
   const now = await map(page);

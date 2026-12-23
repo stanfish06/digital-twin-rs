@@ -1,0 +1,148 @@
+{
+  "camera": {
+    "target": [38.9, 24.5, 3],
+    "yaw": -115,
+    "pitch": 24,
+    "distance": 48
+  },
+  "views": [
+    {
+      "name": "whole line",
+      "camera": {
+        "target": [38.9, 24.5, 3],
+        "yaw": -115,
+        "pitch": 24,
+        "distance": 48
+      }
+    },
+    {
+      "name": "infeed",
+      "camera": {
+        "target": [14.899999999999999, 24.5, 1.2],
+        "yaw": -60,
+        "pitch": 20,
+        "distance": 10
+      }
+    }
+  ],
+  "bindings": [
+    {
+      "id": "motor-temp",
+      "select": {
+        "family": "motor"
+      },
+      "source": "plant/part/{part}/temp",
+      "map": {
+        "thresholds": [
+          [60, "#77AC30"],
+          [80, "#EDB120"]
+        ],
+        "else": "#A2142F"
+      },
+      "target": "color",
+      "opacity": 0.85
+    }
+  ],
+  "panels": [
+    {
+      "id": "line",
+      "place": {
+        "hud": "top-right"
+      },
+      "title": "Line 2",
+      "body": {
+        "column": [
+          {
+            "gauge": "plant/line/speed",
+            "label": "Speed",
+            "unit": "m/min",
+            "min": 0,
+            "max": 120,
+            "digits": 0,
+            "width": 132
+          },
+          {
+            "row": [
+              {
+                "button": "Whole line",
+                "do": [
+                  {
+                    "view": "whole line"
+                  }
+                ]
+              },
+              {
+                "button": "Infeed",
+                "do": [
+                  {
+                    "view": "infeed"
+                  }
+                ]
+              }
+            ],
+            "gap": 8
+          },
+          {
+            "button": "Back to the hall",
+            "do": [
+              {
+                "back": "scene"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "motor-info",
+      "title": "Motor {part}",
+      "rows": [
+        {
+          "gauge": "plant/part/{part}/temp",
+          "label": "Temperature",
+          "unit": "°C",
+          "min": 20,
+          "max": 100,
+          "digits": 1,
+          "width": 120,
+          "colors": {
+            "thresholds": [
+              [60, "#77AC30"],
+              [80, "#EDB120"]
+            ],
+            "else": "#A2142F"
+          }
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "motor"
+      },
+      "do": [
+        {
+          "open": "motor-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
+    }
+  ],
+  "theme": {
+    "glass": {},
+    "radius": 22,
+    "accent": "#4DBEEE",
+    "spring": 0.3,
+    "fade": 0.25
+  }
+}

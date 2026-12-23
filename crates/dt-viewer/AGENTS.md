@@ -6,8 +6,10 @@ Development viewer for `dt-renderer` on the generated factory scene: an interact
 
 - `src/lib.rs`: the library shared with `dt-web` (D30) and the runtime's render thread (D34): `twin`, `present`, `stage`, and natively `prepare` (the generated factory as a `RenderScene` and `Meta`).
 - `src/stage.rs`: `Stage`: renderer, panels, twin, orbit camera and pointer, wheel and key handling; `render` draws a frame into a texture view and `wants_frame` says whether one is needed. `Sky` and `environment` build the environment and lighting.
+- `src/camera.rs`: `Orbit`, `resolve` (a document's `CameraSpec` to an `Orbit`) and `Flight` (D55).
+- `src/show.rs`: `Show`: the open scene's `Stage`, transitions to views and scenes, and the stops that `back` returns to. The owner loads the scene that `take_request` names and calls `open` or `fail`.
 - `src/gpu.rs`: `Backend` (`auto`, `webgpu`, `webgl`), `Gpu::open` with the WebGL2 fallback, and `Screen`, the surface and its configuration.
-- `src/main.rs`: arguments, the winit app over `Stage`, `render_shots`, and the wasm32 entry point.
+- `src/main.rs`: arguments, the winit app over `Show`, `render_shots`, and the wasm32 entry point.
 - `src/prepare.rs`: `prepare`: materials per surface and palette color, the cluster build and `Meta`; native only.
 - `src/twin.rs`: `Twin`: the signal store, document (bindings, panels, rules), open panels, the event bus with the built-in hooks, and the optional runtime connection. `update` runs once a frame before rendering, then `animate` moves the parts of the document's motions (D31) and gives yielding ones their stage's mesh (`dt_data::Shapes`).
 - `src/present.rs`: document nodes to `dt_ui::Node`s with values and history (`Ctx`), panel styles to `dt_ui::Look`, scene entries to `dt_renderer::Path` ribbons (`marks`).
@@ -18,13 +20,15 @@ Development viewer for `dt-renderer` on the generated factory scene: an interact
 - `src/splat.rs`: `SplatManager`: the same for `Document.splats` (`dt.splat.click`); `reference` renders pixels on the CPU for `--probe`.
 - `src/layer.rs`: `LayerManager`: follows `World::layers`, packs the splats of all shapes into one `SplatBuffers`, describes picks (`dt.layer.click`). `src/shape.rs`: a shape to splats.
 - `tests/clicks.rs`: a click on a shape that changes in every frame, through `Stage`.
-- `src/map.rs`: `MapManager`: follows the open `map` nodes: files, each map's own view, drawing on change, picks (`dt.map.click`), the `Goal` for `Stage::fly_to`.
+- `src/map.rs`: `MapManager`: follows the open `map` nodes: files, each map's own view, drawing on change, picks (`dt.map.click`), the `Goal` that the main camera flies to.
 - `src/materials.rs`: maps `dt_scenegen::Surface` and the palette color to a `dt_renderer::Material`.
 
 ## Rules
 
 - `crates/dt-viewer/Cargo.toml` selects target-specific dependencies for the native and wasm32 clients.
 - Natively the viewer builds the scene itself. The browser build loads the scene file written by `--export-scene` from `target/web/scenes` and takes its arguments from the page URL; `make web-viewer` writes both.
+- Move the camera through `Show` (or `World::wish` from inside a twin), so a jump leaves a stop. `Stage::jump` and `Stage::fly` leave none.
+- `--group KEY` shows one group of the factory and the floor around it (`line/2`), also with `--export-scene`.
 - `--hdr` takes a path natively and a file name under `target/web/env` in the browser. `make env-assets` downloads the CC0 test HDRIs into `assets/env` (gitignored).
 - With `--hdr`, the sun comes from the image; `--sun-elevation` and `--sun-azimuth` apply only to the procedural sky.
 - `--shots` fails on any GPU validation error, so a shader that one compiler rejects cannot pass as blank images.

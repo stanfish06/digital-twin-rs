@@ -1133,7 +1133,7 @@ fn conveyor_top(v: u32) -> f32 {
 
 /// Drops group members cut off by the part count, then the groups with no part below them,
 /// and renumbers the rest.
-fn prune(mut groups: Vec<Group>, parts: usize) -> Vec<Group> {
+pub(crate) fn prune(mut groups: Vec<Group>, parts: usize) -> Vec<Group> {
     for g in &mut groups {
         g.parts.retain(|&p| (p as usize) < parts);
     }

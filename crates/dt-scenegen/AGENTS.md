@@ -6,6 +6,7 @@ Generates deterministic factory scenes (shared mesh library plus instances, with
 
 - `src/lib.rs`: `Scene`, `Instance`, `View`, `Surface`, `Group`, `Properties`, the color palette and `role` (readable part type from a mesh name).
 - `src/factory.rs`: `factory(&FactoryParams)` lays out the hall and production lines, and names and groups every part.
+- `src/detail.rs`: `Scene::detail`: one group and the floor around it as a scene of its own, with the same part ids.
 - `src/geom.rs`: part meshes (boxes, prisms, tubes, pipe bends).
 - `src/scan.rs`: `scene-scan` (feature `scan`): a simulated laser scanner in the factory, written as LAZ (`make hall-ready`).
 - `src/map.rs`: `scene-map` (feature `map`): the factory as a `.glb` site map with named line nodes and a textured ground (`make map-ready`).

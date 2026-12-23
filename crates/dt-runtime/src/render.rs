@@ -8,7 +8,8 @@ use dt_api::snapshot::{Aim, CameraSpec, Image, Others, Shot, ShotError, ShotQueu
 use dt_data::{Document, LayersSeen};
 use dt_renderer::{Camera, InstanceStyle, Lighting, RenderScene, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, Settings};
 use dt_scenegen::View;
-use dt_viewer::{LayerManager, Meta, Twin};
+use dt_viewer::camera::resolve;
+use dt_viewer::{LayerManager, Meta, Orbit, Twin};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::sync::mpsc::RecvTimeoutError;
@@ -345,6 +346,16 @@ impl Render {
     fn aim(&self, aim: &Aim, subject: Option<&[usize]>, w: u32, h: u32) -> Result<Camera, ShotError> {
         Ok(match aim {
             Aim::View(name) => {
+                if self.twin.world.document.views.iter().any(|v| v.name == *name) {
+                    let now = self.views.first().map(Orbit::from_view);
+                    return now
+                        .and_then(|now| {
+                            let named = dt_data::CameraSpec::Named(name.clone());
+                            resolve(&named, &now, &self.twin, &self.views)
+                        })
+                        .map(|o| o.camera())
+                        .ok_or_else(|| ShotError::NoView(name.clone()));
+                }
                 let v = self
                     .views
                     .iter()
