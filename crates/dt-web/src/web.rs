@@ -1,7 +1,8 @@
 //! The wasm-bindgen `Viewer` class.
 
 use crate::{Options, button, open_scene, parse_values, write_values};
-use dt_viewer::{Stage, environment, request_device};
+use dt_renderer::Tier;
+use dt_viewer::{AssetFolder, Gpu, Screen, Stage, environment};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
@@ -20,8 +21,7 @@ fn start() {
 
 #[wasm_bindgen]
 pub struct Viewer {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    screen: Screen,
     stage: Stage,
 }
 
@@ -40,55 +40,32 @@ impl Viewer {
         let (scene, meta, twin) = open_scene(&scene, &options).map_err(js_err)?;
         let (env, lighting) = environment(&options.sky(), hdr.as_deref()).map_err(js_err)?;
         let size = (canvas.width().max(1), canvas.height().max(1));
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::BROWSER_WEBGPU;
-        let instance = wgpu::Instance::new(desc);
-        let surface = instance
-            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
-            .map_err(|e| JsError::new(&format!("WebGPU canvas: {e}")))?;
-        let (device, queue) = request_device(&instance, Some(&surface)).await.map_err(js_err)?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| JsError::new(&format!("WebGPU adapter: {e}")))?;
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-            .ok_or_else(|| JsError::new("canvas has no 8-bit unorm format"))?;
-        let view_format = format.add_srgb_suffix();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            view_formats: vec![view_format],
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            width: size.0,
-            height: size.1,
-            desired_maximum_frame_latency: 2,
-            present_mode: wgpu::PresentMode::AutoVsync,
-        };
-        surface.configure(&device, &config);
+        let mut gpu = Gpu::open(
+            options.backend,
+            wgpu::InstanceDescriptor::new_without_display_handle,
+            |instance| {
+                Ok(Some(
+                    instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))?,
+                ))
+            },
+        )
+        .await
+        .map_err(js_err)?;
+        let surface = gpu
+            .surface
+            .take()
+            .ok_or_else(|| JsError::new("the canvas has no surface"))?;
+        let screen = Screen::new(surface, &gpu.adapter, &gpu.device, size).map_err(js_err)?;
+        let format = screen.format;
         let start = options.view.unwrap_or_default();
-        let stage = Stage::new(
-            device,
-            queue,
-            &scene,
-            &env,
-            lighting,
-            meta.views,
-            &start,
-            twin,
-            view_format,
-            size,
+        let mut stage = Stage::new(
+            gpu.device, gpu.queue, &scene, &env, lighting, meta.views, &start, twin, format, size,
         )
         .map_err(js_err)?;
-        Ok(Viewer { surface, config, stage })
+        if let Some(url) = options.assets {
+            stage.set_asset_folder(AssetFolder::Url(url.trim_end_matches('/').into()));
+        }
+        Ok(Viewer { screen, stage })
     }
 
     /// Renders a frame when anything changed or moves; returns whether it rendered. Call once per
@@ -97,17 +74,9 @@ impl Viewer {
         if !self.stage.wants_frame() {
             return false;
         }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => {
-                self.surface.configure(&self.stage.device, &self.config);
-                return false;
-            }
+        let Some((frame, view)) = self.screen.frame(&self.stage.device) else {
+            return false;
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.config.view_formats[0]),
-            ..Default::default()
-        });
         self.stage.render(&view);
         self.stage.queue.present(frame);
         self.stage.finish();
@@ -117,13 +86,11 @@ impl Viewer {
     /// New canvas size in device pixels and device pixels per CSS pixel.
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) {
         self.stage.set_scale(scale);
-        if width == 0 || height == 0 || (width, height) == (self.config.width, self.config.height) {
+        if width == 0 || height == 0 || (width, height) == self.screen.size() {
             self.stage.touch();
             return;
         }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.stage.device, &self.config);
+        self.screen.resize(&self.stage.device, (width, height));
         self.stage.resize((width, height));
     }
 
@@ -231,9 +198,22 @@ impl Viewer {
             .to_string()
     }
 
-    /// The panels on screen with their resolved text and values, as JSON (`dt_ui::Ui::tree`).
+    /// The panels on screen with their resolved text and values, as JSON (`dt_ui::Ui::tree`);
+    /// empty on WebGL2, which draws no panels.
     pub fn panels(&self) -> String {
-        self.stage.ui.tree().to_string()
+        self.stage
+            .ui
+            .as_ref()
+            .map_or_else(|| "[]".into(), |ui| ui.tree().to_string())
+    }
+
+    /// The graphics API in use: "webgpu" or "webgl".
+    pub fn backend(&self) -> String {
+        match self.stage.renderer.tier() {
+            Tier::Core => "webgpu",
+            Tier::WebGl2 => "webgl",
+        }
+        .into()
     }
 
     /// Registers an additional fallback font (TTF/OTF bytes) for HUD text shaping.

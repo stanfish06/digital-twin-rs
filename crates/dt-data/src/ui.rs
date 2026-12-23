@@ -7,6 +7,7 @@
 
 use crate::binding::{Binding, Mapping, Selector};
 use crate::event::Event;
+use crate::map::MapSpec;
 use crate::signal::{Catalog, History, Quality, Sample, SignalId, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -30,7 +31,7 @@ pub struct Document {
     /// Simulation entries (record D17).
     #[serde(default)]
     pub sim: Vec<crate::SimSpec>,
-    /// Scanned point clouds in the scene (record D38).
+    /// Scanned point clouds in the scene (record D45).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scans: Vec<crate::ScanSpec>,
     /// Trained Gaussian splats in the scene (record D9).
@@ -959,6 +960,16 @@ pub enum Node {
         above: f64,
         #[serde(default)]
         colors: Option<Mapping>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// A 3D map of a site from a `.glb` file. Drags turn and move it, the wheel zooms, and it marks
+    /// where the main camera is.
+    Map {
+        /// File below the viewer's scan folder.
+        map: String,
+        #[serde(flatten)]
+        spec: MapSpec,
         #[serde(flatten)]
         boxed: BoxSpec,
     },

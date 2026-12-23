@@ -1,10 +1,10 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events) and records D14 to D16, D23, D25, D26, D31 and D33 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal catalog and latest-value store, bindings resolved to per-instance state, and event types with bounded sink queues. Read `docs/architecture.md` (Signal store, Bindings, Motion, Events, Rigid bodies) and records D14 to D16, D23, D26, D31 and D33 in `docs/design.md`.
 
 ## Layout
 
-- `src/signal.rs`: `Catalog` (path to dense id), `Store` (struct-of-arrays latest values, dirty list, write epochs), `History` (bounded rings for tracked signals, D25), `Sample`, `Quality`.
+- `src/signal.rs`: `Catalog` (path to dense id), `Store` (struct-of-arrays latest values, dirty list, write epochs), `History` (bounded rings for tracked signals), `Sample`, `Quality`.
 - `src/binding.rs`: `Binding` (the scene-file JSON form), `Selector`, `Mapping` (thresholds, scale), `Target` (color, highlight, visible, outline), `map_color`, and `Bindings` (resolved per signal, applied to dirty signals).
 - `src/state.rs`: `InstanceState` and `InstanceStates` with the written range for upload.
 - `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `Bus` (event queue with hooks, D23), `rfc3339`.
@@ -12,7 +12,9 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/sim.rs`: `SimSpec` and its parts (`sim`), `ParamValue` (constant or signal binding).
 - `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
 - `src/layer.rs`: live layers: `Shape` and `Form` with their checks and limits, `LayerChange`, `Layers` (`apply` with limits, `changes` since a `LayersSeen`, `follow` for those changes elsewhere). `src/layer.schema.json` is the schema that agents read; a test keeps both in step.
+- `src/map.rs`: `MapSpec` (`map` nodes): file, stand in the world, first view and `MapPlace`s (nodes or a ground rectangle, color mapping, actions).
 - `src/physics.rs`: `PhysicsSpec` (`physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
+- `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, `evaluate` per step, `signals` that drive it). Amounts are motion `Drive`s.
 - `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (`groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).
 - `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, scans, splats, theme, groups, physics; `all_motions` adds the physics pose motions), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26), `PanelStyle` with `shape: Option<ShapeSpec>`, `Preset`, `DitherSpec`, `DeviceSpec`, `ramp` and `layered`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
 

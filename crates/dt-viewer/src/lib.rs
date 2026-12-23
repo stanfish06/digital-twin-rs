@@ -4,7 +4,9 @@
 //! the generated factory for the renderer.
 
 pub mod assets;
+pub mod gpu;
 pub mod layer;
+pub mod map;
 #[cfg(not(target_arch = "wasm32"))]
 mod materials;
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,11 +21,13 @@ mod stream;
 pub mod twin;
 
 pub use assets::{AssetFolder, Assets};
+pub use gpu::{Backend, Gpu, Screen, request_device};
 pub use layer::LayerManager;
+pub use map::MapManager;
 #[cfg(not(target_arch = "wasm32"))]
 pub use prepare::prepare;
 pub use scan::ScanManager;
 pub use sim::SimManager;
 pub use splat::SplatManager;
-pub use stage::{Button, Meta, Orbit, Sky, Stage, environment, overlays, parse_meta, request_device};
+pub use stage::{Button, Meta, Orbit, Sky, Stage, environment, new_ui, overlays, parse_meta, show_panels};
 pub use twin::Twin;

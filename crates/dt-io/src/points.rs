@@ -22,6 +22,8 @@ pub struct PointCloud {
     pub rgb: Vec<[u16; 3]>,
     pub intensity: Vec<f32>,
     pub class: Vec<u8>,
+    /// The format has these fields in every file, so one that is zero throughout was never measured.
+    pub fixed_fields: bool,
 }
 
 /// Hands the points of a LAS, LAZ, E57 or PLY file, chosen by extension, to `each` block by block,
@@ -63,6 +65,7 @@ fn read_las(path: &Path, each: &mut dyn FnMut(PointCloud) -> Result<()>) -> Resu
             rgb: block.rgb().into_iter().flatten().map(|(r, g, b)| [r, g, b]).collect(),
             intensity: block.intensity().map(f32::from).collect(),
             class: block.classification().collect(),
+            fixed_fields: true,
         };
         for (p, _) in out
             .positions

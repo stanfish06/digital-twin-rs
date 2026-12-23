@@ -9,7 +9,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | ID | Decision | Instead of |
 | --- | --- | --- |
 | D1 | Custom renderer on wgpu, not Bevy | Bevy |
-| D2 | One render path on WebGPU core, no WebGL2 | A WebGL2 fallback renderer |
+| D2 | One render path on WebGPU core | A separate WebGL2 renderer |
 | D3 | Cluster vertex pulling and a visibility buffer | Looped indirect draws per mesh LOD |
 | D4 | The wgpu version follows the slowest UI dependency | The latest wgpu release |
 | D5 | Dense scene tables, no ECS | Bevy ECS |
@@ -44,8 +44,11 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
 | D35 | Rigid-body contacts in the runtime with rapier3d and an exact distance check | Contact detection in each viewer |
 | D36 | Named panel looks: Material 3, ordered dither, color ramps and a device face | One instrument style with free fields only |
-| D38 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
+| D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
+| D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
+| D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
+| D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -80,7 +83,7 @@ decision D1
   at crates/dt-renderer/Cargo.toml "wgpu.workspace = true"
 ```
 
-## D2. One render path on WebGPU core, no WebGL2
+## D2. One render path on WebGPU core
 
 Context:
 
@@ -88,13 +91,13 @@ Context:
 - WebGPU covers 86.7% of global browser usage, plus 3.3% partial (caniuse).
 - Gaps: Firefox stable has no WebGPU on Linux. Chrome on Linux enables it by default only on Intel Gen12+ and NVIDIA GPUs.
 
-Decision: every target runs one render path on WebGPU core features and default limits. A native fast path is added on top only after a measurement shows a gain on a named scene.
+Decision: every target with WebGPU, Vulkan, Metal or DX12 runs one render path on WebGPU core features and default limits. A native fast path is added on top only after a measurement shows a gain on a named scene. This record first ruled out WebGL2 as well; D38 replaces that part.
 
 Alternatives:
 
-- A WebGL2 fallback: without storage buffers and compute it needs a second, CPU-driven renderer.
+- A separate WebGL2 renderer with its own passes and shaders: every material, shadow and overlay change would be made twice.
 
-Consequences: users in those gaps get no browser view.
+Consequences: a new pass must run within WebGPU core limits, and D38 says what it needs to run on WebGL2 too.
 
 Sources: [research/renderer-core.md](research/renderer-core.md).
 
@@ -102,9 +105,8 @@ Sources: [research/renderer-core.md](research/renderer-core.md).
 fun device_limits() -> policy
 decision D2
   infer device_limits(webgpu_default)
-  forbid renderer_backend(webgl2)
-  at crates/dt-viewer/src/stage.rs "required_features: wgpu::Features::empty()"
-  at crates/dt-viewer/src/stage.rs "required_limits: wgpu::Limits::default()"
+  at crates/dt-viewer/src/gpu.rs "required_features: wgpu::Features::empty()"
+  at crates/dt-viewer/src/gpu.rs "device_with(&adapter, wgpu::Limits::default())"
 ```
 
 ## D3. Cluster vertex pulling and a visibility buffer
@@ -236,9 +238,9 @@ Context:
 - COPC is one LAZ 1.4 file with an octree, readable by byte range. `copc-streaming` 0.2.0 fetches hierarchy pages and chunks asynchronously and builds for wasm.
 - The compute rasterizer of Schuetz et al. draws 1B points in 1.9 ms with LOD on an RTX 3090 at 2560x1140. It needs 64-bit atomic min, which wgpu offers on native only. No 4K or mid-range figure exists.
 - Scans are context in a factory scene.
-- D38 draws disks, and a disk takes a fit over the 16 nearest neighbours of its point: about 1.5M points a second on an Apple M1 Pro with all cores.
+- D45 draws disks, and a disk takes a fit over the 16 nearest neighbours of its point: about 1.5M points a second on an Apple M1 Pro with all cores.
 
-Decision: `scan-convert` fits a scan once and writes a tree of disks into one `.dtscan` file, and the viewer reads the parts of that file which the camera needs, on both targets, through the disk passes of D38. The first plan was to stream COPC and fit its nodes in the viewer.
+Decision: `scan-convert` fits a scan once and writes a tree of disks into one `.dtscan` file, and the viewer reads the parts of that file which the camera needs, on both targets, through the disk passes of D45. The first plan was to stream COPC and fit its nodes in the viewer.
 
 - **Tree.** Leaves hold runs of up to 4,096 disks along a Z-order curve. Every 8 neighbours merge into one coarser chunk of at most 4,096 disks, one per filled cell of the finest grid that allows it, up to one root. A merged disk stands on a measured point, so a click names one from afar too. Children replace their parent, and the coarser levels add about 14% to the file.
 - **File.** The index is at the end; a chunk is 16 bytes a disk and 4 bytes for its point's number in the source. The viewer reads the head, the index and then chunks, neighbours in one request.
@@ -272,7 +274,7 @@ Context:
 - Shared depth, picking IDs, clipping and color handling all need changes inside the splat passes.
 - Spark's rule of thumb is 1M to 5M splats on a computer. No 4K figure exists.
 
-Decision: write the splat passes in-house, for trained splats only; point clouds take the unsorted path of D38.
+Decision: write the splat passes in-house, for trained splats only; point clouds take the unsorted path of D45.
 
 - **Files.** `dt-io` reads all three formats into one 32-byte form, in chunks of 4,096 neighbors that are ordered by what each splat adds to the picture (opacity times area). Color coefficients up to degree 3 take 48 bytes more.
 - **Order.** Each frame a compute pass projects the splats of visible chunks and writes a 20-bit distance key; a 4-bit radix sort ported from the PlayCanvas engine (MIT) orders all placements together. It needs at most 5 storage buffers, no subgroups and no waiting between workgroups.
@@ -280,7 +282,7 @@ Decision: write the splat passes in-house, for trained splats only; point clouds
 - **Depth.** Opaque parts and scans hide splats per pixel. Where splats cover more than half of a pixel, their mean depth hides paths, particles and panels.
 - **Budget.** At most `Settings.splat_budget` splats are drawn, 2M by default. Past it every chunk leaves out the same share, its least visible splats first.
 - **Updates.** `SplatBuffers::write_chunk` replaces one chunk of a placement without touching the others, so that splats can arrive while the scene is on screen.
-- **Document.** `splats` lists a file with the placement of D38, a `visible` value or signal, and `obstacle`: grid cells of a simulation (D17) are solid where splats at least half opaque cover a tenth of a cell face, so a stray splat blocks nothing.
+- **Document.** `splats` lists a file with the placement of D45, a `visible` value or signal, and `obstacle`: grid cells of a simulation (D17) are solid where splats at least half opaque cover a tenth of a cell face, so a stray splat blocks nothing.
 - **Pick.** `dt.splat.click` names the splat that adds the most light to the pixel, by its index in the source file.
 
 Alternatives:
@@ -291,7 +293,7 @@ Alternatives:
 - Compositing after tone mapping, planned here at first: particles and panels in front of splats would need a second path after it.
 - One instance of six vertices per splat: 3.9M splats took 63 ms a frame, against 46 ms with indexed batches of 1,024.
 
-Consequences: on an Apple M1 Pro at 1600 x 900 the median frame is 13 ms without splats, 17 ms with 1.0M, 26 ms with 1.9M and 46 ms with 3.9M drawn. The sort takes 3 ms of the last one; vertices and blending take the rest. There is no LOD tree: the budget only drops small splats, so a scene far above it loses detail near the camera too. Splats show the light of their photos, cast no shadows and take none. Views that the photos do not cover show wrong colors. The browser unpacks a file on its main thread: 0.2 s for 194,000 splats with the download, so files of millions stop the page for seconds.
+Consequences: on an Apple M1 Pro at 1600 x 900 the median frame is 13 ms without splats, 17 ms with 1.0M, 26 ms with 1.9M and 46 ms with 3.9M drawn. The sort takes 3 ms of the last one; vertices and blending take the rest. There is no LOD tree: the budget only drops small splats, so a scene far above it loses detail near the camera too. Splats show the light of their photos, cast no shadows and take none. Views that the photos do not cover show wrong colors. The browser unpacks a file on its main thread: 0.2 s for 194,000 splats with the download, so files of millions stop the page for seconds. WebGL2 (D38) draws no splats, as projecting and sorting them take compute shaders.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
 
@@ -570,7 +572,7 @@ decision D20
   infer shadow_cascades(4)
   require shadow_cull(cluster) => mesh_draw_scheme(cluster_vertex_pulling)
   at crates/dt-renderer/src/shadow.rs "CASCADES: usize = 4"
-  at crates/dt-renderer/src/renderer.rs "self.cull(encoder, &self.shadow, k + 1)"
+  at crates/dt-renderer/src/renderer.rs "cull(encoder, k + 1);"
 ```
 
 ## D21. Image-based lighting with the sun extracted from the environment
@@ -632,7 +634,7 @@ Alternatives:
 
 - Callbacks owned by each widget: behavior would live in code only, the runtime could not change it, and a value one widget produces would have no path to another widget or to a binding.
 
-Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events.
+Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events. The runtime's physics thread is one such reader: it runs the actions of a pressed button that set an input of its own forces (D37).
 
 Sources: [research/ui-layer.md](research/ui-layer.md) (section 8).
 
@@ -945,7 +947,7 @@ Alternatives:
 - Trimesh shapes: parry has no trimesh-trimesh contact query, and hulls are within the tolerance needed.
 - A new instance-transform message for poses: signals reuse the store, batches and the motion path.
 
-Consequences: only moving bodies are visited, and an idle step skips rapier (0.01 ms). On an Apple M1 Pro (release), the 20 000-part factory with `documents/physics.json` has 2 532 bodies; with all 32 robots moving and 20 crates falling a step takes 0.41 ms p50 back to back and 2.2 to 2.4 ms p50 (4 to 5 ms p95) at the runtime's pace, as the CPU wakes from the 16 ms sleep with a lower clock and cold caches. A fence grid is a solid panel, and kinematic bodies pass through static parts while reporting the contact. The browser build does not link rapier: only `dt-runtime` enables the `dt-sim` `rigid` feature.
+Consequences: only moving bodies are visited, and an idle step skips rapier (0.01 ms). On an Apple M1 Pro (release), the 20 000-part factory with `documents/physics.json` has 2 532 bodies; with all 32 robots moving and 20 crates falling a step takes 0.41 ms p50 back to back and 2.2 to 2.4 ms p50 (4 to 5 ms p95) at the runtime's pace, as the CPU wakes from the 16 ms sleep with a lower clock and cold caches. A fence grid is a solid panel, and kinematic bodies pass through static parts while reporting the contact. Motions that run on time (`rate`, `wave`, `integrate`) follow the runtime's clock in the contact test and each viewer's own clock on screen, so such a body can be drawn away from where its contacts are found; drive a body whose contacts matter with signals. The browser build does not link rapier: only `dt-runtime` enables the `dt-sim` `rigid` feature.
 
 ```claim
 fun physics_owner() -> process
@@ -998,38 +1000,80 @@ decision D36
   at crates/dt-viewer/src/present.rs "fn preset_text_reads_on_every_color_its_panel_can_show"
 ```
 
-## D38. Point clouds as oriented Gaussian disks, drawn without sorting
+## D37. Forces from document entries, and contact forces from the solver
 
-Context: a twin has to show laser scans next to the CAD model: they hide each other, a click returns the scanned point, and particles go around scanned objects. Scans arrive as LAS, LAZ, E57 or PLY: points without a surface. Trained Gaussian splats come from photos and need a sort per frame (D9).
+Context: a production line is simulated by parts acting on each other: a push moves a crate, a gripper loses one that is too heavy, a press yields a blank past a force. D35 reports contacts but nothing in a document can push a body, and a contact does not say how hard it is.
 
-Decision: `dt-io` fits each point with a flat Gaussian disk and `dt-renderer` draws the disks in two passes that need no order.
+Decision: a document's `physics` entry lists `forces` on dynamic bodies, evaluated by the runtime before each step, and every contact carries the normal force the solver applied.
 
-- **Fit.** The 16 nearest neighbours of a point give a plane, a long axis and the local point spacing. The disk lies in that plane with a standard deviation of 0.6 spacings. Points whose spacing is over 4 times that of their neighbours are dropped, and no disk is over 8 times the median. A disk takes 16 bytes; a chunk holds 4,096 of them, coarse to fine, with the length of the prefix that fills each cell size.
-- **Draw.** The first pass writes depth and a disk id. The second moves the disks one radius toward the eye, tests them against that depth and adds weight * color and weight; a full-screen pass divides the two (Botsch et al. 2005). Per chunk the CPU picks the prefix whose cells project to at most 1.5 pixels; past 2M disks all chunks get coarser (D8).
-- **Color.** Scan colors are photos of a lit room. The resolve pass inverts the exposure and the tone curve (D22), so that they show as captured. Intensity, height, class and a solid color are shaded by the disk normal instead.
-- **Document.** `scans` lists a file, a placement (`at`, `pivot`, `yaw`, `up`, `scale`), what colors it, a `visible` value or signal, and `obstacle`. The placement is computed in f64, as georeferenced scans lie millions of meters from their origin. The document only names files below the viewer's own scan folder; names that lead out of it are refused.
-- **Pick.** `dt.scan.click` carries the point's index and coordinates in the source file. The part click of the same press reports no part, so it clears the selection as empty space does.
-- **Particles.** Grid cells of a simulation (D17) that hold enough points of an `obstacle` scan are solid; the points must lie closer together than the cells, and the viewer logs a warning when they do not. Hiding a scan does not change the air.
+- **Laws.** An entry selects parts and gives one of `push` (N, world or part axes), `spring` (stiffness and damping to a world point or another body, which feels the opposite force) and `drag` (quadratic, toward a flow). Amounts are constants, signals, rates or waves, as in motion steps (D31).
+- **Stability.** Forces are held constant over a step, so a stiff spring gains energy each step. An entry whose springs exceed `MAX_SPRING_LOAD` on a body is refused with the ratio. At 60 Hz a spring at the center of mass may reach 3 600 N/m per kg. Drag too strong for the step is scaled down to approach its balance without passing it. Stiffer ties belong in the solver as joints.
+- **Sleep.** A body wakes when its total force changes, so a crate held by friction under a steady push sleeps. A body that nothing carries stays awake until its forces balance within 0.01 m/s² and its torques within 0.01 rad/s².
+- **Readings.** `force` on `dt.contact.begin` and in `/v1/physics/contacts`, and their sum per body as `physics/{part}/force`: the weight of a crate at rest. A body entry's `force_limit` emits `dt.force.over`, and `dt.force.clear` below 90% of it; `physics.rules` run on both.
+- **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force. No other signal is written, so D16 holds.
 
 Alternatives:
 
-- Convert the points to splats and use the splat path of D9: disks of a scan are opaque, so the sort buys nothing, and a converted scan scores 19.56 dB PSNR where a trained model reaches 27.43 dB (GARD-GS, MatrixCity Aerial).
-- Points as squares with eye-dome lighting, as D8 planned: nearby surfaces fall apart into squares, and there are no normals for shading.
-- Mesh reconstruction: it closes openings that the scan left open and drops thin parts such as cables.
-- Automatic alignment with the CAD model: left for later; the placement in the document is set by hand.
+- A route that applies a force for one step, like `:impulse`: a client would have to call it 60 times per second, and the force would stop with the connection. An entry with a signal keeps acting.
+- Sending viewer writes to the runtime: every `set` and `toggle` would reach the hub, which D16 rules out.
+- Rapier's `total_impulse_magnitude` as the reading: it adds manifold points the solver left out of the step, which keep an older impulse. A crate that had slid read 13% over its weight.
 
-Consequences: on an Apple M1 Pro at 1600 x 900, 5.6M points in two scans add 1.9 ms to the median frame seen from outside and 4.7 ms from inside the room. The viewer keeps a copy of the chunks in GPU memory for picks; D8 says which are loaded. Scans cast no shadows and take no ambient occlusion. A surface that the scanner missed stays open. The embedded viewer (`dt-web`) and the runtime's snapshots do not draw scans yet.
-
-Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
+Consequences: contacts end on time after a bounce, because old impulses no longer hold them. An impact is averaged over one step, so its peak depends on `rate_hz`. Friction is not part of the reading. A crate on an undamped spring swings and stays awake, which costs one body per step. Static and kinematic bodies ignore forces, so an entry that selects one is refused.
 
 ```claim
+fun force_owner() -> process
+decision D37
+  infer force_owner(runtime)
+  infer force_reading(solved_impulse)
+  infer force_input(button_event)
+  require force_owner(?p) => physics_owner(?p)
+  at crates/dt-data/src/force.rs "pub fn resolve("
+  at crates/dt-sim/src/rigid.rs "pub fn apply_forces("
+  at crates/dt-sim/src/rigid.rs "fn solved_impulse("
+  at crates/dt-runtime/src/physics.rs "fn check_springs("
+  at crates/dt-runtime/src/physics.rs "fn buttons(&mut self)"
+```
+
+## D38. WebGL2 fallback with CPU culling over data textures
+
+Context: the viewer and the `<digital-twin>` element failed to start in a browser without WebGPU (the gaps listed in D2, and any page not served over https or from localhost). The owner asked for a WebGL2 fallback: the 3D scene first, panels after it. This replaces the part of D2 that ruled WebGL2 out. WebGL2 has no storage buffers, no compute and no indirect draws, which the cull, the particle solver and the panel painter (vello) use.
+
+Decision: one renderer with two tiers. `Tier::of` reads the tier from the device limits.
+
+- **Tables.** Shaders read instances, meshes, clusters, vertices, triangles, materials and the visible list through `load_*` functions. `Tier::Core` links `fetch_storage.wgsl` (storage buffers), `Tier::WebGl2` `fetch_texture.wgsl` (integer textures 2048 texels wide). The raster, shading and outline shaders are the same source on both.
+- **Culling.** `cull.rs` runs the tests of `select.wgsl` and `cull.wgsl` on the CPU (frustum, minimum size, LOD, cluster frustum) for the camera and every cascade, and writes one visible list. It runs again only when a view or an instance changed. Each pass then draws once per cluster size class.
+- **Other passes.** The environment bake, ambient occlusion and picking are fragment passes on both tiers.
+- **Depth.** wgpu's GL backend gives a depth texture GL's default mipmapped filter, which leaves it incomplete, so `textureLoad` returns 0. Shaders that run on WebGL2 read depth with `textureSampleLevel` through a non-filtering nearest sampler.
+- **Particles.** Without compute, `ParticleSolver` steps at most 16 384 particles on the CPU with a port of `advect.wgsl`. Warm-up is spread over frames at 8 ms each.
+- **Choice of backend.** `dt_viewer::gpu::Gpu::open` takes `auto`, `webgpu` or `webgl`. `auto` tries WebGPU and falls back with a warning in the log. The option is `--backend` in the viewer and the `backend` attribute on the element. A canvas keeps the first context type it is given, so the WebGPU surface is made only after a device exists, and the element makes a new canvas on each restart. Natively `webgl` runs the WebGL2 code path on the platform's API.
+
+Alternatives:
+
+- A second renderer for WebGL2: two sets of material, shadow and overlay shaders to keep equal.
+- One draw per mesh with instancing: draw count grows with meshes and LODs, and the cluster shading path could not be shared.
+- Uniform buffers for the tables: WebGL2 guarantees 16 KB per binding, 256 instances.
+- Transform feedback for particles: wgpu does not expose it.
+- A second wasm module with only WebGL2: saves WebGPU users the download below, but both builds have to be published and picked before loading.
+
+Consequences: UI panels are not drawn on WebGL2 and `panels()` returns an empty list; their painter needs a replacement without compute. The overlay shader still reads depth with `textureLoad` and has to follow the depth rule then. The dt-web module grows from 9.2 to 13.3 MB (2.4 to 3.6 MB gzipped) for every browser. On the development machine (Apple M1 Pro, Chrome, camera orbiting, so the CPU culls every frame) the median frame at 1920x1080 is 8.3 ms at 20 000 parts and 8.7 ms at 100 000, the same as WebGPU within 0.2 ms. At 3840x2160 it is 30 and 34 ms, against 24 and 28 ms with WebGPU. The cull takes about 1 ms of CPU time a frame at 20 000 parts and 4 ms at 100 000. GL maps clip depth from [-1, 1], which loses most of the reverse-Z precision far away: by calculation a recovered distance is off by up to 5 mm at 100 m and 84 mm at 400 m, so surfaces closer together than that can flicker and picked positions carry the same error. `make webgl-check` compares the named views: at most 0.02% of pixels differ by more than 8 of 255 from WebGPU.
+
+```claim
+fun cull_processor(tier) -> processor
+fun scene_table(tier) -> storage
 decision D38
-  at crates/dt-io/src/fit.rs "fn frame"
-  at crates/dt-renderer/src/scan.rs "fn keep"
-  at crates/dt-renderer/src/shaders/tone.wgsl "fn undo_pbr_neutral"
-  at crates/dt-data/src/scan.rs "pub fn placement"
-  at crates/dt-sim/src/obstacle.rs "pub fn occupied_cells"
-  at crates/dt-viewer/src/assets.rs "fn check_name"
+  infer cull_processor(core, gpu)
+  infer cull_processor(webgl2, cpu)
+  infer scene_table(core, storage_buffer)
+  infer scene_table(webgl2, data_texture)
+  infer browser_fallback(webgl2)
+  infer cpu_particle_limit(16384)
+  forbid panel_painter(webgl2)
+  at crates/dt-renderer/src/table.rs "pub fn of(device: &wgpu::Device) -> Self"
+  at crates/dt-renderer/src/cull.rs "pub struct CpuCull"
+  at crates/dt-renderer/src/renderer.rs "fn shaders_translate_for_webgl2"
+  at crates/dt-sim/src/particles.rs "pub const MAX_CPU_PARTICLES: u32 = 16_384"
+  at crates/dt-viewer/src/gpu.rs "drawing with WebGL2"
+  at packages/web/src/element.ts "this.getAttribute(\"backend\")"
 ```
 
 ## D41. Live layers: shapes that a program sends, drawn as splats
@@ -1052,7 +1096,7 @@ Alternatives:
 - Shapes in the document: a `PUT` of the document resolves all bindings and panels again and drops an agent's shapes when a person edits it.
 - Splats made in the runtime: a tube of 200 bytes of JSON would travel as 1 MB, on every change.
 
-Consequences: on an Apple M1 Pro at 1600 x 900, a scene of 13 shapes (170,000 splats) with one moving and one following signals at 30 Hz adds 1 to 3 ms to the median frame, and 1,000 more spheres (600,000 splats) another 0.5 ms. Edges are as soft as a cell is wide (0.6 cm or more), which shows from up close. Shapes cast and take no shadows; `shade` darkens faces that look away from the sun. Shapes have no text, which stays in panels, and do not follow moving parts. Layers end with the runtime. Anyone who reaches the API can change them, as the rest of it (D12).
+Consequences: on an Apple M1 Pro at 1600 x 900, a scene of 13 shapes (170,000 splats) with one moving and one following signals at 30 Hz adds 1 to 3 ms to the median frame, and 1,000 more spheres (600,000 splats) another 0.5 ms. Edges are as soft as a cell is wide (0.6 cm or more), which shows from up close. Shapes cast and take no shadows; `shade` darkens faces that look away from the sun. Shapes have no text, which stays in panels, and do not follow moving parts. Layers end with the runtime. WebGL2 draws no splats (D38) and so no layers. Anyone who reaches the API can change them, as the rest of it (D12).
 
 ```claim
 decision D41
@@ -1062,4 +1106,69 @@ decision D41
   at crates/dt-viewer/src/layer.rs "pub const PER_FRAME"
   at crates/dt-viewer/tests/clicks.rs "fn a_click_finds_a_shape_that_changes_in_every_frame"
   at crates/dt-api/tests/layers.rs "fn changes_reach_viewers_and_bad_shapes_do_not"
+```
+
+## D45. Point clouds as oriented Gaussian disks, drawn without sorting
+
+Context: a twin has to show laser scans next to the CAD model: they hide each other, a click returns the scanned point, and particles go around scanned objects. Scans arrive as LAS, LAZ, E57 or PLY: points without a surface. Trained Gaussian splats come from photos and need a sort per frame (D9).
+
+Decision: `dt-io` fits each point with a flat Gaussian disk and `dt-renderer` draws the disks in two passes that need no order.
+
+- **Fit.** The 16 nearest neighbours of a point give a plane, a long axis and the local point spacing. The disk lies in that plane with a standard deviation of 0.6 spacings. Points whose spacing is over 4 times that of their neighbours are dropped, and no disk is over 8 times the median. A disk takes 16 bytes; a chunk holds 4,096 of them, coarse to fine, with the length of the prefix that fills each cell size.
+- **Draw.** The first pass writes depth and a disk id. The second moves the disks one radius toward the eye, tests them against that depth and adds weight * color and weight; a full-screen pass divides the two (Botsch et al. 2005). Per chunk the CPU picks the prefix whose cells project to at most 1.5 pixels; past 2M disks all chunks get coarser (D8).
+- **Color.** Scan colors are photos of a lit room. The resolve pass inverts the exposure and the tone curve (D22), so that they show as captured. Intensity, height, class and a solid color are shaded by the disk normal instead.
+- **Document.** `scans` lists a file, a placement (`at`, `pivot`, `yaw`, `up`, `scale`), what colors it, a `visible` value or signal, and `obstacle`. The placement is computed in f64, as georeferenced scans lie millions of meters from their origin. The document only names files below the viewer's own scan folder; names that lead out of it are refused.
+- **Pick.** `dt.scan.click` carries the point's index and coordinates in the source file. The part click of the same press reports no part, so it clears the selection as empty space does.
+- **Particles.** Grid cells of a simulation (D17) that hold enough points of an `obstacle` scan are solid; the points must lie closer together than the cells, and the viewer logs a warning when they do not. Hiding a scan does not change the air.
+
+Alternatives:
+
+- Convert the points to splats and use the splat path of D9: disks of a scan are opaque, so the sort buys nothing, and a converted scan scores 19.56 dB PSNR where a trained model reaches 27.43 dB (GARD-GS, MatrixCity Aerial).
+- Points as squares with eye-dome lighting, as D8 planned: nearby surfaces fall apart into squares, and there are no normals for shading.
+- Mesh reconstruction: it closes openings that the scan left open and drops thin parts such as cables.
+- Automatic alignment with the CAD model: left for later; the placement in the document is set by hand.
+
+Consequences: on an Apple M1 Pro at 1600 x 900, 5.6M points in two scans add 1.9 ms to the median frame seen from outside and 4.7 ms from inside the room. The viewer keeps a copy of the chunks in GPU memory for picks; D8 says which are loaded. Scans cast no shadows and take no ambient occlusion. A surface that the scanner missed stays open. WebGL2 (D38) draws no scans, as the disks are read from storage buffers. The embedded viewer loads them from the folder that its `assets` names; the runtime's snapshots do not draw scans yet.
+
+Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
+
+```claim
+decision D45
+  at crates/dt-io/src/fit.rs "fn frame"
+  at crates/dt-renderer/src/scan.rs "fn keep"
+  at crates/dt-renderer/src/shaders/tone.wgsl "fn undo_pbr_neutral"
+  at crates/dt-data/src/scan.rs "pub fn placement"
+  at crates/dt-sim/src/obstacle.rs "pub fn occupied_cells"
+  at crates/dt-viewer/src/assets.rs "fn check_name"
+```
+
+## D46. Site maps: a mesh file drawn inside a panel
+
+Context: a panel should show the whole site in 3D from a mesh, such as the export of a planning tool or a model made from aerial photos, and lead the user around the twin. The main scene holds the CAD model in full detail; the site around it is coarse, textured and often in another frame.
+
+Decision: `{ "map": "site.glb" }` is a widget. It draws a glTF file into the panel with its own small pass, apart from the scene.
+
+- **File.** `dt_io::mesh` reads `.glb`: triangles, node names, instances, colors, PNG and JPEG images, unlit materials, quantized positions. It refuses files that need an extension it does not know, and files over 4M vertices, 8M triangles or 268M pixels of images (1 GB decoded), counted before it reserves memory for them. Y up becomes Z up, and positions are kept relative to the middle of the file, so georeferenced files stay exact in f32.
+- **Frame.** `at`, `pivot`, `yaw` and `scale` stand the file in the world, as for scans. With none of them the file is in world coordinates.
+- **Places.** A place is a set of nodes by name, or a rectangle on the ground where the file has no nodes for its buildings. It has a name on the map, a color from a signal (the mappings of bindings) and actions.
+- **Pointer.** Left drag turns the map, right drag moves it, the wheel zooms towards the pointer. The map under the press keeps the drag. A click on a place or its name runs the actions of the place, emits `dt.map.click` and flies the main camera there in 0.9 s, unless `fly` is false. A click beside the site shows all of it again.
+- **Main camera.** A dot and a cone mark where the main camera stands and looks; it is hidden when the camera is not over the site.
+- **Drawing.** `dt_renderer::MapPass`: one vertex and index buffer, 4x multisampling, one light, a texture of colors by object, a uniform list of up to 64 rectangles. It writes sRGB with premultiplied alpha into a texture that vello paints as an image. A map is drawn again only when its view, size or colors change. It uses no storage buffers.
+
+Alternatives:
+
+- The site in the main scene, with a second camera: the renderer would run its culling, shadows and material passes twice, and the scene has no image textures.
+- A picture of the site from above: no depth, no turning, and places have to be drawn over it by hand.
+- A web map library over the canvas: only in the browser, and outside of panels in the 3D scene.
+- 3D Tiles and earth coordinates: needed for cities, not for a site that fits in one file.
+
+Consequences: on an Apple M1 Pro at 1600 x 900, a map of 1.4M triangles at 480 x 330 pixels adds about 1.5 ms to the median frame while it turns and nothing while it stands still. The first map compiles its shaders on a thread, which takes half a second on a machine that has not done so before. Browsers read the file on the page's thread: 0.2 s for that map. The whole file is in memory. A snapshot (D34) shows a note in place of the map, as the runtime has no folder of files. WebGL2 draws no panels (D38), so it shows no maps.
+
+```claim
+decision D46
+  at crates/dt-io/src/mesh.rs "pub fn from_bytes"
+  at crates/dt-data/src/map.rs "pub struct MapSpec"
+  at crates/dt-renderer/src/map.rs "pub struct MapPass"
+  at crates/dt-viewer/src/map.rs "pub fn click"
+  at crates/dt-ui/src/lib.rs "pub fn set_map"
 ```

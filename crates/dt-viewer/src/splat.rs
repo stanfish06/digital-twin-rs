@@ -5,7 +5,7 @@ use crate::assets::{Asset, AssetFolder, Library, unique};
 use crate::twin::Twin;
 use dt_data::SplatSpec;
 use dt_io::splat::{CHUNK_SPLATS, CUTOFF, Splat, Splats, sh_words};
-use dt_renderer::{Camera, Renderer, SPLAT_CHUNK, SplatBuffers, SplatDraw, SplatHit};
+use dt_renderer::{Camera, Renderer, SPLAT_CHUNK, SplatBuffers, SplatDraw, SplatHit, Tier};
 use dt_sim::ObstacleBox;
 use glam::{Mat2, Mat3, Vec2, Vec3};
 
@@ -106,7 +106,7 @@ impl SplatManager {
 
     /// Follows the document: requests and drops files and takes in loaded ones. Returns whether the
     /// renderer needs the draws again, because a placement or a visibility changed.
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, twin: &mut Twin) -> bool {
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tier: Tier, twin: &mut Twin) -> bool {
         // (id, splats) to report as `splat/<id>/loaded` and `count`.
         let mut news: Vec<(String, usize)> = Vec::new();
         let changed = self.given != twin.world.document.splats;
@@ -119,7 +119,7 @@ impl SplatManager {
             let gone = self.specs.iter().filter(|a| specs.iter().all(|b| a.id != b.id));
             news.extend(gone.map(|s| (s.id.clone(), 0)));
             self.specs = specs;
-            self.files.want(self.specs.iter().map(|s| s.source.as_str()));
+            self.files.want(self.specs.iter().map(|s| s.source.as_str()), tier);
             self.stale = true;
         }
         let arrived = self.files.poll(|name, splats| {

@@ -79,10 +79,24 @@ enum Format {
 /// The vertex list of a file whose header has been read.
 struct Vertices<'a> {
     format: Format,
+    /// See `trained_antialiased`.
+    antialiased: bool,
     props: Vec<Property>,
     count: usize,
     stride: usize,
     body: &'a [u8],
+}
+
+/// What a header comment says about training with a filter that dims splats smaller than a pixel:
+/// Postshot writes `postshot.anti_aliasing=1`, Brush and splat-transform `SplatRenderMode: mip`.
+fn trained_antialiased(comment: &str) -> Option<bool> {
+    let c = comment.trim().to_ascii_lowercase();
+    let value = |key: &str| c.strip_prefix(key).map(str::trim);
+    match (value("splatrendermode:"), value("postshot.anti_aliasing=")) {
+        (Some("mip"), _) | (_, Some("1")) => Some(true),
+        (Some("default" | "2dgs"), _) | (_, Some("0")) => Some(false),
+        _ => None,
+    }
 }
 
 /// Splats of degree 4 have 87. Looking up names is quadratic in this.
@@ -100,6 +114,7 @@ fn parse(bytes: &[u8]) -> Result<Vertices<'_>> {
     };
     ensure!(line()? == "ply", "not a PLY file");
     let mut format = None;
+    let mut antialiased = false;
     let mut props: Vec<Property> = Vec::new();
     let mut count = 0usize;
     let mut stride = 0usize;
@@ -143,12 +158,15 @@ fn parse(bytes: &[u8]) -> Result<Vertices<'_>> {
                 });
                 stride += kind.size();
             }
+            // The last comment that says it counts, as in the tools that write them.
+            Some("comment") => antialiased = trained_antialiased(&l["comment".len()..]).unwrap_or(antialiased),
             Some("end_header") => break,
             _ => {}
         }
     }
     Ok(Vertices {
         format: format.context("PLY header names no format")?,
+        antialiased,
         props,
         count,
         stride,
@@ -218,7 +236,7 @@ pub fn read_splats(bytes: &[u8]) -> Result<Builder> {
     let degree = (0..=4)
         .find(|d| sh_coeffs(*d) * 3 == rest.len())
         .with_context(|| format!("PLY splats with {} f_rest values", rest.len()))?;
-    let mut out = Builder::new(degree, false, false);
+    let mut out = Builder::new(degree, v.antialiased, false);
     v.each(|get| {
         let vec = |i: [usize; 3]| Vec3::from_array(i.map(|i| get(i) as f32));
         let mut sh = [Vec3::ZERO; SH_COEFFS];

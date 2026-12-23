@@ -4,13 +4,13 @@ use crate::device::{self, Device};
 use crate::dither::{self, Dither};
 use crate::shape::{self, Shape};
 use crate::{
-    Align, Background, Boxed, ButtonVariant, Fonts, Format, Justify, Kind, Look, Material, Node, Size, Text, Value,
-    VectorLayer, color, draw_text,
+    Align, Background, Boxed, ButtonVariant, Fonts, Format, Justify, Kind, Look, MapFace, MapLabel, Material, Node,
+    Size, Text, Value, VectorLayer, color, draw_text,
 };
 use std::collections::HashMap;
 use taffy::prelude::*;
 use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Line, Point, Rect, RoundedRect, RoundedRectRadii, Stroke};
-use vello::peniko::{Fill, Gradient};
+use vello::peniko::{Fill, Gradient, ImageData};
 
 /// Text sizes and heights of a widget family, in logical pixels.
 struct Metrics {
@@ -74,6 +74,8 @@ const DEVICE: Metrics = Metrics {
 /// Padding of a display around its digits, and the digits' height in a row.
 const DISPLAY_PAD: f32 = 6.0;
 const ROW_DIGITS: f32 = 13.0;
+/// Size of a map that sets none.
+pub const MAP_SIZE: (f32, f32) = (360.0, 240.0);
 /// Inset of what a screen or a tape shows from its frame.
 const SCREEN_PAD: f32 = 7.0;
 
@@ -108,11 +110,19 @@ const AREA: f32 = 0.7;
 const RAMP_RING: f64 = 8.0;
 const RAMP_BUTTON: f64 = 8.0;
 
+/// Where a map lies, with the names that fit on it by `MapLabel::id`. Rects as x0, y0, x1, y1.
+pub(crate) struct MapRect {
+    pub path: Vec<usize>,
+    pub rect: [f32; 4],
+    pub labels: Vec<(usize, [f32; 4])>,
+}
+
 pub(crate) struct Out {
     /// Logical size of the panel box.
     pub size: (f32, f32),
     /// Button paths and rects as x0, y0, x1, y1.
     pub buttons: Vec<(Vec<usize>, [f32; 4])>,
+    pub maps: Vec<MapRect>,
     /// Closed panel silhouette in logical box coordinates `[0..w, 0..h]`.
     pub path: BezPath,
 }
@@ -368,6 +378,7 @@ impl<'a> Builder<'a, '_> {
                 (240.0 + pad, 48.0 + curve.abs() + pad, true)
             }
             Kind::Vector { .. } => (n.boxed.width.unwrap_or(120.0), n.boxed.height.unwrap_or(40.0), false),
+            Kind::Map(_) => (MAP_SIZE.0, MAP_SIZE.1, true),
             Kind::Status { label, state, .. } => {
                 let l = self.text(label, m.body, false, false).width();
                 let s = self.text(state, m.body, true, false).width();
@@ -561,6 +572,7 @@ pub(crate) fn paint(
     body: &[Node],
     titles: usize,
     values: &HashMap<String, f64>,
+    pictures: &HashMap<Vec<usize>, ImageData>,
     hot: Option<(Vec<usize>, bool)>,
 ) -> Out {
     let mut b = Builder {
@@ -656,7 +668,9 @@ pub(crate) fn paint(
         look,
         screen: &screen,
         values,
+        pictures,
         buttons: Vec::new(),
+        maps: Vec::new(),
         hot,
     };
     for leaf in &b.leaves {
@@ -664,7 +678,7 @@ pub(crate) fn paint(
         let s = b.tree.layout(leaf.id).expect("leaf layout").size;
         p.leaf(leaf, [x, y, s.width, s.height]);
     }
-    let buttons = p.buttons;
+    let (buttons, maps) = (p.buttons, p.maps);
 
     if clipped {
         scene.pop_layer();
@@ -683,6 +697,7 @@ pub(crate) fn paint(
     Out {
         size: (w, h),
         buttons,
+        maps,
         path,
     }
 }
@@ -755,7 +770,9 @@ struct Painter<'a, 'f> {
     /// `look` for widgets on a device's screen.
     screen: &'a Look,
     values: &'a HashMap<String, f64>,
+    pictures: &'a HashMap<Vec<usize>, ImageData>,
     buttons: Vec<(Vec<usize>, [f32; 4])>,
+    maps: Vec<MapRect>,
     hot: Option<(Vec<usize>, bool)>,
 }
 
@@ -1008,6 +1025,7 @@ impl<'a> Painter<'a, '_> {
                 curve,
             } => self.on_screen(r, |p, r| p.timeline(r, *now, events, *window, *curve)),
             Kind::Vector { layers, view_box } => self.vector(r, layers, *view_box),
+            Kind::Map(face) => self.on_screen(r, |p, r| p.map(r, face)),
             Kind::Status { label, state, color: c } => {
                 let c = self.ink(*c, look.label);
                 // On a device only the lamp has the state's color.
@@ -1420,6 +1438,75 @@ impl<'a> Painter<'a, '_> {
                     &path,
                 );
             }
+        }
+    }
+
+    fn map(&mut self, r: [f32; 4], face: &MapFace) {
+        let [x, y, w, h] = r;
+        self.maps.push(MapRect {
+            path: face.path.clone(),
+            rect: [x, y, x + w, y + h],
+            labels: Vec::new(),
+        });
+        let m = metrics(self.look);
+        let rect = Rect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64);
+        let Some(picture) = self.pictures.get(&face.path) else {
+            let t = self.text(&face.note, m.body, false, false);
+            return self.draw(
+                &t,
+                x + (w - t.width()) / 2.0,
+                y + (h - t.height()) / 2.0,
+                self.look.label,
+            );
+        };
+        self.scene.push_clip_layer(Fill::NonZero, self.base, &rect);
+        let fit = Affine::translate((x as f64, y as f64))
+            * Affine::scale_non_uniform(w as f64 / picture.width as f64, h as f64 / picture.height as f64);
+        self.scene.draw_image(picture, self.base * fit);
+
+        let paper = self.hollow();
+        let at = |p: [f32; 2]| Point::new((x + p[0] * w) as f64, (y + p[1] * h) as f64);
+        if let Some(c) = face.camera {
+            let accent = self.look.accent;
+            if let Some([left, right]) = c.sees {
+                let mut cone = BezPath::new();
+                cone.move_to(at(c.at));
+                cone.line_to(at(left));
+                cone.line_to(at(right));
+                cone.close_path();
+                self.fill(&cone, alpha(accent, 0.45));
+            }
+            self.fill(&Circle::new(at(c.at), 7.0), paper);
+            self.fill(&Circle::new(at(c.at), 5.0), accent);
+        }
+
+        // A name that would cover one before it is left out; the one under the pointer goes first.
+        let mut taken: Vec<(usize, [f32; 4])> = Vec::new();
+        let (hot, others): (Vec<&MapLabel>, Vec<&MapLabel>) = face.labels.iter().partition(|l| l.hot);
+        for label in hot.into_iter().chain(others) {
+            let t = self.text(&label.text, m.body, label.hot, false);
+            let (tw, th) = (t.width() + 12.0, t.height() + 4.0);
+            let p = at(label.at);
+            let (lx, ly) = (p.x as f32 - tw / 2.0, p.y as f32 - th - 4.0);
+            let chip = [lx, ly, lx + tw, ly + th];
+            let inside = lx >= x && chip[2] <= x + w && ly >= y && chip[3] <= y + h;
+            let meets = |o: &[f32; 4]| {
+                chip[0] < o[2] + 2.0 && chip[2] > o[0] - 2.0 && chip[1] < o[3] + 2.0 && chip[3] > o[1] - 2.0
+            };
+            if !inside || taken.iter().any(|(_, o)| meets(o)) {
+                continue;
+            }
+            taken.push((label.id, chip));
+            let chip = Rect::new(lx as f64, ly as f64, (lx + tw) as f64, (ly + th) as f64);
+            self.fill(
+                &chip.to_rounded_rect(4.0),
+                alpha(paper, if label.hot { 1.0 } else { 0.8 }),
+            );
+            draw_text(self.scene, self.base, &t, lx + 6.0, ly + 2.0, ink_on(paper));
+        }
+        self.scene.pop_layer();
+        if let Some(map) = self.maps.last_mut() {
+            map.labels = taken;
         }
     }
 

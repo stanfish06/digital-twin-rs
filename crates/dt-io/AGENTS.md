@@ -1,6 +1,6 @@
 # crates/dt-io
 
-Asset readers. Point clouds: LAS, LAZ, E57 and PLY fitted with one oriented Gaussian disk per point, and the packed `.dtscan` file. Trained Gaussian splats: PLY, SPZ and GLB. Read `docs/architecture.md` (Point clouds and splats) and records D8, D9 and D38 in `docs/design.md`.
+Asset readers. Point clouds: LAS, LAZ, E57 and PLY fitted with one oriented Gaussian disk per point, and the packed `.dtscan` file. Trained Gaussian splats: PLY, SPZ and GLB. Read `docs/architecture.md` (Point clouds and splats) and records D8, D9, D45 and D46 in `docs/design.md`.
 
 ## Layout
 
@@ -8,6 +8,7 @@ Asset readers. Point clouds: LAS, LAZ, E57 and PLY fitted with one oriented Gaus
 - `src/tree.rs`: `ScanWriter`: writes chunks as they come and merges every 8 into a coarser one.
 - `src/convert.rs`: `convert`: a file to a packed scan, large ones in tiles on disk.
 - `src/splat.rs`: `Splats::from_bytes` for all three splat formats, the 32-byte `PackedSplat`, `Builder` (chunks of neighbors, largest first), `sh_basis` and `ShRotation`; `src/spz.rs` and `src/glb.rs` are its readers. Builds for wasm32.
+- `src/mesh.rs`: `Mesh::from_bytes`: the triangles, objects (nodes with their parents' names), materials and images of a `.glb`, for site maps (D46). `src/gltf.rs`: the container, JSON, accessors and node transforms that it shares with `src/glb.rs`. Builds for wasm32.
 - `src/ply.rs`: PLY headers and columns, for points and splats.
 - `src/points.rs`: `read_blocks`: a file as blocks of points (`PointCloud`) with f64 positions.
 - `src/knn.rs`: k-d tree for the nearest neighbours.

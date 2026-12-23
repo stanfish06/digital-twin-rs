@@ -83,11 +83,11 @@ impl Survey {
             }
             self.finite += 1;
         }
-        // Some formats always have these fields: all zero means the scanner wrote none.
-        self.has_rgb |= b.rgb.iter().flatten().any(|v| *v != 0);
+        let zeros_count = !b.fixed_fields;
+        self.has_rgb |= b.rgb.iter().flatten().any(|v| zeros_count || *v != 0);
         self.wide |= b.rgb.iter().flatten().any(|v| *v > 255);
-        self.has_intensity |= b.intensity.iter().any(|v| *v != 0.0 && !v.is_nan());
-        self.has_class |= b.class.iter().any(|v| *v != 0);
+        self.has_intensity |= b.intensity.iter().any(|v| !v.is_nan() && (zeros_count || *v != 0.0));
+        self.has_class |= b.class.iter().any(|v| zeros_count || *v != 0);
     }
 
     /// 1st, 50th and 99th percentile of the positions on each axis.
@@ -658,6 +658,33 @@ mod tests {
             .map(|i| scan.disk(i).unwrap().radius.x)
             .fold(0.0, f32::max);
         assert!(largest < 0.02, "{largest}");
+    }
+
+    #[test]
+    fn a_limit_on_coinciding_points_ends() {
+        let options = FitOptions {
+            max_disks: 10,
+            ..Default::default()
+        };
+        let all_one = fit(&cloud(vec![[1.0; 3]; 50]), "one place", &options).unwrap();
+        assert_eq!(all_one.disks.len(), 1);
+    }
+
+    #[test]
+    fn zeros_are_values_unless_the_format_always_has_the_field() {
+        let survey = |fixed_fields| {
+            let mut s = Survey::new();
+            s.add(&PointCloud {
+                rgb: vec![[0; 3]; 4],
+                intensity: vec![0.0; 4],
+                class: vec![0; 4],
+                fixed_fields,
+                ..cloud(vec![[1.0; 3]; 4])
+            });
+            [s.has_rgb, s.has_intensity, s.has_class]
+        };
+        assert_eq!(survey(false), [true; 3], "a black PLY cloud stays black");
+        assert_eq!(survey(true), [false; 3], "LAS without measured fields");
     }
 
     #[test]

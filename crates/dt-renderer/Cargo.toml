@@ -18,5 +18,13 @@ wgpu.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 meshopt.workspace = true
 
+# The WebGL2 backend, which browsers without WebGPU fall back to.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgl"] }
+
+# Turns on the GLSL writer of the naga that wgpu re-exports, for the shader translation test.
+[dev-dependencies]
+naga = { version = "30.0.2", features = ["glsl-out"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster.workspace = true

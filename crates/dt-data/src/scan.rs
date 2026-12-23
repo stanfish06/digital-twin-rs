@@ -1,4 +1,4 @@
-//! Declarative scan entries in a `Document` (record D38): which point cloud, where it stands and
+//! Declarative scan entries in a `Document` (record D45): which point cloud, where it stands and
 //! what colors it.
 
 use crate::ParamValue;

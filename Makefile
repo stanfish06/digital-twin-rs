@@ -101,6 +101,7 @@ CHECK_STYLES := $(RUN) deno run --allow-read scripts/check-styles.ts
 CHECK_SCAN := $(RUN) deno run --allow-read scripts/check-scan.ts
 CHECK_SPLAT := $(RUN) deno run --allow-read scripts/check-splat.ts
 CHECK_LAYERS := $(RUN) deno run --allow-read --allow-net --allow-write scripts/check-layers.ts
+COMPARE_SHOTS := $(RUN) deno run --allow-read scripts/compare-shots.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
 PARTICLES := crates/dt-runtime/documents/particles.json
@@ -113,6 +114,7 @@ LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisl
 LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
 # Motion checks: two views rendered about a second apart, 60 timed frames each.
 MOTION_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views aisle,closeup --frames 60 --connect $(STREAM)
+CHECK_MAP := $(RUN) deno run --allow-read scripts/check-map.ts
 CHECK_MOTION := $(RUN) deno run --allow-read scripts/check-motion.ts
 # Model checks: the runtime generates this many parts and serves their model (D33) on its own
 # port, so a running `make runtime` is left alone and never answers for it.
@@ -128,6 +130,8 @@ PHYSICS_PARTS ?= $(VIEW_PARTS)
 PHYSICS_API ?= 127.0.0.1:8323
 PHYSICS_DOC ?= crates/dt-runtime/documents/physics.json
 CHECK_PHYSICS := $(RUN) deno run --allow-net --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
+CHECK_PHYSICS_VIEWER := $(RUN) deno run --allow-net --allow-read --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
+PHYSICS_VIEW = --parts $(PHYSICS_PARTS) --connect ws://$(PHYSICS_API)/v1/stream
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
 HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 240 --connect $(STREAM)
@@ -190,6 +194,24 @@ define layers_agent
 	$(DENO) --allow-write scripts/layer-agent.ts --api http://$(API) $(1) & ag=$$!; \
 	sleep 2
 endef
+# Runtime, signals and event log of a map run into shots/$(1).
+define map_run
+	./target/release/dt-runtime --listen $(API) --document $(MAP) & rt=$$!; \
+	trap 'kill $$rt $$gen $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(MAP_GEN) > /dev/null & gen=$$!; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.map.click --count 1 --seconds 120 > shots/$(1)/events.jsonl & ev=$$!; \
+	sleep 2
+endef
+define map_verdict
+	$(CHECK_MAP) shots/$(1) --turned shots/$(1)/turned --map $(SITE_MAP) --pick $(MAP_PICK)
+endef
+MAP := crates/dt-runtime/documents/site.json
+SITE_MAP := assets/scans/map/factory.glb
+# A pixel of the map on line 2.
+SITE_SCAN := assets/scans/site/arenberg.glb
+MAP_PICK ?= 1245,236
+MAP_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 120 --connect $(STREAM)
+MAP_GEN = --mode site --hz 30 --seconds 120
 STYLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 120 --connect $(STREAM) --pick $(PICK)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
@@ -260,16 +282,30 @@ snapshot-check: ## Snapshot API run: runtime with --render and a SNAPSHOT_PARTS 
 	$(CHECK_SNAPSHOT) --out shots/snapshot $(ARGS)
 
 .PHONY: physics-check
-physics-check: ## Rigid-body run: runtime with documents/physics.json, --render and a PHYSICS_PARTS factory; passes when crates settle on their pallets, a levelled robot arm swung across the fence begins and ends contacts and latches the fence alarm rule, a pushed crate falls to the floor and resets, errors answer with their codes and step p95 stays under 8 ms, half the 60 Hz period (shots/physics)
-	$(CARGO) build --release -p dt-runtime
-	@mkdir -p shots/physics
+physics-check: ## Rigid-body run: runtime with documents/physics.json, --render and a PHYSICS_PARTS factory; passes when crates settle on their pallets, a levelled robot arm swung across the fence begins and ends contacts and latches the fence alarm rule, a pushed crate falls to the floor and resets, crates read their weight and slide past the friction limit at the pushed acceleration, a spring holds one in the wind, a viewer's panel button pushes one, errors answer with their codes and step p95 stays under 8 ms, half the 60 Hz period (shots/physics)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/physics/viewer
 	@set -e; \
 	$(CHECK_PHYSICS) --free; \
 	$(RUN) ./target/release/dt-runtime --listen $(PHYSICS_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --render & rt=$$!; \
 	trap 'kill $$rt 2>/dev/null || true' EXIT; \
 	$(CHECK_PHYSICS) --wait; \
 	kill -0 $$rt; \
-	$(CHECK_PHYSICS) --out shots/physics $(ARGS)
+	$(CHECK_PHYSICS) --out shots/physics $(ARGS); \
+	look=$$($(CHECK_PHYSICS) --look); \
+	$(RUN) ./target/release/dt-viewer $(PHYSICS_VIEW) --look="$$look" --width 1280 --height 720 --views look --pick 640,360 --press crate:2.3 --frames 30 --shots shots/physics/viewer; \
+	$(CHECK_PHYSICS_VIEWER) --viewer --out shots/physics
+
+.PHONY: physics-viewer
+physics-viewer: ## Interactive rigid bodies: runtime with documents/physics.json and a viewer window in front of a rack crate; click a crate to read its contact force and push it
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(CHECK_PHYSICS) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(PHYSICS_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(CHECK_PHYSICS) --wait; \
+	look=$$($(CHECK_PHYSICS) --look); \
+	$(RUN) ./target/release/dt-viewer $(PHYSICS_VIEW) --look="$$look" $(ARGS)
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)
@@ -438,7 +474,7 @@ particles-viewer: ## Interactive GPU particle simulation: starts runtime, signal
 	sleep 1; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --connect $(STREAM) $(ARGS)
 
-# Point clouds (record D38). Downloads land in assets/scans (gitignored).
+# Point clouds (record D45). Downloads land in assets/scans (gitignored).
 $(SCAN_ROOM).e57:
 	@mkdir -p $(@D)
 	curl -fL --retry 3 -o $@.part "https://zenodo.org/records/22590752/files/stage2_no_wall.e57?download=1" && mv $@.part $@
@@ -607,6 +643,54 @@ layers-viewer: ## Interactive viewer in which a scripted agent draws: click a sh
 	$(call layers_agent); \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(LAYERS_CAMERAS) --view scene --connect $(STREAM) $(ARGS)
 
+.PHONY: map-ready
+map-ready: ## Write the generated factory as a textured site map (assets/scans/map/factory.glb), the test data of the map targets
+	@mkdir -p $(dir $(SITE_MAP))
+	$(CARGO) run -q --release -p dt-scenegen --features map --bin scene-map -- $(SITE_MAP) --parts $(VIEW_PARTS)
+
+.PHONY: map-check
+map-check: map-ready ## 3D site map in a panel (D46): runtime with documents/site.json, signal-gen, native shots with a click on the map; passes when each line on the map has the color of its state, the click names the line and sends the camera there, a still map is not drawn again and frames stay in budget while it turns (shots/map-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/map-native/turned
+	@set -e; \
+	$(call map_run,map-native); \
+	$(RUN) ./target/release/dt-viewer $(MAP_ARGS) --pick $(MAP_PICK) --shots shots/map-native $(ARGS); \
+	$(RUN) ./target/release/dt-viewer $(MAP_ARGS) --turn-maps --shots shots/map-native/turned $(ARGS); \
+	wait $$ev; \
+	$(call map_verdict,map-native)
+
+.PHONY: map-check-web
+map-check-web: map-ready web-viewer ## map-check with the viewer in Chromium (shots/map-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/map-web/turned $(WEB)/scans/map
+	@ln -f $(SITE_MAP) $(WEB)/scans/map/
+	@set -e; \
+	$(call map_run,map-web); \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(MAP_ARGS) --pick $(MAP_PICK) --shots map-web $(ARGS)"; \
+	DT_RESULTS=shots/map-web $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(MAP_ARGS) --turn-maps --shots turned $(ARGS)"; \
+	wait $$ev; \
+	$(call map_verdict,map-web)
+
+$(SITE_SCAN):
+	@mkdir -p $(@D)
+	curl -fL --retry 3 -o $@.part "https://zenodo.org/records/10235021/files/39177f2a8fbc40ee979bf4612faac3b5.glb?download=1" && mv $@.part $@
+
+.PHONY: site-assets
+site-assets: $(SITE_SCAN) ## Download a real site for the map into assets/scans: a mine photographed from the air (7 MB, "Site minier d'Arenberg" by nicolas-lissarrague, Zenodo 10235021, CC BY 4.0)
+
+.PHONY: site-viewer
+site-viewer: site-assets ## map-viewer with the photographed site: buildings are areas with the color of a signal (documents/site-scan.json)
+	$(MAKE) map-viewer MAP=crates/dt-runtime/documents/site-scan.json
+
+.PHONY: map-viewer
+map-viewer: map-ready ## Interactive viewer with a 3D map of the factory in a panel: drag turns the map, right drag moves it, the wheel zooms, a click flies the camera there (MAP=... for another document)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(MAP) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode site --hz 30 > /dev/null & gen=$$!; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --view closeup --connect $(STREAM) $(ARGS)
+
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000
 HDRI_URL := https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k
@@ -639,13 +723,15 @@ web-viewer: ## Build dt-viewer for the browser into target/web/viewer, with its 
 EMBED := examples/embed
 
 .PHONY: web-embed
-web-embed: ## Build the <digital-twin> element (dt-web wasm, packages/web, packages/react) and the example's scene
+web-embed: map-ready ## Build the <digital-twin> element (dt-web wasm, packages/web, packages/react) and the example's scene and site map
 	$(CARGO) build --release --target wasm32-unknown-unknown -p dt-web
 	$(RUN) wasm-bindgen --target web --out-dir packages/web/wasm $(WASM_OUT)/dt_web.wasm
 	pnpm install --frozen-lockfile --silent
 	pnpm -r --filter './packages/**' build
 	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) --export-scene $(EMBED)/public/scenes
 	mv $(EMBED)/public/scenes/viewer-$(VIEW_PARTS)-s1-v8.bin $(EMBED)/public/scenes/factory.bin
+	@mkdir -p $(EMBED)/public/scans/map
+	ln -f $(SITE_MAP) $(EMBED)/public/scans/map/
 
 .PHONY: embed-dev
 embed-dev: web-embed ## Serve the embedding example on http://127.0.0.1:5173 (/ plain HTML, /react.html React); open it with dt-browser
@@ -668,6 +754,16 @@ viewer-web: web-viewer ## Interactive viewer in Chromium (VIEW_PARTS=..., ARGS=.
 .PHONY: viewer-web-shots
 viewer-web-shots: web-viewer ## Render every named view in Chromium to shots/web (VIEW_PARTS=..., ARGS=...)
 	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --shots web $(ARGS)"
+
+.PHONY: webgl-check
+webgl-check: web-viewer ## Render every named view with WebGPU and with WebGL2, natively (the WebGL2 code path on the native API) and in Chromium; passes when each pair is nearly the same picture (shots/webgl)
+	@rm -rf shots/webgl
+	@set -e; for b in webgpu webgl; do \
+	  $(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 1600 --height 900 --backend $$b --shots shots/webgl/native-$$b $(ARGS); \
+	  DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --width 1600 --height 900 --backend $$b --shots webgl/web-$$b $(ARGS)"; \
+	done
+	$(COMPARE_SHOTS) shots/webgl/native-webgpu shots/webgl/native-webgl
+	$(COMPARE_SHOTS) shots/webgl/web-webgpu shots/webgl/web-webgl
 
 .PHONY: g1-summary
 g1-summary: ## Print a Markdown table of all G1 reports in bench/results

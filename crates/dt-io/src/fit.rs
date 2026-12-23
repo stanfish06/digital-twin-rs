@@ -68,6 +68,9 @@ pub struct Shape {
     pub median_radius: Option<f32>,
 }
 
+/// Smallest cell edge: keeps a cloud without extent from dividing by zero.
+const MIN_CELL: f64 = 1e-9;
+
 /// Cubic cells along a Z-order curve. Points outside the box count to its border cells.
 #[derive(Clone, Copy, Debug)]
 pub struct Grid {
@@ -80,7 +83,7 @@ impl Grid {
     /// Cells of at least `spacing`, or as fine as the keys allow.
     pub fn new(shape: &Shape, spacing: f64) -> Self {
         let last = ((1u64 << 21) - 1) as f64;
-        let cell = (shape.extent / last).max(spacing).max(1e-9);
+        let cell = (shape.extent / last).max(spacing).max(MIN_CELL);
         Self {
             lo: shape.lo,
             cell,
@@ -134,8 +137,7 @@ fn thin(at: &[Vec3], shape: &Shape, spacing: f64, limit: usize) -> (Vec<(u64, u3
     // Too fine so far, and coarse enough so far.
     let (mut fine, mut coarse) = (spacing, f64::INFINITY);
     let mut best = Vec::new();
-    // Above 0 also when all points are the same.
-    let mut s = (shape.extent / goal.sqrt()).max(spacing * 1.05).max(1e-9);
+    let mut s = (shape.extent / goal.sqrt()).max(spacing * 1.05).max(MIN_CELL);
     for step in 0.. {
         let cells = sorted_cells(at, shape, s);
         let n = cells.len();

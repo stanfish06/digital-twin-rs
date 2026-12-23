@@ -1,5 +1,5 @@
 //! Scanned surfaces: the passes that draw oriented Gaussian disks into the HDR target, the pool of
-//! chunks on the GPU, and the per-frame choice of chunks and disk counts (records D38 and D8 in
+//! chunks on the GPU, and the per-frame choice of chunks and disk counts (records D45 and D8 in
 //! `docs/design.md`).
 //!
 //! A scan is a tree of chunks; children show the surface of their parent in more detail. Each frame
@@ -7,7 +7,8 @@
 //! their parent is drawn and they go on the list of wanted chunks, which the caller loads.
 
 use crate::gpu::{
-    bind_group_entries, empty_buffer, init_buffer, layout, pipeline_layout, storage, target, texture, uniform,
+    bind_group_entries, empty_buffer, fullscreen_pipeline, init_buffer, layout, pipeline_layout, storage, target,
+    texture, uniform,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3, Vec4};
@@ -15,13 +16,17 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+pub(crate) const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Most disks in a chunk, and disks per slot of the pool; `CHUNK_SHIFT` in `scan.wgsl` is its
 /// logarithm.
 pub const SCAN_CHUNK_DISKS: usize = 4096;
 /// Slots per buffer: 16-byte disks up to the 128 MiB a WebGPU storage binding holds by default.
 const PART_SLOTS: usize = (128 << 20) / 16 / SCAN_CHUNK_DISKS;
+/// Extent of a disk in standard deviations, and disk radius over the cell edge it fills; mirror
+/// `REACH` and `FILL` in `scan.wgsl`.
+const REACH: f32 = 2.0;
+const FILL: f32 = 0.7;
 /// Detail levels per chunk.
 pub const SCAN_LEVELS: usize = 12;
 
@@ -146,6 +151,8 @@ struct Slot {
 struct Pool {
     slots: Vec<Slot>,
     place: HashMap<ScanKey, u32>,
+    /// Scans in the scene. Their roots stay, as every view of a scan starts there.
+    placed: HashSet<u64>,
 }
 
 impl Pool {
@@ -153,8 +160,8 @@ impl Pool {
     /// them.
     fn take(&mut self, key: ScanKey, keep: u64) -> Option<(u32, Option<ScanKey>)> {
         let free = |s: &Slot| s.key.is_none();
-        // Roots stay: every view of a scan starts there.
-        let old = |s: &Slot| s.used < keep && s.key.is_some_and(|k| k.1 != 0);
+        let stays = |k: ScanKey| k.1 == 0 && self.placed.contains(&k.0);
+        let old = |s: &Slot| s.used < keep && s.key.is_some_and(|k| !stays(k));
         let (i, slot) = (self.slots.iter().enumerate())
             .filter(|(_, s)| free(s) || old(s))
             .min_by_key(|(_, s)| if free(s) { 0 } else { s.used + 1 })?;
@@ -202,11 +209,18 @@ struct PlacedPart {
 }
 
 impl Placement {
+    /// World bounding sphere of a chunk with all its disks.
     fn bounds(&self, i: u32) -> Vec4 {
         let c = &self.tree.chunks[i as usize];
         let half = c.size * 0.5;
         let center = self.matrix * (Vec3::from(c.origin) + Vec3::splat(half)) + self.translation;
-        center.extend((half * 3f32.sqrt() + 2.0 * c.radius * self.size) * self.scale)
+        center.extend((half * 3f32.sqrt() + REACH * c.radius * self.size) * self.scale)
+    }
+
+    /// How far the disks of a chunk can reach out of its bounds, in meters, when they fill cells of
+    /// edge `cell` (in scan units).
+    fn grown(&self, cell: f32) -> f32 {
+        REACH * FILL * cell * self.size * self.scale
     }
 }
 
@@ -234,8 +248,6 @@ pub(crate) struct ScanPass {
     pinned: Option<u64>,
     /// Allocated while there are scans to draw.
     targets: Option<Targets>,
-    /// Stands in for the id target in the pick pass when there are no scans: one zero texel.
-    no_ids: wgpu::TextureView,
     stats: ScanStats,
 }
 
@@ -249,15 +261,18 @@ fn keep(c: &ScanChunk, spacing: f32) -> (u32, f32) {
     }
 }
 
-/// A chunk in view that some detail needs, itself or as the way to its children.
+/// A chunk that some detail needs, itself or as the way to its children. It lies in the view, or so
+/// close that disks of it can grow into the view.
 struct Seen {
     placement: u32,
     node: u32,
     /// Size of a pixel at the chunk, in scan units.
     pixel: f32,
+    /// Spacing in pixels from which on disks of it or of chunks below it can reach into the view.
+    from: f32,
     /// The chunk is reached when disks have to lie closer than this many pixels.
     below: f32,
-    /// Its children in view, in the list of all.
+    /// Its children, in the list of all.
     children: Range<u32>,
 }
 
@@ -272,10 +287,10 @@ impl Seen {
     }
 }
 
-/// Disks and chunks that the view needs at a spacing of `px`.
+/// Disks and chunks that the view needs at a spacing of `px` pixels.
 fn cost(seen: &[Seen], trees: &[&ScanTree], px: f32) -> (usize, usize) {
     let (mut disks, mut chunks) = (0, 0);
-    for s in seen.iter().filter(|s| px < s.below) {
+    for s in seen.iter().filter(|s| px < s.below && px >= s.from) {
         let tree = trees[s.placement as usize];
         chunks += 1;
         if px >= s.enough(&tree.nodes[s.node as usize]) {
@@ -324,7 +339,8 @@ fn choose(seen: &[Seen], roots: usize, trees: &[&ScanTree], px: f32, pool: &mut 
         let s = &seen[i as usize];
         (trees[s.placement as usize].id, s.node)
     };
-    let mut stack: Vec<u32> = (0..roots as u32).collect();
+    let in_view = |i: &u32| px >= seen[*i as usize].from;
+    let mut stack: Vec<u32> = (0..roots as u32).filter(in_view).collect();
     for i in &stack {
         if !pool.has(key(*i)) {
             out.wanted.push((f32::INFINITY, key(*i)));
@@ -340,7 +356,7 @@ fn choose(seen: &[Seen], roots: usize, trees: &[&ScanTree], px: f32, pool: &mut 
             continue;
         }
         let lacking = out.wanted.len();
-        for c in s.children.clone() {
+        for c in s.children.clone().filter(in_view) {
             if pool.has(key(c)) {
                 // The others may take a while: these must still be there then.
                 pool.touch(key(c), frame);
@@ -349,7 +365,7 @@ fn choose(seen: &[Seen], roots: usize, trees: &[&ScanTree], px: f32, pool: &mut 
             }
         }
         if out.wanted.len() == lacking {
-            stack.extend(s.children.clone());
+            stack.extend(s.children.clone().filter(in_view));
         } else {
             out.draw.push(i);
         }
@@ -370,22 +386,31 @@ pub(crate) struct View<'a> {
     pub budget: usize,
 }
 
-/// The chunks in view that a spacing of `min_px` or more can need. The roots come first, and the
-/// children of a chunk follow each other.
+/// The chunks that a spacing of `min_px` or more can need. The roots come first, and the children of
+/// a chunk follow each other.
 fn look(placements: &[Placement], view: &View) -> (Vec<Seen>, usize) {
     let see = |placement: usize, node: u32, below: f32| -> Option<Seen> {
         let p = &placements[placement];
         let sphere = p.bounds(node);
         let c = sphere.truncate();
-        if view.planes.iter().any(|q| q.truncate().dot(c) + q.w < -sphere.w) {
+        // How far the chunk lies outside the view, and the cell edge whose disks reach that far.
+        let inside = view.planes.iter().map(|q| q.truncate().dot(c) + q.w);
+        let gap = -inside.fold(f32::INFINITY, f32::min) - sphere.w;
+        let cell = gap / p.grown(1.0);
+        // Cells grow up to the size of the chunk.
+        if cell > p.tree.chunks[node as usize].size {
             return None;
         }
         // The nearest point of the chunk decides, so no part of it is too coarse.
         let dist = ((c - view.eye).length() - sphere.w).max(0.05);
+        let pixel = dist / view.focal / p.scale;
+        // Cells are at most as wide as the spacing, which is widest at the far side.
+        let far = pixel + 2.0 * sphere.w / view.focal / p.scale;
         Some(Seen {
             placement: placement as u32,
             node,
-            pixel: dist / view.focal / p.scale,
+            pixel,
+            from: (cell / far).max(0.0),
             below,
             children: 0..0,
         })
@@ -487,23 +512,14 @@ impl ScanPass {
             },
             false,
         );
-        let resolve = crate::renderer::fullscreen_pipeline(
+        let resolve = fullscreen_pipeline(
             device,
             resolve_module,
-            &pipeline_layout(device, "scan resolve", &[Some(&resolve_layout)]),
+            Some(&pipeline_layout(device, "scan resolve", &[Some(&resolve_layout)])),
             "fs_resolve",
             hdr_format,
             None,
         );
-        let no_ids = target(
-            device,
-            "no scan ids",
-            (1, 1),
-            1,
-            ID_FORMAT,
-            wgpu::TextureUsages::TEXTURE_BINDING,
-        )
-        .create_view(&Default::default());
         Self {
             draw_layout,
             resolve_layout,
@@ -518,13 +534,13 @@ impl ScanPass {
             frame: 0,
             pinned: None,
             targets: None,
-            no_ids,
             stats: ScanStats::default(),
         }
     }
 
-    pub fn ids(&self) -> &wgpu::TextureView {
-        self.targets.as_ref().map_or(&self.no_ids, |t| &t.ids)
+    /// None without scans.
+    pub fn ids(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.ids)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -579,6 +595,7 @@ impl ScanPass {
         // Chunks of hidden scans keep their slots while there is room.
         let hidden = self.pool.place.keys().filter(|k| !trees.contains_key(&k.0)).count();
         self.grow(device, (self.tree_chunks + hidden).min(most));
+        self.pool.placed = trees.into_keys().collect();
 
         self.placements.clear();
         if scans.is_empty() {
@@ -1009,6 +1026,7 @@ mod tests {
     fn the_least_needed_chunk_leaves_first() {
         let mut pool = Pool {
             slots: vec![Slot::default(); 3],
+            placed: HashSet::from([1]),
             ..Default::default()
         };
         for (n, frame) in [(0, 1), (1, 2), (2, 3)] {
@@ -1020,6 +1038,53 @@ mod tests {
         assert!(pool.has((1, 3)) && !pool.has((1, 2)));
         assert_eq!(pool.take((1, 4), 5), None, "all of them are in use");
         assert_eq!(pool.take((1, 4), 6).and_then(|t| t.1), Some((1, 1)));
+    }
+
+    #[test]
+    fn a_hidden_scan_gives_up_its_root() {
+        let mut pool = Pool {
+            slots: vec![Slot::default(); 2],
+            placed: HashSet::from([1, 2]),
+            ..Default::default()
+        };
+        for id in [1, 2] {
+            assert!(pool.take((id, 0), 1).is_some());
+        }
+        assert_eq!(pool.take((3, 0), 9), None, "both scans are in the scene");
+        pool.placed = HashSet::from([2, 3]);
+        assert_eq!(pool.take((3, 0), 9).and_then(|t| t.1), Some((1, 0)));
+    }
+
+    #[test]
+    fn chunks_beside_the_view_are_drawn_when_their_disks_reach_into_it() {
+        let t = Arc::new(tree(1));
+        let scene = [placed(&t, 0.0)];
+        let mut pool = Pool {
+            slots: vec![Slot::default(); 80],
+            ..Default::default()
+        };
+        for n in 0..73 {
+            pool.take((1, n), 0);
+        }
+        // The view ends at `x`, left of the 4 m wide scan. Whether the scan is drawn at a spacing.
+        let mut drawn = |x: f32, px: f32| {
+            let view = View {
+                planes: &[Vec4::new(-1.0, 0.0, 0.0, x); 6],
+                eye: Vec3::new(2.0, 2.0, 40.0),
+                focal: 800.0,
+                min_px: 1.0,
+                budget: 0,
+            };
+            let (seen, roots) = look(&scene, &view);
+            !choose(&seen, roots, &[&t], px, &mut pool, 1).draw.is_empty()
+        };
+        let sphere = scene[0].bounds(0);
+        let edge = sphere.x - sphere.w;
+        assert!(drawn(0.5, 1.0), "the first tiles are in view");
+        assert!(!drawn(edge - 0.5, 1.0), "disks of 1 pixel stay beside it");
+        // 40 pixels are 2 m there, and disks of 2 m cells reach 2.8 m.
+        assert!(drawn(edge - 0.5, 40.0));
+        assert!(!drawn(edge - 9.0, 1000.0), "no disk of a 4 m chunk reaches 9 m");
     }
 
     #[test]

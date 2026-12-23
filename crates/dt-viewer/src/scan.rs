@@ -1,4 +1,4 @@
-//! Scans of the document (record D38): places the point clouds that `Document.scans` names, loads
+//! Scans of the document (record D45): places the point clouds that `Document.scans` names, loads
 //! the chunks that the renderer asks for (record D8), and answers what a pick on one hit and where
 //! they block particles.
 
@@ -123,7 +123,8 @@ impl ScanManager {
             let gone = self.specs.iter().filter(|a| specs.iter().all(|b| a.id != b.id));
             news.extend(gone.map(|s| (s.id.clone(), 0)));
             self.specs = specs;
-            for dropped in self.files.want(self.specs.iter().map(|s| s.source.as_str())) {
+            let sources = self.specs.iter().map(|s| s.source.as_str());
+            for dropped in self.files.want(sources, renderer.tier()) {
                 renderer.forget_scan(dropped.tree.id);
             }
             self.stale = true;

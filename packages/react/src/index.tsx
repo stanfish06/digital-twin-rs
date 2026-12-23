@@ -20,7 +20,11 @@ export interface DigitalTwinProps {
   /** URL of dt_web_bg.wasm when the bundler does not serve it next to the module. */
   wasm?: string;
   hdr?: string;
+  /** URL of the folder with the document's scan, splat and map files. */
+  assets?: string;
   exposure?: number;
+  /** `auto` (default) uses WebGPU, or WebGL2 where the browser has no WebGPU. */
+  backend?: "auto" | "webgpu" | "webgl";
   /** Loaded when it changes (compared by reference). */
   document?: TwinDocument;
   /** Written when it changes (compared by reference), stamped with the time of the write. */
@@ -73,7 +77,9 @@ export const DigitalTwin = forwardRef<DigitalTwinElement, DigitalTwinProps>(
       view: props.view,
       wasm: props.wasm,
       hdr: props.hdr,
+      assets: props.assets,
       exposure: props.exposure,
+      backend: props.backend,
       class: props.className,
       style: props.style,
     });
