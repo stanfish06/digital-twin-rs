@@ -1,20 +1,25 @@
 //! Rigid-body simulation of the document's `physics` entry (record D35) on its own thread.
 //!
 //! The thread copies the hub's signals, evaluates the document's motions to pose kinematic
-//! bodies, its `forces` (record D37) on dynamic ones and its belts and `holds` (record D47), steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
+//! bodies, its `forces` (record D37) on dynamic ones, its belts and `holds` (record D47) and its
+//! `slides` (record D39), steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
 //! - publishes `dt.contact.begin` and `dt.contact.end` on the hub's event stream, and
 //!   `dt.force.over` and `dt.force.clear` for bodies with a `force_limit`,
 //! - publishes `dt.hold.begin` and `dt.hold.end` and writes the force each hold carries,
+//! - gives a body of the entry's `yields` (record D39) its next shape when it is squeezed with more
+//!   than the stage takes, writes the stage (`physics/<part>/shape`) and publishes
+//!   `dt.shape.change`,
 //! - runs the entry's rules on them, writing signals in the hub,
 //! - writes each moved dynamic body's pose (`physics/<part>/x` ... `/qw`, which viewers read
 //!   through a motion `pose` step), each body's count of touching bodies
 //!   (`physics/<part>/contacts`) and the sum of its contact forces (`physics/<part>/force`),
 //! - runs the `set` and `toggle` actions of buttons pressed in viewers whose signal is an input
-//!   of a force, belt or hold; a viewer writes its own store only,
+//!   of a force, belt, hold or slide; a viewer writes its own store only,
 //! - answers the impulse and reset commands of `dt_api::physics` between steps and publishes its
 //!   status and contact list there.
 //!
-//! A document change rebuilds the world from rest. Bodies use the convex hull of their mesh.
+//! A document change rebuilds the world from rest. Bodies use the convex hull of their mesh, or of
+//! the mesh of the stage they yielded to.
 
 use dt_api::WriteSample;
 use dt_api::physics::{
@@ -23,8 +28,8 @@ use dt_api::physics::{
 use dt_api::server::Hub;
 use dt_data::{
     Action, BodyKind, CONTACTS_SIGNAL, Catalog, Document, EndNow, Event, FORCE_SIGNAL, ForceNow, Forces, Frame,
-    HoldNow, Holds, KindSpec, Model, MotionPart, Motions, Node, POSE_FIELDS, PanelSpec, PhysicsSpec, Rule, Sample,
-    SignalId, Store, Subject, Surfaces, expand,
+    HoldNow, Holds, KindSpec, Model, MotionPart, Motions, Node, POSE_FIELDS, PanelSpec, PhysicsSpec, Rule,
+    SHAPE_SIGNAL, Sample, SignalId, Slides, Store, Subject, Surfaces, Yields, expand,
 };
 use dt_sim::Scheduler;
 use dt_sim::rigid::{
@@ -67,20 +72,37 @@ struct Part {
     name: String,
 }
 
-/// Time constant of a grip's load, s. Controllers write joint signals by their own clock, so some
-/// steps see no new target and the next sees two; the arm's jerk loads single steps with several
-/// times the weight of what it carries.
-const GRIP_AVERAGE_S: f32 = 0.1;
+/// Time constant of a grip's load and of the squeeze on a yielding body, s. Controllers write joint
+/// signals by their own clock, so some steps see no new target and the next sees two; the arm's
+/// jerk loads single steps with several times the weight of what it carries. A ram that lands
+/// loads single steps with more than its force.
+const LOAD_AVERAGE_S: f32 = 0.1;
 
 /// A holder of the entry's `holds` between steps.
 struct Grip {
     body: Option<BodyId>,
     /// It lost its body to the limit and waits for its signal to go off.
     spent: bool,
-    /// Force it carries, N, averaged over `GRIP_AVERAGE_S`.
+    /// Force it carries, N, averaged over `LOAD_AVERAGE_S`.
     load: f32,
     /// Force last written, N.
     written: f32,
+}
+
+/// A body of the entry's `yields` between steps.
+struct Yielding {
+    body: BodyId,
+    /// Entry of `Running::yields`.
+    entry: usize,
+    /// Shape of each stage; 0 is the part's own.
+    shapes: Vec<ShapeId>,
+    stage: usize,
+    /// Stage last written to the hub.
+    told: usize,
+    /// Force it is squeezed with, N, averaged over `LOAD_AVERAGE_S`.
+    load: f32,
+    /// The load that started the stage.
+    over: f32,
 }
 
 /// A world built from one physics entry.
@@ -97,7 +119,12 @@ struct Running {
     surfaces: Surfaces,
     holds: Holds,
     grips: Vec<Grip>,
-    /// Paths of the signals the forces, surfaces and holds read, which viewer buttons may set.
+    slides: Slides,
+    yields: Yields,
+    yielding: Vec<Yielding>,
+    /// Axis each yielding body is pressed together in.
+    squeezed: BTreeMap<BodyId, Vec3>,
+    /// Paths of the signals the forces, surfaces, holds and slides read, which viewer buttons may set.
     inputs: HashSet<String>,
     /// Bodies with a `force_limit`: the limit in N and whether the force is over it.
     limits: Vec<(BodyId, f32, bool)>,
@@ -260,7 +287,8 @@ impl Sim {
         self.epoch = 0;
     }
 
-    /// Puts what `old` wrote in the hub back to the start: no contacts or forces, dynamic bodies at rest.
+    /// Puts what `old` wrote in the hub back to the start: no contacts, forces or
+    /// loads on holds, dynamic bodies at rest in their own shape.
     /// The next world starts there and writes only changes, and may leave some of the bodies out.
     fn withdraw(&self, old: &Running) {
         let mut writes = Vec::new();
@@ -281,6 +309,10 @@ impl Sim {
             if grip.written != 0.0 {
                 writes.push(sample(old.holds.load(h).to_string(), 0.0));
             }
+        }
+        for y in old.yielding.iter().filter(|y| y.told != 0) {
+            let part = old.bodies[y.body.0 as usize].0;
+            writes.push(sample(part_path(SHAPE_SIGNAL, &self.parts[part]), 0.0));
         }
         if !writes.is_empty() {
             self.hub.write(&writes);
@@ -308,9 +340,12 @@ impl Sim {
         let forces = Forces::resolve(&spec.forces, &parts, &resolved, &mut self.catalog)?;
         let surfaces = Surfaces::resolve(&spec, &parts, &resolved, &mut self.catalog)?;
         let holds = Holds::resolve(&spec.holds, &parts, &resolved, &mut self.catalog)?;
+        let slides = Slides::resolve(&spec.slides, &parts, &resolved, &mut self.catalog)?;
+        let yields = Yields::resolve(&spec.yields, &parts, |name| m.find_mesh(name))?;
         let inputs = (forces.signals().into_iter())
             .chain(surfaces.signals())
             .chain(holds.signals())
+            .chain(slides.signals())
             .filter_map(|id| self.catalog.path(id).map(str::to_owned))
             .collect();
         let mut problems: Vec<String> = resolved
@@ -329,23 +364,32 @@ impl Sim {
                     .iter()
                     .map(|id| format!("hold entry {id:?} has no part to hold or be held")),
             )
+            .chain(
+                slides
+                    .empty
+                    .iter()
+                    .map(|id| format!("slide entry {id:?} selects no part")),
+            )
+            .chain(yields.problems.iter().cloned())
             .collect();
         let mut world = RigidWorld::new(RigidConfig {
             gravity: Vec3::from(spec.gravity),
             dt: 1.0 / spec.rate_hz,
         });
         let mut hulls: HashMap<usize, ShapeId> = HashMap::new();
+        let mut hull = |world: &mut RigidWorld, mesh: usize| {
+            *hulls.entry(mesh).or_insert_with(|| {
+                let pts: Vec<Vec3> = m.meshes()[mesh].positions.iter().map(|p| Vec3::from(*p)).collect();
+                world.add_hull(&pts)
+            })
+        };
         let mut bodies = Vec::with_capacity(resolved.bodies.len());
         let mut body_of = HashMap::new();
         let mut kinematic = Vec::new();
         let mut limits = Vec::new();
         let defaults = Material::default();
         for b in &resolved.bodies {
-            let mesh = m.part_mesh(b.part);
-            let shape = *hulls.entry(mesh).or_insert_with(|| {
-                let pts: Vec<Vec3> = m.meshes()[mesh].positions.iter().map(|p| Vec3::from(*p)).collect();
-                world.add_hull(&pts)
-            });
+            let shape = hull(&mut world, m.part_mesh(b.part));
             let e = &spec.bodies[b.entry];
             let kind = match b.kind {
                 BodyKind::Static => rigid::BodyKind::Static,
@@ -376,6 +420,28 @@ impl Sim {
             world.ignore_pair(BodyId(x as u32), BodyId(y as u32));
         }
         check_springs(&world, &forces, |b| parts[bodies[b].0].part_id)?;
+        for (body, axis, range) in slides.axes() {
+            world.slide(BodyId(body as u32), axis.into(), range);
+        }
+        let mut yielding = Vec::new();
+        for &(part, entry) in yields.items() {
+            let body = (body_of.get(&part).copied()).filter(|&b| world.kind(b) == rigid::BodyKind::Dynamic);
+            let body = body.ok_or_else(|| format!("physics yields: part {} is not a dynamic body", m.part_id(part)))?;
+            let meshes = std::iter::once(m.part_mesh(part)).chain((1..).map_while(|k| yields.mesh(entry, k)));
+            let shapes = meshes.map(|mesh| hull(&mut world, mesh)).collect();
+            yielding.push(Yielding {
+                body,
+                entry,
+                shapes,
+                stage: 0,
+                told: 0,
+                load: 0.0,
+                over: 0.0,
+            });
+        }
+        let squeezed = (yielding.iter())
+            .map(|y| (y.body, yields.axis(y.entry).into()))
+            .collect();
         if spec.bodies.iter().any(|b| b.kind == KindSpec::Kinematic)
             && kinematic.iter().any(|k| !moved[bodies[k.0 as usize].0])
         {
@@ -403,6 +469,10 @@ impl Sim {
             surfaces,
             holds,
             grips,
+            slides,
+            yields,
+            yielding,
+            squeezed,
             inputs,
             limits,
             counts: vec![0; n],
@@ -455,16 +525,22 @@ impl Sim {
                         .filter(|&b| r.world.kind(b) == rigid::BodyKind::Dynamic)
                         .collect(),
                 };
-                for id in ids {
+                for &id in &ids {
                     r.world.reset(id);
+                }
+                for y in r.yielding.iter_mut().filter(|y| ids.contains(&y.body)) {
+                    if y.stage > 0 {
+                        r.world.set_shape(y.body, y.shapes[0]);
+                    }
+                    (y.stage, y.load, y.over) = (0, 0.0, 0.0);
                 }
             }
         }
         Ok(())
     }
 
-    /// Runs the actions of buttons pressed in viewers that set an input of a force, belt or hold. Viewers keep
-    /// what their buttons write to themselves, so other signals stay as they are.
+    /// Runs the actions of buttons pressed in viewers that set an input of a force, belt, hold or
+    /// slide. Viewers keep what their buttons write to themselves, so other signals stay as they are.
     fn buttons(&mut self) {
         use tokio::sync::broadcast::error::TryRecvError;
         let mut writes = Vec::new();
@@ -548,6 +624,9 @@ impl Sim {
             for (b, v) in r.surfaces.evaluate(t, dt as f64, &self.store) {
                 r.world.set_surface(BodyId(b as u32), v.into());
             }
+            for s in r.slides.evaluate(t, dt as f64, &self.store) {
+                r.world.drive(BodyId(s.body as u32), s.to, s.speed, s.force);
+            }
             let t0 = Instant::now();
             let on = r.holds.evaluate(t, dt as f64, &self.store);
             let mut handled = grip(r, &on);
@@ -557,6 +636,7 @@ impl Sim {
                 r.times.pop_front();
             }
             handled.extend(check_grips(r, &on, dt));
+            let reshaped = crush(r, dt);
             r.times.push_back(t0.elapsed().as_secs_f32() * 1e3);
             for g in handled {
                 let by = BodyId(r.holds.by(g.holder) as u32);
@@ -578,6 +658,24 @@ impl Sim {
                 self.seq += 1;
                 let parts = [by, g.body].map(|b| r.bodies[b.0 as usize].0);
                 run_rules(&r.spec.rules, &event, &parts, &self.parts, &self.hub, &mut writes);
+                self.hub.publish(event);
+            }
+            for k in reshaped {
+                let y = &r.yielding[k];
+                let part = r.bodies[y.body.0 as usize].0;
+                let mesh = r.yields.mesh(y.entry, y.stage).unwrap_or(self.model.part_mesh(part));
+                let data = serde_json::json!({
+                    "body": body_ref(&self.parts, r, y.body),
+                    "stage": y.stage,
+                    "mesh": self.model.meshes()[mesh].name,
+                    "force": y.over,
+                    "reason": if y.stage == 0 { "reset" } else { "yield" },
+                    "sim_time": r.world.time(),
+                });
+                writes.push(sample(part_path(SHAPE_SIGNAL, &self.parts[part]), y.stage as f64));
+                let event = Event::now(SOURCE, self.seq, "dt.shape.change", data);
+                self.seq += 1;
+                run_rules(&r.spec.rules, &event, &[part], &self.parts, &self.hub, &mut writes);
                 self.hub.publish(event);
             }
             for e in events {
@@ -823,7 +921,7 @@ fn check_grips(r: &mut Running, now: &[HoldNow], dt: f32) -> Vec<Handled> {
             continue;
         };
         let force = held.get(&body).copied().unwrap_or(0.0);
-        g.load += (force - g.load) * (1.0 - (-dt / GRIP_AVERAGE_S).exp());
+        g.load = averaged(g.load, force, dt);
         if now.limit.is_some_and(|limit| g.load > limit) {
             r.world.release(body);
             g.body = None;
@@ -834,6 +932,36 @@ fn check_grips(r: &mut Running, now: &[HoldNow], dt: f32) -> Vec<Handled> {
         }
     }
     out
+}
+
+/// Gives bodies squeezed past their next stage its shape, one stage a step, and returns the entries
+/// of `Running::yielding` whose stage the hub does not show yet, after resets too.
+fn crush(r: &mut Running, dt: f32) -> Vec<usize> {
+    if r.yielding.is_empty() {
+        return Vec::new();
+    }
+    let forces = r.world.squeeze(&r.squeezed);
+    let mut out = Vec::new();
+    for (k, y) in r.yielding.iter_mut().enumerate() {
+        y.load = averaged(y.load, forces.get(&y.body).copied().unwrap_or(0.0), dt);
+        let next = r.yields.next(y.entry, y.stage, y.load);
+        if next != y.stage {
+            r.world.set_shape(y.body, y.shapes[next]);
+            (y.stage, y.over) = (next, y.load);
+            // The new shape is not pressed until the ram reaches it.
+            y.load = 0.0;
+        }
+        if y.stage != y.told {
+            y.told = y.stage;
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// A load that averaged `was`, after a step of `dt` with `now`.
+fn averaged(was: f32, now: f32, dt: f32) -> f32 {
+    was + (now - was) * (1.0 - (-dt / LOAD_AVERAGE_S).exp())
 }
 
 fn sample(path: String, value: f64) -> WriteSample {
@@ -1595,6 +1723,108 @@ mod tests {
         assert_eq!(holds(&mut rx), [begin(large_id), end(large_id, "over")]);
         assert_eq!(hub.value(&grip("load")), Some(0.0));
         assert!(pose(large, "z").unwrap() < top - 0.3, "it fell: {:?}", pose(large, "z"));
+    }
+
+    #[test]
+    fn a_press_leaves_a_crate_whole_under_its_limit_and_flattens_it_in_stages_over_it() {
+        let (mut sim, hub) = setup_with(true);
+        let model = hub.model().unwrap();
+        let find = |name: &str, family: &str| {
+            let mut i = (0..sim.parts.len()).filter(|&i| sim.parts[i].name.starts_with(name));
+            i.find(|&i| sim.parts[i].family == family).unwrap()
+        };
+        let (small, ram) = (find("Line 0 handling cell", "crate"), find("Line 0 press", "ram"));
+        let (small_id, ram_id) = (model.part_id(small), model.part_id(ram));
+        let write = |path: &str, v: f64| hub.write(&[sample(path.into(), v)]);
+        let read = |part: u64, k: &str| hub.value(&format!("physics/{part}/{k}"));
+        let rest = |i: usize| model.rest()[i].translation;
+        // Every crate of the scene can yield; nothing has.
+        run(&mut sim, 2.0);
+        assert_eq!(read(small_id, "shape"), None);
+        assert_eq!(sim.running.as_ref().unwrap().problems, [""; 0]);
+
+        // Under the ram.
+        write("belt/speed", 0.5);
+        let under = |sim: &mut Sim| {
+            for _ in 0..60 * 20 {
+                run(sim, 1.0 / 60.0);
+                if read(small_id, "x").is_some_and(|x| x >= rest(ram).x as f64) {
+                    write("belt/speed", 0.0);
+                    run(sim, 1.0);
+                    return;
+                }
+            }
+            panic!("the belt did not bring the crate: x {:?}", read(small_id, "x"));
+        };
+        under(&mut sim);
+        let r = sim.running.as_ref().unwrap();
+        let mass = r.world.mass(r.body_of[&small]);
+        let belt = read(small_id, "z").unwrap();
+        let mut rx = hub.subscribe_events();
+        let mut press = |sim: &mut Sim, force: f64, to: f64| {
+            hub.write(&[sample("press/0/force".into(), force), sample("press/0/to".into(), to)]);
+            run(sim, 5.0);
+            let seen: Vec<(u64, u64, String, String)> = events(&mut rx)
+                .into_iter()
+                .filter(|e| e.kind == "dt.shape.change")
+                .map(|e| {
+                    let text = |k: &str| e.data[k].as_str().unwrap().to_owned();
+                    let part = e.data["body"]["part_id"].as_u64().unwrap();
+                    (part, e.data["stage"].as_u64().unwrap(), text("mesh"), text("reason"))
+                })
+                .collect();
+            // Gap between the belt and the ram, and the force on the ram.
+            let gap = read(ram_id, "z").unwrap_or(rest(ram).z as f64) - belt;
+            (gap, read(ram_id, "force").unwrap(), seen)
+        };
+        let change = |stage, mesh: &str, why: &str| (small_id, stage, mesh.to_owned(), why.to_owned());
+        let near = |a: f64, b: f64, by: f64| assert!((a - b).abs() < by, "{a}, not {b}");
+
+        let (gap, force, seen) = press(&mut sim, 800.0, -0.7);
+        near(gap, 0.4, 0.01);
+        near(force, 800.0, 25.0);
+        assert_eq!(seen, []);
+        let (gap, force, seen) = press(&mut sim, 3000.0, -0.7);
+        near(gap, 0.3, 0.012);
+        near(force, 3000.0, 90.0);
+        assert_eq!(seen, [change(1, "crate_400_p300", "yield")]);
+        assert_eq!(read(small_id, "shape"), Some(1.0));
+        // The solver's contacts give: 8 kN pushes the ram 2 cm further than the shape's height.
+        let (gap, force, seen) = press(&mut sim, 8000.0, -0.7);
+        near(gap, 0.2, 0.025);
+        near(force, 8000.0, 240.0);
+        assert_eq!(seen, [change(2, "crate_400_p200", "yield")]);
+        let (gap, force, seen) = press(&mut sim, 8000.0, 0.0);
+        near(gap, (rest(ram).z as f64) - belt, 0.002);
+        assert_eq!((force, seen), (0.0, vec![]));
+        let r = sim.running.as_ref().unwrap();
+        let body = r.body_of[&small];
+        assert!((r.world.mass(body) / mass - 1.0).abs() < 1e-4);
+        near(read(small_id, "z").unwrap(), belt, 0.005);
+        // It still rides the belt.
+        let x = read(small_id, "x").unwrap();
+        write("belt/speed", 0.5);
+        run(&mut sim, 2.0);
+        near(read(small_id, "x").unwrap() - x, 1.0, 0.05);
+        write("belt/speed", 0.0);
+
+        // A reset gives the shape back, and so does a new document.
+        let reset = Command::Reset(Reset {
+            part_ids: Some(vec![small_id]),
+        });
+        assert_eq!(sim.command(reset), Ok(()));
+        let (_, _, seen) = press(&mut sim, 8000.0, 0.0);
+        assert_eq!(seen, [change(0, "crate_400", "reset")]);
+        assert_eq!(read(small_id, "shape"), Some(0.0));
+        near(read(small_id, "x").unwrap(), rest(small).x as f64, 0.01);
+        write("belt/speed", 0.5);
+        under(&mut sim);
+        let (gap, _, _) = press(&mut sim, 3000.0, -0.7);
+        near(gap, 0.3, 0.012);
+        let doc = hub.subscribe_document().borrow().clone();
+        hub.set_document(doc).unwrap();
+        run(&mut sim, 0.2);
+        assert_eq!(read(small_id, "shape"), Some(0.0));
     }
 
     #[test]

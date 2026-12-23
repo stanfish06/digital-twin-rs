@@ -1,22 +1,26 @@
 // Runs the handling cell of a dt-runtime started with --cell, --render and documents/physics.json
-// (record D47) over the API, as a line controller would: it starts and stops the belt, moves the
-// robot through its joint signals and switches the gripper. The runtime decides what the belt
-// carries, what the gripper holds and what it drops.
+// (records D47 and D39) over the API, as a line controller would: it starts and stops the belt,
+// moves the robot through its joint signals, switches the gripper and drives the press. The runtime
+// decides what the belt carries, what the gripper holds or drops, and which crates the press crushes.
 //
 //   deno run --allow-net --allow-write scripts/cell.ts [--url http://127.0.0.1:8324]
-//     [--out shots/cell] [--line line/0] [--free] [--wait] [--look robot|belt] [--viewer] [--play]
+//     [--out shots/cell] [--line line/0] [--free] [--wait] [--look robot|belt|press] [--viewer] [--play]
 //
 // --free exits 1 when something already answers at --url. --wait only waits until the simulation
-// runs and the renderer is ready. --look prints a camera with the robot's base or a roller in the
-// middle, as dt-viewer's --look takes it. --viewer (needs --allow-read) checks what dt-viewer wrote
-// to OUT/robot and OUT/belt after a click there and on "Let go" and "0.5 m/s". --play repeats the cycle until stopped: the small crate goes to the pallet, then the large
-// one is lifted with whatever limit the robot's panel is set to. Otherwise it runs one cycle and
-// checks:
+// runs and the renderer is ready. --look prints a camera with the robot's base, a roller or the
+// press's ram in the middle, as dt-viewer's --look takes it. --viewer (needs --allow-read) checks
+// what dt-viewer wrote to OUT/robot, OUT/belt and OUT/press after a click there and on "Let go",
+// "0.5 m/s" and "3 kN". --play repeats the cycle until stopped: the small crate goes to the pallet,
+// then the large one is lifted with whatever limit the robot's panel is set to and pressed with
+// whatever force the press's panel is set to. Otherwise it runs one cycle and checks:
 // - the belt carries a crate at its speed and stops it in front of the robot
 // - the gripper's load is the crate's weight, and the crate rests on the pallet afterwards
 // - a crate heavier than the gripper's limit stays on the belt; with a higher limit it is lifted;
 //   when the limit falls below its weight in the air, it drops
 // - each hold has its dt.hold.begin and dt.hold.end with the reason
+// - the press leaves a crate whole under its limit and flattens it in stages over it: the ram's
+//   height and force, the crate's mesh in the part model, its mass and the dt.shape.change events
+// - a flattened crate rides the belt on, and a reset gives it its shape back
 // - step time p95 under STEP_P95_MS
 // It writes snapshots of each stage and OUT/cell.json, and ends with the small crate in the gripper
 // for the viewer.
@@ -47,6 +51,12 @@ const GAP = 0.01;
 const LIFT = 0.3;
 // Bands around a crate make its hull this much wider than its size.
 const BAND = 1.02;
+// Forces of the press in N: under the small crate's first limit, over it, and over its last one.
+const PRESS = [800, 3000, 8000];
+// Stroke of the ram, m.
+const STROKE = 0.7;
+// The pressed crate and the ram sink into each other by up to this, m: contacts give under load.
+const SINK = 0.03;
 // Seconds of the moves.
 const MOVE = { reach: 1.5, lift: 1.5, swing: 3, lower: 2.5 };
 // The crate has to arrive within this, s.
@@ -60,6 +70,9 @@ const WAIT_S = 240;
 const EYE = [-5.2, -1.3, 3.4];
 // What the snapshots look at, m from the base: between the pallet and the belt.
 const AIM = [-0.7, 0.8, 0.7];
+// Eye of the press's views, m from the belt under the ram, and what the snapshots look at.
+const PRESS_EYE = [0.5, -3.1, 1.2];
+const PRESS_AIM = [0, 0, 0.5];
 const SHOT = { width: 1280, height: 720, fov_y_deg: 46 };
 
 // deno-lint-ignore no-explicit-any
@@ -124,6 +137,11 @@ if (args.wait) Deno.exit(0);
 const arm = findArm(await walk(`${args.line}/robot/0`));
 const origin = col(arm.base.rest, 3);
 const near = (d: number[]) => origin.map((v, i) => v + d[i]);
+const pressParts = await walk(`${args.line}/press`).catch(() => {
+  throw new Error(`no ${args.line}/press in the model: start dt-runtime with --cell`);
+});
+const ramPart = pressParts.find((x) => x.family === "ram");
+const ram = { id: ramPart.part_id as number, n: ramPart.n as number, rest: col(ramPart.rest, 3) };
 if (args.look) {
   // The side of the base toward the eye, which the arm does not cover.
   let target = near([-0.18, -0.17, 0.25]);
@@ -134,7 +152,13 @@ if (args.look) {
     const rollers = (await walk(args.line)).filter((x) => x.family === "roller");
     target = col(rollers.reduce((a, b) => (away(a) <= away(b) ? a : b)).rest, 3);
   }
-  console.log([...near(EYE), ...target].map((v) => v.toFixed(2)).join(","));
+  let eye = near(EYE);
+  if (args.look === "press") {
+    // The front edge of the ram's plate, seen from a little above it.
+    target = [ram.rest[0], ram.rest[1] - 0.35, ram.rest[2] + 0.03];
+    eye = target.map((v, i) => v + [0.4, -2.9, 0.5][i]);
+  }
+  console.log([...eye, ...target].map((v) => v.toFixed(2)).join(","));
   Deno.exit(0);
 }
 const cell = await walk(`${args.line}/cell`).catch(() => {
@@ -178,11 +202,11 @@ const top = small.rest[11];
 const middle = (c: Crate) => top + c.size / 2;
 const waiting = to(BELT_SIDE, beltOut - 0.7, middle(small) + LIFT);
 
-// Runs the belt until `c` is in front of the robot.
-async function bring(c: Crate) {
+// Runs the belt until `c` is in front of the robot, or at another `x`.
+async function bring(c: Crate, x = arm.shoulder[0]) {
   await writeSignals({ "belt/speed": BELT });
   for (const t0 = Date.now(); ; await sleep(20)) {
-    if (((await pose(c, "x")) ?? c.rest[3]) >= arm.shoulder[0]) break;
+    if (((await pose(c, "x")) ?? c.rest[3]) >= x) break;
     if (!args.play && Date.now() - t0 > ARRIVE_S * 1000) throw new Error("the belt did not bring the crate");
   }
   await writeSignals({ "belt/speed": 0 });
@@ -206,16 +230,31 @@ async function smallToPallet() {
   await moveTo(waiting, MOVE.swing);
 }
 
+const press = (what: string) => `press/${ram.n}/${what}`;
+const ramZ = async () => (await signal(`physics/${ram.id}/z`)) ?? ram.rest[2];
+// Drives the ram `down` or up and waits until it stands still, there or against something.
+async function drive(down: boolean) {
+  await writeSignals({ [press("to")]: down ? -STROKE : 0 });
+  for (let was = NaN, now = await ramZ(); !(Math.abs(now - was) < 1e-3); ) {
+    await sleep(700);
+    [was, now] = [now, await ramZ()];
+  }
+}
+
 async function restart() {
   await writeSignals({ "belt/speed": 0, [grip("on")]: 0 });
+  // The ram needs a force limit to go up as well.
+  if (!(await signal(press("force")))) await writeSignals({ [press("force")]: PRESS[1] });
+  await drive(false);
   await moveTo(waiting, at ? MOVE.reach : 0.1);
+  await writeSignals(Object.fromEntries([small, large].map((c) => [`safety/crate/${c.id}/overload`, 0])));
   await (await post("/v1/physics:reset", { part_ids: [small.id, large.id] })).body?.cancel();
   await sleep(1000);
 }
 
 if (args.play) {
   if ((await signal(grip("limit"))) === null) await writeSignals({ [grip("limit")]: LIMIT_LOW });
-  console.log("playing the handling cell: click the robot's base for its gripper, a roller for the belt");
+  console.log("playing the handling cell: click the robot's base, a roller or the press's grey ram");
   for (;;) {
     await restart();
     await bring(small);
@@ -233,6 +272,13 @@ if (args.play) {
     }
     await writeSignals({ [grip("on")]: 0 });
     await moveTo(waiting, MOVE.reach);
+    // Dropped to the floor, it stays there.
+    if (((await pose(large, "z")) ?? top) > top - 0.1) {
+      await bring(large, ram.rest[0]);
+      await drive(true);
+      await sleep(1500);
+      await drive(false);
+    }
     await writeSignals({ "belt/speed": BELT });
     await sleep(4000);
   }
@@ -252,19 +298,30 @@ if (args.viewer) {
   const shown = await reads("belt", "pressed", "belt", "Speed");
   const set = await signal("belt/speed");
   check(shown === BELT && set === BELT, `"0.5 m/s" started the belt`, [shown, set]);
+  const limit = await reads("press", "pressed", "press", "Limit");
+  // The viewer has left by now; the ram goes on to the end of its stroke.
+  await sleep(6000);
+  const down = ram.rest[2] - (await ramZ());
+  check(
+    limit === PRESS[1] && Math.abs(down - STROKE) < 0.005,
+    `"3 kN" set the press's force and sent the ram down`,
+    [limit, down],
+  );
   Deno.exit(failures ? 1 : 0);
 }
 await Deno.mkdir(args.out, { recursive: true });
-async function shoot(name: string) {
+async function shoot(name: string, eye = near(EYE), target = near(AIM)) {
   const { fov_y_deg, ...size } = SHOT;
-  const r = await post("/v1/snapshots", { ...size, camera: { eye: near(EYE), target: near(AIM), fov_y_deg } });
+  const r = await post("/v1/snapshots", { ...size, camera: { eye, target, fov_y_deg } });
   await Deno.writeFile(`${args.out}/${name}.png`, new Uint8Array(await r.arrayBuffer()));
 }
-const holds: { type: string; data: Json }[] = [];
+type Event = { type: string; data: Json };
+const holds: Event[] = [];
+const shapes: Event[] = [];
 const ws = new WebSocket(base.replace(/^http/, "ws") + "/v1/stream");
 await new Promise<void>((ok, fail) => {
   ws.onopen = () => {
-    ws.send(JSON.stringify({ type: "hello", role: "monitor", events: ["dt.hold.*"], max_rate_hz: 60 }));
+    ws.send(JSON.stringify({ type: "hello", role: "monitor", events: ["dt.hold.*", "dt.shape.*"], max_rate_hz: 60 }));
     ok();
   };
   ws.onerror = (e) => fail(new Error(`websocket: ${(e as ErrorEvent).message}`));
@@ -272,7 +329,7 @@ await new Promise<void>((ok, fail) => {
 ws.onmessage = (m) => {
   if (typeof m.data !== "string") return;
   const msg = JSON.parse(m.data);
-  if (msg.type === "event") holds.push(msg.event);
+  if (msg.type === "event") (msg.event.type.startsWith("dt.hold.") ? holds : shapes).push(msg.event);
 };
 const seen = (from: number) =>
   holds.slice(from).map((e) => [e.type, e.data.body.part_id, e.data.reason ?? ""].join(" "));
@@ -336,10 +393,59 @@ check(same(seen(from), lost), "it drops once the limit is below its weight", see
 const low = (await pose(large, "z")) ?? top;
 check(low < top - 0.3, "it fell to the floor", [low, top]);
 await shoot("6-dropped");
+
+// The press. Both crates start again; the small one goes under the ram first.
+await restart();
+const under = [ram.rest[0], ram.rest[1], top];
+const shootPress = (name: string) =>
+  shoot(name, under.map((v, i) => v + PRESS_EYE[i]), under.map((v, i) => v + PRESS_AIM[i]));
+const meshNow = async (c: Crate) => {
+  const { nodes } = await getJson(`/v1/model/nodes?root=part/${c.id}&depth=0&fields=pose`);
+  return nodes[0].shape ?? nodes[0].mesh;
+};
+const massNow = async (c: Crate) => {
+  const pair = (await contacts()).find((x) => [x.a, x.b].some((b) => b.part_id === c.id));
+  return [pair?.a, pair?.b].find((b) => b?.part_id === c.id)?.mass ?? 0;
+};
+const shapesSeen = (from: number) =>
+  shapes.slice(from).map(({ data: d }) => [d.body.part_id, d.stage, d.mesh, d.reason].join(" "));
+// Presses `c` with `force` and checks what comes of it: its mesh, the ram's height over the belt and
+// force, and the change events.
+async function squeeze(c: Crate, force: number, mesh: string, height: number, events: string[], shot: string) {
+  const from = shapes.length;
+  await writeSignals({ [press("force")]: force });
+  await drive(true);
+  const [now, gap, on] = [await meshNow(c), (await ramZ()) - top, await signal(`physics/${ram.id}/force`)];
+  const ok = now === mesh && gap < height + 0.005 && gap > height - SINK && Math.abs((on ?? 0) / force - 1) < FORCE_TOL;
+  check(ok, `pressed with ${force} N, the ${c.size} m crate is ${height} m high`, { now, gap, on });
+  check(same(shapesSeen(from), events), `and it changed its shape ${events.length} time(s)`, shapesSeen(from));
+  await shootPress(shot);
+}
+const crushed = (c: Crate, stage: number, mesh: string) => `${c.id} ${stage} ${mesh} yield`;
+await bring(small, ram.rest[0]);
+await squeeze(small, PRESS[0], "crate_400", 0.4, [], "7-press-800n");
+await squeeze(small, PRESS[1], "crate_400_p300", 0.3, [crushed(small, 1, "crate_400_p300")], "8-press-3kn");
+await squeeze(small, PRESS[2], "crate_400_p200", 0.2, [crushed(small, 2, "crate_400_p200")], "9-press-8kn");
+await drive(false);
+check(Math.abs((await ramZ()) - ram.rest[2]) < 0.005, "the ram goes back up", await ramZ());
+const flat = await massNow(small);
+check(Math.abs(flat / mass - 1) < 0.001, "the flat crate has its mass", [flat, mass]);
+// The belt takes it on and brings the large one, whose first limit is higher.
+await bring(large, ram.rest[0]);
+const gone = ((await pose(small, "x")) ?? 0) - ram.rest[0];
+const apart = small.rest[3] - large.rest[3];
+check(Math.abs(gone - apart) < 0.1, "the belt carries the flat crate on", [gone, apart]);
+await squeeze(large, PRESS[1], "crate_600_p450", 0.45, [crushed(large, 1, "crate_600_p450")], "10-press-large");
+const change = shapes.length;
+await restart();
+await sleep(500);
+const whole = [small, large].map((c) => `${c.id} 0 crate_${c.size * 1000} reset`);
+check(same(shapesSeen(change).sort(), whole.sort()), "a reset gives both their shape back", shapesSeen(change));
+check((await meshNow(small)) === "crate_400", "in the part model too", await meshNow(small));
 const { step_ms } = await getJson("/v1/physics");
 check(step_ms.p95 < STEP_P95_MS, `step p95 under ${STEP_P95_MS} ms`, step_ms);
 console.log(`step times in ms: ${JSON.stringify(step_ms)}`);
-await Deno.writeTextFile(`${args.out}/cell.json`, JSON.stringify({ speed, load, step_ms, holds }, null, 2));
+await Deno.writeTextFile(`${args.out}/cell.json`, JSON.stringify({ speed, load, step_ms, holds, shapes }, null, 2));
 ws.close();
 await restart();
 await bring(small);

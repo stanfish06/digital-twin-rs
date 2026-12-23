@@ -275,6 +275,91 @@
           "gap": 8
         }
       ]
+    },
+    {
+      "id": "press",
+      "title": "Press {n}",
+      "rows": [
+        {
+          "label": "Force",
+          "signal": "physics/{part}/force",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "label": "Limit",
+          "signal": "press/{n}/force",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "Raise",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "800 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 800
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            },
+            {
+              "button": "3 kN",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 3000
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            },
+            {
+              "button": "8 kN",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/{n}/force",
+                    "value": 8000
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "press/{n}/to",
+                    "value": -0.7
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
     }
   ],
   "rules": [
@@ -308,6 +393,17 @@
       "do": [
         {
           "open": "gripper"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "ram"
+      },
+      "do": [
+        {
+          "open": "press"
         }
       ]
     },
@@ -413,6 +509,20 @@
           0,
           0
         ]
+      },
+      {
+        "id": "press-frame",
+        "select": {
+          "family": "press"
+        }
+      },
+      {
+        "id": "press-ram",
+        "select": {
+          "family": "ram"
+        },
+        "kind": "dynamic",
+        "density": 2700
       }
     ],
     "ignore": [
@@ -450,6 +560,60 @@
           "signal": "gripper/{root.n}/limit"
         },
         "load": "gripper/{root.n}/load"
+      }
+    ],
+    "slides": [
+      {
+        "id": "press-ram",
+        "select": {
+          "family": "ram"
+        },
+        "axis": "z",
+        "range": [
+          -0.7,
+          0
+        ],
+        "to": {
+          "signal": "press/{n}/to"
+        },
+        "speed": 0.15,
+        "force": {
+          "signal": "press/{n}/force"
+        }
+      }
+    ],
+    "yields": [
+      {
+        "id": "small-crates",
+        "select": {
+          "mesh": "crate_400"
+        },
+        "stages": [
+          {
+            "over": 2000,
+            "mesh": "crate_400_p300"
+          },
+          {
+            "over": 4500,
+            "mesh": "crate_400_p200"
+          }
+        ]
+      },
+      {
+        "id": "large-crates",
+        "select": {
+          "mesh": "crate_600"
+        },
+        "stages": [
+          {
+            "over": 2500,
+            "mesh": "crate_600_p450"
+          },
+          {
+            "over": 6000,
+            "mesh": "crate_600_p300"
+          }
+        ]
       }
     ],
     "forces": [

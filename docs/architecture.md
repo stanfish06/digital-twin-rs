@@ -470,6 +470,7 @@ flowchart LR
 | `dt.contact.end` | From the runtime: `a`, `b`, `duration`, `sim_time` |
 | `dt.force.over`, `dt.force.clear` | From the runtime (D37): `body`, `force` and `limit` in N, `sim_time` |
 | `dt.hold.begin`, `dt.hold.end` | From the runtime (D47): `by`, `body`, `limit`, `sim_time`; the end adds `reason` (`release`, `over`, `reset`) and `force` |
+| `dt.shape.change` | From the runtime (D39): `body`, `stage` (0 is the part's own shape), `mesh`, `force`, `reason` (`yield`, `reset`), `sim_time` |
 
 ### API
 
@@ -619,6 +620,7 @@ section "Rigid bodies"
   depends D35
   depends D37
   depends D47
+  depends D39
   conclude physics_owner(runtime)
   conclude contact_report(event_bus)
   conclude contact_test(exact_query)
@@ -627,20 +629,23 @@ section "Rigid bodies"
   conclude force_reading(solved_impulse)
   conclude hold_owner(runtime)
   conclude belt_motion(contact_surface)
+  conclude shape_owner(runtime)
+  conclude shape_state(stage_signal)
+  at crates/dt-runtime/src/physics.rs "fn a_press_leaves_a_crate_whole_under_its_limit_and_flattens_it_in_stages_over_it"
   at crates/dt-runtime/src/physics.rs "fn a_belt_brings_crates_and_a_gripper_moves_one_and_drops_one_over_its_limit"
   at crates/dt-runtime/src/physics.rs "fn an_arm_swung_through_the_fence_begins_and_ends_contacts_and_latches_the_fence_alarm"
 ```
 
-With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses and `forces` on dynamic bodies (D37), moves belt surfaces and opens or closes `holds` (D47), steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns pairs that start or stop touching and forces over a limit into events, rule writes and signals. No GPU; the browser build does not link rapier.
+With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses and `forces` on dynamic bodies (D37), moves belt surfaces, opens or closes `holds` (D47) and drives `slides` (D39), steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns changes of contact and forces over a limit into events, rule writes and signals. A part squeezed past a stage of its `yields` entry takes that stage's mesh in every viewer too. The browser build does not link rapier.
 
 ```mermaid
 flowchart LR
   SIG["Hub signals"] --> W["RigidWorld.step"]
   CMD["impulse, reset"] --> W
-  BTN["dt.ui.button"] -->|"force, belt and hold inputs"| SIG
-  W --> EV["dt.contact.*, dt.force.*, dt.hold.*"]
+  BTN["dt.ui.button"] -->|"force, belt, hold and slide inputs"| SIG
+  W --> EV["dt.contact.*, dt.force.*, dt.hold.*, dt.shape.*"]
   EV --> RU["rules"]
-  W --> OUT["contacts, forces, poses"]
+  W --> OUT["contacts, forces, poses, shapes"]
   RU --> SIG
   OUT --> SIG
 ```
@@ -651,10 +656,12 @@ flowchart LR
 | `bodies` | `id`, `select` (family, mesh glob, part ids), `kind` (`auto`, `static`, `kinematic`, `dynamic`), `density`, `friction`, `restitution`, `force_limit` (N), `surface` (three amounts, m/s in the part's axes) |
 | `forces` | `id`, `select` (dynamic bodies) and one of `push` (`force`, `frame`, `at`), `spring` (`to` a `point` or `part`, `at`, `length`, `stiffness`, `damping`), `drag` (`flow`, `area`, `cd`, `density`) |
 | `holds` | `id`, `by` (holders), `take` (dynamic bodies), `when`, `reach` (m, default 0.02), `limit` (N), `load` (signal path, default `physics/{part}/hold`) |
+| `slides` | `id`, `select` (dynamic bodies), `axis`, `range` (m from rest), `to` (m), `speed` (m/s), `force` (N) |
+| `yields` | `id`, `select` (dynamic bodies), `axis` (default `z`), `stages` of `over` (N, rising) and `mesh` (name) |
 | `ignore` | Up to 64 selection pairs that never touch |
 | `rules` | `on`, optional `select` (the subject side), `do` with `set` or `toggle` |
 
-Signals: `physics/{part_id}/contacts`, `physics/{part_id}/force` (sum of its contacts' normal forces, N), each hold's `load` (N), and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
+Signals: `physics/{part_id}/contacts`, `physics/{part_id}/force` (sum of its contacts' normal forces, N), each hold's `load` (N), `physics/{part_id}/shape` (stage of a yielding part), and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
 
 ## Web embedding
 

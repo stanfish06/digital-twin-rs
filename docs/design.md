@@ -46,6 +46,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D36 | Named panel looks: Material 3, ordered dither, color ramps and a device face | One instrument style with free fields only |
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
+| D39 | Presses as driven slides, and parts that yield to a mesh per stage | Deforming the mesh from the contact |
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
@@ -1077,6 +1078,43 @@ decision D38
   at packages/web/src/element.ts "this.getAttribute(\"backend\")"
 ```
 
+## D39. Presses as driven slides, and parts that yield to a mesh per stage
+
+Context: a press flattens a blank once its force passes what the blank can take. The solver moves rigid bodies only (D35) and motions place a part whatever is in the way (D31), so no part could push with a chosen force or change shape.
+
+Decision: two more fields of the `physics` entry, evaluated by the runtime at each step.
+
+- **Slides.** A `slides` entry guides dynamic bodies along one axis of their rest frame within a `range`. A motor drives them to `to` at `speed` with at most `force`; blocked, they push with `force`. Their own weight is balanced, so `force` is what reaches the workpiece. The same entry makes a press ram, a lift or a pusher.
+- **Yields.** A `yields` entry lists `stages` by rising force: past `over` N the part takes the scene mesh named `mesh`. Viewers draw it and its convex hull becomes the body's shape. The part keeps its mass and its place, goes through one stage at a time and never back until a reset or a new document.
+- **Squeeze.** The force that counts is what contacts at one end of the entry's `axis` push against those at the other: the smaller of the two sums, averaged over 0.1 s. A part at rest, or one that is only knocked away, reads 0.
+- **One state for all clients.** The runtime writes the stage to `physics/{part}/shape` and viewers pick the mesh from their copy of the document. A viewer that joins late, a snapshot and the model walk (`shape` beside `pose`) show the same part.
+- **Events.** `dt.shape.change` carries `stage`, `mesh`, the `force` and a `reason` (`yield`, `reset`); `physics.rules` run on it.
+
+Alternatives:
+
+- Deforming the mesh from the contact: it needs a finite-element or particle model of the blank and a vertex stream to every viewer. It answers how the part folds; the line only needs which shape leaves the press. Such a solver can write the same signal later.
+- Scaling the part along the press axis: instance transforms are rigid (D31), and a flattened crate is not a scaled one.
+- The ram as a motion with a force read from its overlap: a kinematic body passes through what it cannot move.
+- The contact force sum (D37) as the limit: it counts both sides of a pressed part and the peak of a landing.
+
+Consequences: the modeller supplies a mesh per stage, with the same origin as the part's own. An entry whose mesh the scene lacks is left out and reported in `problems`. Bindings and selectors still match the part's own mesh. Contacts are soft: at 8 kN a ram and a 16 kg crate overlap by up to 2 cm. A landing ram loads a crate for one step with more than its force, which `force_limit` counts and the stages do not. The renderer's cull lists grow when parts take meshes with more clusters than the scene started with. The generated factory's `--cell` adds a press over line 0's conveyor.
+
+```claim
+fun shape_owner() -> process
+decision D39
+  infer shape_owner(runtime)
+  infer shape_state(stage_signal)
+  infer shape_source(scene_mesh)
+  infer squeeze_load(averaged)
+  require shape_owner(?p) => physics_owner(?p)
+  at crates/dt-data/src/handling.rs "pub struct SlideSpec"
+  at crates/dt-data/src/shape.rs "pub struct YieldSpec"
+  at crates/dt-sim/src/rigid.rs "pub fn drive("
+  at crates/dt-sim/src/rigid.rs "pub fn squeeze("
+  at crates/dt-runtime/src/physics.rs "fn crush("
+  at crates/dt-viewer/src/twin.rs "fn reshape(&mut self)"
+```
+
 ## D41. Live layers: shapes that a program sends, drawn as splats
 
 Context: an AI agent should be able to add graphics to a running twin, change them, and learn what the user clicked. It writes JSON well. It should not be able to stop the viewer or run code in it, and it does not know the scene's meshes and materials.
@@ -1206,5 +1244,5 @@ decision D47
   at crates/dt-data/src/handling.rs "pub struct HoldSpec"
   at crates/dt-sim/src/rigid.rs "fn modify_solver_contacts("
   at crates/dt-sim/src/rigid.rs "const HOLD_HZ: f32 = 10.0;"
-  at crates/dt-runtime/src/physics.rs "const GRIP_AVERAGE_S: f32 = 0.1;"
+  at crates/dt-runtime/src/physics.rs "const LOAD_AVERAGE_S: f32 = 0.1;"
 ```

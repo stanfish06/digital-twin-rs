@@ -93,6 +93,35 @@ pub fn block(size: Vec3) -> MeshData {
     MeshData::default().with(&cuboid(size), Affine3A::from_translation(Vec3::Z * size.z * 0.5))
 }
 
+/// Closed body of rectangles stacked along +Z, each given as (half width in x, half width in y, z)
+/// from the bottom up, with flat walls between them.
+pub fn stack(rects: &[(f32, f32, f32)]) -> MeshData {
+    let mut m = MeshData::default();
+    let corners = |&(x, y, z): &(f32, f32, f32)| {
+        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(u, v)| Vec3::new(u * x, v * y, z))
+    };
+    let mut quad = |p: [Vec3; 4]| {
+        // Across the diagonals, so a wall with one short edge still has a normal.
+        let n = (p[2] - p[0]).cross(p[3] - p[1]).normalize();
+        let [a, b, c, d] = p.map(|p| m.vertex(p, n));
+        m.tri(a, b, c);
+        m.tri(a, c, d);
+    };
+    for w in rects.windows(2) {
+        let (lo, hi) = (corners(&w[0]), corners(&w[1]));
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            quad([lo[i], lo[j], hi[j], hi[i]]);
+        }
+    }
+    if let (Some(first), Some(last)) = (rects.first(), rects.last()) {
+        let [a, b, c, d] = corners(first);
+        quad([d, c, b, a]);
+        quad(corners(last));
+    }
+    m
+}
+
 /// Prism around +Z from z = 0 to z = `height`. `smooth` shares normals around the side
 /// (cylinder); otherwise each side face is flat (hex head, square post).
 pub fn prism(radius: f32, height: f32, segments: u32, smooth: bool, caps: bool) -> MeshData {

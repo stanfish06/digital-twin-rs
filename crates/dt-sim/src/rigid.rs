@@ -23,6 +23,10 @@
 //! `set_surface` gives a static or kinematic body a moving surface: friction carries what touches
 //! it, as on a belt. `hold` joins a dynamic body to another as they are, until `release`, and
 //! `held` reports the force it carries (record D47).
+//!
+//! `slide` guides a dynamic body along one axis and `drive` moves it there with at most a given
+//! force, as a press ram or a lift. `squeeze` reads how hard a body is pressed between others and
+//! `set_shape` gives it another shape in place (record D39).
 
 use glam::{Affine3A, Quat, Vec3};
 use rapier3d::dynamics::SpringCoefficients;
@@ -30,7 +34,8 @@ use rapier3d::geometry::{ActiveCollisionTypes, BoundingVolume, ColliderBuilder, 
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::pipeline::{ActiveHooks, ContactModificationContext, PairFilterContext, PhysicsHooks, PhysicsWorld};
 use rapier3d::prelude::{
-    FixedJointBuilder, ImpulseJointHandle, RigidBodyBuilder, RigidBodyHandle, RigidBodyPosition, RigidBodyType,
+    FixedJointBuilder, ImpulseJointHandle, JointAxis, PrismaticJointBuilder, RigidBodyBuilder, RigidBodyHandle,
+    RigidBodyPosition, RigidBodyType,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -61,6 +66,13 @@ pub const MAX_SPRING_LOAD: f32 = 1.0;
 /// critically. It sags about 7 mm under any weight. A rigid one would turn
 /// 0.1 mm of a held body pressed on a surface into hundreds of newtons.
 const HOLD_HZ: f32 = 10.0;
+
+/// Damping of a slide's motor per unit of the mass it moves, 1/s: high enough that it runs at its
+/// target speed until it needs more than its force.
+const SLIDE_DAMPING: f32 = 1e4;
+/// A slide farther than this (m) from where it is driven stays awake, so it moves on when what
+/// blocks it goes away.
+const SLIDE_REST: f32 = 1e-3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BodyId(pub u32);
@@ -264,6 +276,20 @@ pub struct Held {
     pub force: f32,
 }
 
+/// A dynamic body that only moves along one axis, driven by a motor.
+struct Slide {
+    joint: ImpulseJointHandle,
+    /// Unit vector in the world and position of the body's origin at 0.
+    axis: Vec3,
+    origin: Vec3,
+    /// m from the origin.
+    range: [f32; 2],
+    to: f32,
+    /// m/s and N, both at least 0.
+    speed: f32,
+    force: f32,
+}
+
 /// Touching pair state kept between steps.
 struct Touch {
     /// First and last step the pair touched.
@@ -292,6 +318,8 @@ pub struct RigidWorld {
     applied: BTreeMap<u32, (Vec3, Vec3)>,
     /// By held body.
     holds: BTreeMap<u32, Hold>,
+    /// By sliding body.
+    slides: BTreeMap<u32, Slide>,
     steps: u64,
 }
 
@@ -357,6 +385,7 @@ impl RigidWorld {
             dirty: BTreeSet::new(),
             applied: BTreeMap::new(),
             holds: BTreeMap::new(),
+            slides: BTreeMap::new(),
             steps: 0,
         }
     }
@@ -625,7 +654,8 @@ impl RigidWorld {
             };
             let rb = &self.world.bodies[self.bodies[i as usize].handle];
             let gain = (vec3(rb.linvel()) - *v) * (rb.mass() / self.world.integration_parameters.dt);
-            let mut other = vec3(self.world.gravity) * rb.mass() + self.applied.get(&i).map_or(Vec3::ZERO, |f| f.0);
+            let mut other = vec3(self.world.gravity) * (rb.mass() * rb.gravity_scale())
+                + self.applied.get(&i).map_or(Vec3::ZERO, |f| f.0);
             for t in self.touching.values().filter(|t| t.last == self.steps) {
                 // The normal points from a toward b and pushes b.
                 if t.contact.b.0 == i {
@@ -636,6 +666,124 @@ impl RigidWorld {
             }
             h.load = (gain - other).length();
         }
+    }
+
+    /// Lets the dynamic body `id` move only along `axis` (its own frame), from `range[0]` to
+    /// `range[1]` meters from where it is now, without turning. Its own weight is balanced, as on a
+    /// guided ram, so `drive`'s force is what it can push with. Returns false when `id` is not
+    /// dynamic or slides already, or `axis` has no length.
+    pub fn slide(&mut self, id: BodyId, axis: Vec3, range: [f32; 2]) -> bool {
+        let Some(axis) = axis.try_normalize() else {
+            return false;
+        };
+        if self.kind(id) != BodyKind::Dynamic || self.slides.contains_key(&id.0) {
+            return false;
+        }
+        let pose = *self.body(id).position();
+        // A body without a collider, for the joint to hang on.
+        let anchor = self.world.insert_body(RigidBodyBuilder::fixed().pose(pose));
+        let mut joint = PrismaticJointBuilder::new(vector(axis)).limits(range).build();
+        joint.set_motor_velocity(0.0, SLIDE_DAMPING).set_motor_max_force(0.0);
+        let handle = self.bodies[id.0 as usize].handle;
+        let joint = self.world.insert_impulse_joint(anchor, handle, joint);
+        self.world.bodies[handle].set_gravity_scale(0.0, true);
+        self.stirred.push(id.0);
+        self.slides.insert(
+            id.0,
+            Slide {
+                joint,
+                axis: vec3(pose.rotation * vector(axis)),
+                origin: vec3(pose.translation),
+                range,
+                to: 0.0,
+                speed: 0.0,
+                force: 0.0,
+            },
+        );
+        true
+    }
+
+    /// Drives a sliding body to `to` (m, kept in its range) at `speed` (m/s) with at most `force`
+    /// (N), until the next call. Blocked, it pushes with `force`. Returns false when `id` does not
+    /// slide.
+    pub fn drive(&mut self, id: BodyId, to: f32, speed: f32, force: f32) -> bool {
+        let Some(s) = self.slides.get_mut(&id.0) else {
+            return false;
+        };
+        let next = (to.clamp(s.range[0], s.range[1]), speed.max(0.0), force.max(0.0));
+        if next != (s.to, s.speed, s.force) {
+            (s.to, s.speed, s.force) = next;
+            self.wake(id);
+        }
+        true
+    }
+
+    /// Where a sliding body is on its axis, m.
+    pub fn slid(&self, id: BodyId) -> Option<f32> {
+        let s = self.slides.get(&id.0)?;
+        Some((vec3(self.body(id).translation()) - s.origin).dot(s.axis))
+    }
+
+    /// Sets the slides' motors for the next step.
+    fn run_slides(&mut self) {
+        let ids: Vec<u32> = self.slides.keys().copied().collect();
+        for i in ids {
+            let id = BodyId(i);
+            let away = self.slides[&i].to - self.slid(id).unwrap_or(0.0);
+            if away.abs() > SLIDE_REST {
+                self.wake(id);
+            }
+            if self.is_sleeping(id) {
+                continue;
+            }
+            let s = &self.slides[&i];
+            // The last stretch is one step long, so it stops at `to` without passing it.
+            let v = (away / self.dt()).clamp(-s.speed, s.speed);
+            if let Some(j) = self.world.impulse_joints.get_mut(s.joint, false) {
+                j.data
+                    .set_motor_velocity(JointAxis::LinX, v, SLIDE_DAMPING)
+                    .set_motor_max_force(JointAxis::LinX, s.force);
+            }
+        }
+    }
+
+    /// Gives a body another shape at its pose. It keeps its mass, spread over the new shape.
+    pub fn set_shape(&mut self, id: BodyId, shape: ShapeId) {
+        let Body { handle, kind, .. } = self.bodies[id.0 as usize];
+        let mass = self.world.bodies[handle].mass();
+        // A new collider: changing the shape of the old one keeps its contact points while the
+        // bodies stay where they are (parry reuses a manifold whose relative pose did not change).
+        for old in self.world.bodies[handle].colliders().to_vec() {
+            if let Some(mut c) = self.world.remove_collider(old) {
+                c.set_shape(self.shapes[shape.0 as usize].clone());
+                if kind == BodyKind::Dynamic {
+                    c.set_mass(mass);
+                }
+                self.world.insert_collider(c, Some(handle));
+            }
+        }
+        // What leaned on the old shape moves.
+        self.stirred.push(id.0);
+        self.wake(id);
+        self.wake_touching(|_, b| b == id);
+    }
+
+    /// How hard each body is pressed along its axis (its own frame), N: what the contacts at one
+    /// end push against those at the other in the last step. A body that rests on something is not
+    /// pressed, and neither is one that something only knocks away.
+    pub fn squeeze(&self, axes: &BTreeMap<BodyId, Vec3>) -> BTreeMap<BodyId, f32> {
+        let mut ends: BTreeMap<BodyId, (f32, f32)> = BTreeMap::new();
+        for t in self.touching.values().filter(|t| t.contact.force > 0.0) {
+            // The normal points from a toward b and pushes b.
+            for (id, push) in [(t.contact.b, t.contact.normal), (t.contact.a, -t.contact.normal)] {
+                let Some(axis) = axes.get(&id) else { continue };
+                let along = push.dot(self.pose(id).transform_vector3(*axis)) * t.contact.force;
+                let e = ends.entry(id).or_default();
+                e.0 += along.max(0.0);
+                e.1 += (-along).max(0.0);
+            }
+        }
+        ends.into_iter().map(|(id, (up, down))| (id, up.min(down))).collect()
     }
 
     fn body(&self, id: BodyId) -> &rapier3d::dynamics::RigidBody {
@@ -751,7 +899,7 @@ impl RigidWorld {
             rb.add_torque(vector(t), false);
             let hangs = (f != Vec3::ZERO || t != Vec3::ZERO) && !held.contains(&i) && !self.holds.contains_key(&i);
             let m = &rb.mass_properties().local_mprops;
-            let pull = f * m.inv_mass + vec3(self.world.gravity);
+            let pull = f * m.inv_mass + vec3(self.world.gravity) * rb.gravity_scale();
             // At most the angular acceleration, by the axis that turns most easily.
             let spin = t.length() * vec3(m.inv_principal_inertia).max_element();
             if changed || (hangs && pull.length().max(spin) > BALANCED) {
@@ -855,6 +1003,7 @@ impl RigidWorld {
         for id in held {
             self.wake(id);
         }
+        self.run_slides();
         if !self.hooks.surfaces.is_empty() {
             self.wake_touching(|w, b| w.hooks.surfaces.get(&b.0).is_some_and(|v| *v != Vec3::ZERO));
         }
@@ -1988,5 +2137,153 @@ mod tests {
                 assert!(load < most, "from {from}, step {i}: {load} N");
             }
         }
+    }
+    /// A 0.8 m steel plate, its bottom 0.6 m above the floor, that slides 0.55 m down.
+    fn ram(w: &mut RigidWorld) -> BodyId {
+        let s = w.add_box(Vec3::new(0.4, 0.4, 0.05));
+        let mut d = body(BodyKind::Dynamic, s, Vec3::new(0.0, 0.0, 0.65));
+        d.material.density = 3000.0;
+        let id = w.add_body(d);
+        assert!(w.slide(id, Vec3::Z, [-0.55, 0.0]));
+        id
+    }
+
+    #[test]
+    fn a_ram_presses_with_its_force_and_returns() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        floor(&mut w);
+        let s = cube(&mut w, 0.2);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::new(0.1, 0.05, 0.2)));
+        let r = ram(&mut w);
+        let weight = w.mass(c) * G;
+        for _ in 0..60 {
+            w.step();
+        }
+        // Nothing drives it: it hangs where it is although nothing carries it.
+        assert!(w.slid(r).unwrap().abs() < 1e-3, "{:?}", w.slid(r));
+        let axes = BTreeMap::from([(c, Vec3::Z)]);
+        assert_eq!(
+            w.squeeze(&axes).get(&c).copied().unwrap_or(0.0),
+            0.0,
+            "resting is no squeeze"
+        );
+        // 0.2 m to the cube at 0.25 m/s.
+        assert!(w.drive(r, -0.5, 0.25, 3000.0));
+        for _ in 0..30 {
+            w.step();
+        }
+        let x = w.slid(r).unwrap();
+        assert!((x + 0.125).abs() < 0.005, "moves at its speed: {x}");
+        for _ in 0..120 {
+            w.step();
+        }
+        let force = |w: &RigidWorld, a: BodyId, b: BodyId| {
+            let t = w.touching().find(|(t, _)| (t.a, t.b) == (a, b));
+            t.map_or(0.0, |(t, _)| t.force)
+        };
+        let (top, bottom) = (force(&w, c, r), force(&w, BodyId(0), c));
+        assert!((top / 3000.0 - 1.0).abs() < 0.03, "pressed with {top} N");
+        assert!(
+            (bottom / (3000.0 + weight) - 1.0).abs() < 0.03,
+            "carried with {bottom} N"
+        );
+        assert!(
+            (w.squeeze(&axes)[&c] / 3000.0 - 1.0).abs() < 0.03,
+            "{:?}",
+            w.squeeze(&axes)
+        );
+        // The off-center cube does not tilt or move the ram.
+        let p = w.pose(r);
+        assert!(p.translation.truncate().length() < 1e-3, "{p:?}");
+        assert!(p.transform_vector3(Vec3::Z).z > 0.9999, "{p:?}");
+        let sunk = -0.2 - w.slid(r).unwrap();
+        assert!(sunk < 0.01, "the ram sinks {sunk} m into the cube");
+        w.drive(r, 0.0, 0.25, 3000.0);
+        for _ in 0..180 {
+            w.step();
+        }
+        assert!(w.slid(r).unwrap().abs() < 1e-3 && w.is_sleeping(r), "{:?}", w.slid(r));
+        assert!(!w.slide(r, Vec3::Z, [0.0, 1.0]) && !w.slide(BodyId(0), Vec3::Z, [0.0, 1.0]));
+        assert!(!w.drive(c, 0.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn a_lift_raises_what_its_force_can_carry() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        floor(&mut w);
+        let r = {
+            let s = w.add_box(Vec3::new(0.4, 0.4, 0.05));
+            let id = w.add_body(body(BodyKind::Dynamic, s, Vec3::new(0.0, 0.0, 0.1)));
+            assert!(w.slide(id, Vec3::Z, [0.0, 1.0]));
+            id
+        };
+        let s = cube(&mut w, 0.2);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::new(0.0, 0.0, 0.35)));
+        let weight = w.mass(c) * G;
+        w.drive(r, 0.5, 0.25, weight * 0.9);
+        for _ in 0..180 {
+            w.step();
+        }
+        assert!(w.slid(r).unwrap() < 0.01, "too weak: {:?}", w.slid(r));
+        w.drive(r, 0.5, 0.25, weight * 1.5);
+        for _ in 0..300 {
+            w.step();
+        }
+        assert!((w.slid(r).unwrap() - 0.5).abs() < 0.002, "{:?}", w.slid(r));
+        assert!((w.pose(c).translation.z - 0.85).abs() < 0.005, "{:?}", w.pose(c));
+        // A lift that loses its force while it rests comes down.
+        for _ in 0..120 {
+            w.step();
+        }
+        w.drive(r, 0.5, 0.25, weight * 0.5);
+        for _ in 0..180 {
+            w.step();
+        }
+        assert!(w.slid(r).unwrap() < 0.01, "{:?}", w.slid(r));
+    }
+
+    #[test]
+    fn a_pressed_box_given_a_flatter_shape_keeps_its_mass_and_the_ram_follows() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        floor(&mut w);
+        // Origin at the bottom, so the flatter shape stays on the floor.
+        let slab = |w: &mut RigidWorld, side: f32, h: f32| {
+            let pts: Vec<Vec3> = (0..8)
+                .map(|k| {
+                    let s = |b: i32| if k >> b & 1 == 0 { -0.5 } else { 0.5 };
+                    Vec3::new(s(0) * side, s(1) * side, (s(2) + 0.5) * h)
+                })
+                .collect();
+            w.add_hull(&pts)
+        };
+        let (tall, flat) = (slab(&mut w, 0.4, 0.4), slab(&mut w, 0.45, 0.25));
+        let c = w.add_body(body(BodyKind::Dynamic, tall, Vec3::ZERO));
+        let r = ram(&mut w);
+        let mass = w.mass(c);
+        w.drive(r, -0.55, 0.25, 3000.0);
+        for _ in 0..180 {
+            w.step();
+        }
+        assert!((w.slid(r).unwrap() + 0.2).abs() < 0.01, "{:?}", w.slid(r));
+        w.set_shape(c, flat);
+        let mut events = Vec::new();
+        for _ in 0..180 {
+            events.extend(w.step());
+        }
+        assert!((w.slid(r).unwrap() + 0.35).abs() < 0.01, "{:?}", w.slid(r));
+        assert!((w.mass(c) - mass).abs() < 1e-3 * mass, "{} -> {}", mass, w.mass(c));
+        assert!(
+            w.pose(c).translation.length() < 0.01,
+            "it stays in place: {:?}",
+            w.pose(c)
+        );
+        // The ram leaves the old top and meets the new one; the floor contact goes on.
+        assert_eq!((begins(&events), ends(&events)), (vec![(c.0, r.0)], vec![(c.0, r.0)]));
+        let axes = BTreeMap::from([(c, Vec3::Z)]);
+        assert!(
+            (w.squeeze(&axes)[&c] / 3000.0 - 1.0).abs() < 0.03,
+            "{:?}",
+            w.squeeze(&axes)
+        );
     }
 }

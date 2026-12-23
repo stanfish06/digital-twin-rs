@@ -1,9 +1,10 @@
-//! How a document's `physics` entry carries parts (record D47): `surface` speeds of belts and
-//! rollers, and `holds` that join a dynamic body to a gripper while a signal is on. Both are
+//! How a document's `physics` entry carries and moves parts: `surface` speeds of belts and
+//! rollers, `holds` that join a dynamic body to a gripper while a signal is on (record D47), and
+//! `slides` that drive one along an axis with a limited force (record D39). All are
 //! resolved against the bodies here and evaluated each step; the runtime hands the results to the
 //! solver (`dt_sim::rigid`).
 
-use crate::motion::{Drive, MotionPart, MotionSelect, Value, expand, value};
+use crate::motion::{Axis, Drive, MotionPart, MotionSelect, Value, expand, value};
 use crate::physics::{BodyKind, PhysicsSpec, Resolved};
 use crate::{Catalog, SignalId, Store};
 use serde::{Deserialize, Serialize};
@@ -235,6 +236,130 @@ impl Holds {
     }
 }
 
+/// Rams, lifts and other guided axes: each part `select` picks moves only along `axis` and is driven
+/// to `to` until it needs more than `force`. Amounts are 0 while their signal has no value, so an
+/// axis nobody drives stays where it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlideSpec {
+    pub id: String,
+    /// Dynamic bodies. Their own weight is balanced; what lies on them is not.
+    pub select: MotionSelect,
+    /// In the part's frame at rest.
+    pub axis: Axis,
+    /// Meters from the rest position, which is 0 and in the range.
+    pub range: [f32; 2],
+    /// Position it is driven to, m; kept in the range.
+    pub to: Drive,
+    /// m/s.
+    pub speed: Drive,
+    /// Most it pushes with, N.
+    pub force: Drive,
+}
+
+#[derive(Clone, Debug)]
+struct Sliding {
+    entry: usize,
+    body: usize,
+    to: Value,
+    speed: Value,
+    force: Value,
+}
+
+/// The `slides` entries resolved against the bodies.
+#[derive(Clone, Debug, Default)]
+pub struct Slides {
+    axes: Vec<([f32; 3], [f32; 2])>,
+    items: Vec<Sliding>,
+    /// Entries that select no part, by id.
+    pub empty: Vec<String>,
+}
+
+/// Where a sliding body is driven in a step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlideNow {
+    pub body: usize,
+    /// m, m/s and N.
+    pub to: f32,
+    pub speed: f32,
+    pub force: f32,
+}
+
+impl Slides {
+    pub fn resolve(
+        specs: &[SlideSpec],
+        parts: &[MotionPart],
+        bodies: &Resolved,
+        catalog: &mut Catalog,
+    ) -> Result<Self, String> {
+        let mut out = Self::default();
+        let mut seen = HashSet::new();
+        for (entry, spec) in specs.iter().enumerate() {
+            let fail = |m: String| format!("physics slide {:?}: {m}", spec.id);
+            let [lo, hi] = spec.range;
+            if !(lo.is_finite() && hi.is_finite() && lo <= 0.0 && hi >= 0.0) {
+                return Err(fail("range must be finite and hold 0, the rest position".into()));
+            }
+            out.axes
+                .push((spec.axis.vector().map_err(fail)?.to_array(), spec.range));
+            let before = out.items.len();
+            for (i, p) in parts.iter().enumerate().filter(|(_, p)| spec.select.matches(p)) {
+                let body = bodies.bodies.iter().position(|b| b.part == i);
+                let Some(body) = body.filter(|&b| bodies.bodies[b].kind == BodyKind::Dynamic) else {
+                    return Err(fail(format!("part {} is not a dynamic body", p.part_id)));
+                };
+                if !seen.insert(body) {
+                    return Err(fail(format!("part {} already slides in another entry", p.part_id)));
+                }
+                let mut amount = |d: &Drive| value(d, parts, i, catalog).map_err(fail);
+                out.items.push(Sliding {
+                    entry,
+                    body,
+                    to: amount(&spec.to)?,
+                    speed: amount(&spec.speed)?,
+                    force: amount(&spec.force)?,
+                });
+            }
+            if out.items.len() == before {
+                out.empty.push(spec.id.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// (body, axis in its frame, range in m) of each sliding body.
+    pub fn axes(&self) -> impl Iterator<Item = (usize, [f32; 3], [f32; 2])> + '_ {
+        self.items.iter().map(|s| {
+            let (axis, range) = self.axes[s.entry];
+            (s.body, axis, range)
+        })
+    }
+
+    /// Signals the amounts read, each once.
+    pub fn signals(&self) -> Vec<SignalId> {
+        sorted(
+            self.items
+                .iter()
+                .flat_map(|s| [&s.to, &s.speed, &s.force])
+                .filter_map(Value::signal),
+        )
+    }
+
+    /// Where each body is driven at simulation time `t`, `dt` after the last call.
+    pub fn evaluate(&mut self, t: f64, dt: f64, store: &Store) -> Vec<SlideNow> {
+        let now = |v: &mut Value| read(v, t, dt, store).unwrap_or(0.0);
+        self.items
+            .iter_mut()
+            .map(|s| SlideNow {
+                body: s.body,
+                to: now(&mut s.to),
+                speed: now(&mut s.speed),
+                force: now(&mut s.force),
+            })
+            .collect()
+    }
+}
+
 fn read(v: &mut Value, t: f64, dt: f64, store: &Store) -> Option<f32> {
     v.eval(t, dt, 0.0, store).map(|a| a as f32).filter(|a| a.is_finite())
 }
@@ -329,6 +454,86 @@ mod tests {
             limit: Some(300.0),
         };
         assert_eq!(h.evaluate(0.0, 0.0, &store), [on]);
+    }
+
+    fn slides(json: &str, cat: &mut Catalog) -> Result<Slides, String> {
+        let s: PhysicsSpec = serde_json::from_str(&format!(
+            r#"{{"bodies": [{{"id": "links", "select": {{"family": "robot"}}}},
+                            {{"id": "crates", "select": {{"family": "crate"}}, "kind": "dynamic"}}],
+                 "slides": {json}}}"#
+        ))
+        .map_err(|e| e.to_string())?;
+        let mut moved = [false; 7];
+        moved[1] = true;
+        let b = s.resolve(&parts(), &moved)?;
+        Slides::resolve(&s.slides, &parts(), &b, cat)
+    }
+
+    #[test]
+    fn slides_are_driven_by_their_signals_and_rest_without_them() {
+        let mut cat = Catalog::default();
+        let mut s = slides(
+            r#"[{"id": "lifts", "select": {"family": "crate"}, "axis": [0, 0, 2], "range": [-0.5, 0.25],
+                 "to": {"signal": "lift/{n}/to", "scale": 0.001}, "speed": 0.2, "force": {"signal": "lift/{n}/force"}},
+                {"id": "none", "select": {"family": "crane"}, "axis": "x", "range": [0, 1], "to": 1, "speed": 1, "force": 1}]"#,
+            &mut cat,
+        )
+        .unwrap();
+        assert_eq!(s.empty, ["none"]);
+        // Body 0 is the link, 1 and 2 the crates.
+        let axes: Vec<_> = s.axes().collect();
+        assert_eq!(axes, [1, 2].map(|b| (b, [0.0, 0.0, 1.0], [-0.5, 0.25])));
+        let paths: Vec<&str> = s.signals().iter().map(|&i| cat.path(i).unwrap()).collect();
+        assert_eq!(paths, ["lift/0/to", "lift/0/force", "lift/1/to", "lift/1/force"]);
+        let mut store = Store::default();
+        let still = |body| SlideNow {
+            body,
+            to: 0.0,
+            speed: 0.2,
+            force: 0.0,
+        };
+        assert_eq!(s.evaluate(0.0, 0.0, &store), [still(1), still(2)]);
+        let write = |path: &str, value| Sample {
+            id: cat.get(path).unwrap(),
+            value,
+            time_ns: 0,
+            quality: Quality::Good,
+        };
+        store.write(&[write("lift/1/to", -400.0), write("lift/1/force", 900.0)]);
+        let driven = SlideNow {
+            to: -0.4,
+            force: 900.0,
+            ..still(2)
+        };
+        assert_eq!(s.evaluate(0.0, 0.0, &store), [still(1), driven]);
+
+        let entry = |rest: &str| format!(r#"{{"id": "s", "to": 0, "speed": 1, "force": 1, {rest}}}"#);
+        let bad = [
+            (
+                entry(r#""select": {"family": "robot"}, "axis": "z", "range": [0, 1]"#),
+                "not a dynamic body",
+            ),
+            (
+                entry(r#""select": {"family": "crate"}, "axis": "z", "range": [0.1, 1]"#),
+                "range",
+            ),
+            (
+                entry(r#""select": {"family": "crate"}, "axis": "w", "range": [0, 1]"#),
+                "axis",
+            ),
+            (
+                [
+                    entry(r#""select": {"family": "crate"}, "axis": "z", "range": [0, 1]"#),
+                    entry(r#""select": {"parts": [31]}, "axis": "z", "range": [0, 1]"#),
+                ]
+                .join(","),
+                "part 31 already slides",
+            ),
+        ];
+        for (json, want) in bad {
+            let e = slides(&format!("[{json}]"), &mut Catalog::default()).unwrap_err();
+            assert!(e.contains(want), "{json}: {e}");
+        }
     }
 
     #[test]

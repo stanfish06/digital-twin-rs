@@ -24,6 +24,7 @@ mod model;
 mod motion;
 mod physics;
 mod scan;
+mod shape;
 mod signal;
 mod sim;
 mod splat;
@@ -33,7 +34,7 @@ mod ui;
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
 pub use force::{DragSpec, EndNow, ForceNow, ForceSpec, Forces, Frame, PushSpec, SpringEnd, SpringSpec};
-pub use handling::{HOLD_SIGNAL, HoldNow, HoldSpec, Holds, Surfaces};
+pub use handling::{HOLD_SIGNAL, HoldNow, HoldSpec, Holds, SlideNow, SlideSpec, Slides, Surfaces};
 pub use layer::{Form, LayerChange, Layers, LayersSeen, MAX_PATH, SHAPE_SCHEMA, Shape, Values};
 pub use map::{MapArea, MapFrom, MapPlace, MapSpec};
 pub use model::{
@@ -46,6 +47,7 @@ pub use physics::{
     POSE_SIGNAL, PhysicsSpec, Resolved as PhysicsBodies,
 };
 pub use scan::{ScanColorSpec, ScanSpec, UpAxis, ramp_stops};
+pub use shape::{SHAPE_SIGNAL, Shapes, StageSpec, YieldSpec, Yields};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use sim::{
     EmitterSpec, ParamValue, ParticleColorBySpec, ParticleStyleSpec, ProbeSpec, SimParamsSpec, SimProvenance,

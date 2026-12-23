@@ -1,20 +1,20 @@
 # crates/dt-runtime
 
-The runtime binary. It serves the `dt-api` server with a document from a file and, with `--parts`, the part model of the generated factory; with `--render` it also renders PNG snapshots of that factory on a GPU thread, and with a document `physics` entry it simulates rigid bodies and publishes contacts. Viewers join with `dt-viewer --connect`. Read `docs/architecture.md` (Processes, API, Rigid bodies), and records D34, D35, D37 and D47 in `docs/design.md`.
+The runtime binary. It serves the `dt-api` server with a document from a file and, with `--parts`, the part model of the generated factory; with `--render` it also renders PNG snapshots of that factory on a GPU thread, and with a document `physics` entry it simulates rigid bodies and publishes contacts. Viewers join with `dt-viewer --connect`. Read `docs/architecture.md` (Processes, Rigid bodies) and records D34, D35, D37, D39 and D47 in `docs/design.md`.
 
 ## Layout
 
 - `src/main.rs`: arguments (`--listen`, `--document`, `--parts`, `--seed`, `--variety`, `--render`) and the server start.
 - `src/factory.rs`: the generated factory scene, and the scene converted to a `dt_data::ModelInput`.
 - `src/render.rs`: the render thread (D34): `Prepared` (render scene, views, mesh boxes), a `Twin` fed from `Hub::changes`, live layers, per-shot styles (highlight, fade, hide), the fit camera, the subject rectangle, readback and PNG encoding.
-- `src/physics.rs`: the physics thread (D35, D37, D47): `Sim` evaluates `forces`, belt surfaces and holds, steps `RigidWorld`, publishes contacts, holds and forces over a limit, runs `physics.rules` and viewer buttons that set those inputs, writes counts, forces and poses; tests drive `Sim::tick`.
+- `src/physics.rs`: the physics thread (D35, D37, D39, D47): `Sim` evaluates `forces`, belt surfaces, holds and slides, steps `RigidWorld`, gives squeezed parts their next shape, publishes contacts, holds, shapes and forces over a limit, runs `physics.rules` and viewer buttons that set those inputs, writes counts, forces and poses; tests drive `Sim::tick`.
 - `documents/factory.json`: example document for the generated factory: motor temperature colors, cabinet alarm highlights, a cabinet tint from a button-written local signal; motor and cabinet panels, two HUD panels; click rules; AGV label panels pinned to signal coordinates, part outlines, and scene paths, trails and rings; motions for rollers at belt speed, robot bases and joints from `robot/{n}/j0..j5`, and cabinet doors from their door signal. `scripts/signal-gen.ts` (default `--mode factory`) writes the signals it uses.
 - `documents/launch.json`: launch HUD without bindings: a webcast bar, trajectory charts against mission time, and a vehicle panel. `signal-gen.ts --mode launch` writes its signals (`--met`: start time, `--rate`: clock speed).
 - `documents/styles.json`: one panel in every `preset` look, with motor and cabinet panels; factory signals. `make styles-check`, `styles-check-web` and `styles-viewer-web` run it.
 - `documents/styles-widgets.json`: the other widgets; scifi signals. `make styles-page` renders both.
 - `documents/site.json`: a map of the factory with a place per line; `documents/site-scan.json`: a photographed site with areas. `signal-gen.ts --mode site` feeds both; `make map-check`, `map-viewer`, `site-viewer`.
 - `documents/scifi.json`: command deck for the generated factory: console, top wings, curved boards (`World3d`) above two machines, floor brackets, leader lines, conveyor flow, AGV tags. `signal-gen.ts --mode scifi` writes its signals; `make scifi-check`, `scifi-check-web` and `scifi-viewer` run it with `--cosmic-background`.
-- `documents/physics.json`: factory rigid bodies (dynamic crates), a push per crate from `force/{part}/push`, fence alarm and crate overload rules, contact bindings, a crate panel with push buttons, rollers at `belt/speed`, robot grippers with load and limit, and their panels.
+- `documents/physics.json`: factory rigid bodies (dynamic crates), a push per crate from `force/{part}/push`, fence alarm and crate overload rules, contact bindings, a crate panel with push buttons, rollers at `belt/speed`, robot grippers with load and limit, a press that flattens crates, and their panels.
 - `documents/particles.json`: airflow and a thermal plume (65k particles), with probes that feed HUD gauges and charts. `signal-gen.ts --mode particles` writes its signals; `make particles-check`, `particles-check-web` and `particles-viewer` run it.
 
 ## Rules
