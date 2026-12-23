@@ -1,0 +1,287 @@
+{
+  "panels": [
+    {
+      "id": "site",
+      "place": {
+        "hud": "top-right"
+      },
+      "title": "Factory site",
+      "body": {
+        "column": [
+          {
+            "map": "map/factory.glb",
+            "width": 480,
+            "height": 330,
+            "from": {
+              "yaw": -115,
+              "pitch": 42
+            },
+            "places": [
+              {
+                "name": "Line 0",
+                "nodes": "Line 0",
+                "signal": "line/0/state",
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#9A9EA3"
+                    ],
+                    [
+                      1.5,
+                      "#77AC30"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/line",
+                      "value": 0
+                    }
+                  },
+                  {
+                    "open": "line"
+                  }
+                ]
+              },
+              {
+                "name": "Line 1",
+                "nodes": "Line 1",
+                "signal": "line/1/state",
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#9A9EA3"
+                    ],
+                    [
+                      1.5,
+                      "#77AC30"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/line",
+                      "value": 1
+                    }
+                  },
+                  {
+                    "open": "line"
+                  }
+                ]
+              },
+              {
+                "name": "Line 2",
+                "nodes": "Line 2",
+                "signal": "line/2/state",
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#9A9EA3"
+                    ],
+                    [
+                      1.5,
+                      "#77AC30"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/line",
+                      "value": 2
+                    }
+                  },
+                  {
+                    "open": "line"
+                  }
+                ]
+              },
+              {
+                "name": "Line 3",
+                "nodes": "Line 3",
+                "signal": "line/3/state",
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#9A9EA3"
+                    ],
+                    [
+                      1.5,
+                      "#77AC30"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/line",
+                      "value": 3
+                    }
+                  },
+                  {
+                    "open": "line"
+                  }
+                ]
+              },
+              {
+                "name": "Line 4",
+                "nodes": "Line 4",
+                "signal": "line/4/state",
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#9A9EA3"
+                    ],
+                    [
+                      1.5,
+                      "#77AC30"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/line",
+                      "value": 4
+                    }
+                  },
+                  {
+                    "open": "line"
+                  }
+                ]
+              },
+              {
+                "name": "Line 5",
+                "nodes": "Line 5",
+                "signal": "line/5/state",
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#9A9EA3"
+                    ],
+                    [
+                      1.5,
+                      "#77AC30"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/line",
+                      "value": 5
+                    }
+                  },
+                  {
+                    "open": "line"
+                  }
+                ]
+              },
+              {
+                "name": "Line 6",
+                "nodes": "Line 6",
+                "signal": "line/6/state",
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#9A9EA3"
+                    ],
+                    [
+                      1.5,
+                      "#77AC30"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/line",
+                      "value": 6
+                    }
+                  },
+                  {
+                    "open": "line"
+                  }
+                ]
+              },
+              {
+                "name": "Line 7",
+                "nodes": "Line 7",
+                "signal": "line/7/state",
+                "colors": {
+                  "thresholds": [
+                    [
+                      0.5,
+                      "#9A9EA3"
+                    ],
+                    [
+                      1.5,
+                      "#77AC30"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/line",
+                      "value": 7
+                    }
+                  },
+                  {
+                    "open": "line"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "line",
+      "place": {
+        "hud": "bottom-right"
+      },
+      "open": false,
+      "title": "Selected line",
+      "body": {
+        "column": [
+          {
+            "label": "Line",
+            "signal": "local/site/line",
+            "digits": 0
+          },
+          {
+            "row": [
+              {
+                "button": "Close",
+                "do": [
+                  {
+                    "close": "line"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

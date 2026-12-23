@@ -6,7 +6,7 @@
 //!   (`root`, `depth`: the parts a walk of `/v1/model/nodes` with the same root and depth
 //!   lists), the camera (`view`, `fit` or `camera`), the size (`width`, `height`), what
 //!   happens to the other parts (`others`: `show`, `fade` or `hide`), `highlight` and
-//!   `overlays` (the document's panels and scene marks). Response headers carry the camera used,
+//!   `overlays` (the document's panels and scene marks, and the live layers). Response headers carry the camera used,
 //!   the subject's pixel rectangle, the graph generation and the signal epoch.
 //!
 //! The render thread lives in the runtime, which owns the GPU; it takes `Job`s from a
