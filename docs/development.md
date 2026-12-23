@@ -50,7 +50,7 @@ make viewer-shots
 make snapshot-check
 ```
 
-`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. The project’s `dt-browser`, scripted browser shots, and `make embed-test` are configured for Linux Chromium/Vulkan.
+`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply; its `dt-browser` opens the installed Google Chrome on Metal, or the executable in `DT_CHROMIUM`. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. Scripted browser shots such as `make styles-check-web` run through `dt-browser`; `make embed-test` uses the installed Google Chrome.
 
 ### Windows
 
@@ -205,6 +205,43 @@ make particles-viewer     # runtime, signal-gen --mode particles and the native 
 make particles-check      # four views with timed frames to shots/particles-native
 ```
 
+## Point clouds
+
+`documents/scan.json` places a laser-scanned room and a lidar stadium in the factory (D45). `make scan-viewer` downloads and converts them on the first run (77 MB).
+
+```sh
+make scan-viewer                          # runtime and native viewer with the two scans
+make scan-convert SRC=path/to/cloud.e57   # .e57, .las, .laz or .ply to .dtscan, beside the source
+```
+
+To show your own scan, put the file under `assets/scans/` (or pass the viewer `--scans DIR`) and name it in a document:
+
+```json
+"scans": [{
+  "id": "hall", "source": "hall/ground-floor.dtscan",
+  "at": [102.0, 68.5, 0.0], "pivot": [1.8, 0.25, -1.0], "yaw": 90.0,
+  "color": "rgb", "obstacle": true,
+  "visible": { "signal": "local/scan/hidden", "scale": -1.0, "offset": 1.0 }
+}]
+```
+
+`pivot` is the source point that lands on `at`; a georeferenced scan needs one near its middle. `color` is `rgb`, `intensity`, `height`, `class` or `solid`. The native viewer reads the source formats directly; the browser needs the `.dtscan` file under `target/web/scans/`.
+
+## Trained splats
+
+`documents/splat.json` places a photographed seashell twice (D9). `make splat-viewer` downloads it on the first run (4 MB) and opens it.
+
+A document names splat files under `splats`. The browser and the native viewer both read them as they are, from the same folders as scans:
+
+```json
+"splats": [{
+  "id": "pump", "source": "pump/trained.ply", "up": "-y",
+  "at": [102.0, 68.5, 1.35], "yaw": 90.0, "scale": 1.2, "obstacle": true
+}]
+```
+
+The formats are `.ply` as trainers write it, `.spz`, and `.glb` with `KHR_gaussian_splatting` (no compressed extensions). SPZ and glTF have `"up": "y"`; PLY files from trainers mostly stand upright with `"-y"`. `scale` is meters per file unit, which photos alone do not give.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.
@@ -212,9 +249,10 @@ make particles-check      # four views with timed frames to shots/particles-nati
 ```sh
 make web-embed     # build the wasm module, the packages and the example's scene
 make embed-dev     # example app on http://127.0.0.1:5173; open with dt-browser on Linux or a WebGPU-capable browser on macOS
+make webgl-check   # every named view with WebGPU and with WebGL2, compared pixel by pixel
 ```
 
-Pages: `/` (plain HTML fed by the page), `/react.html` (React), `/runtime.html?runtime=ws://...` (fed by a runtime).
+Pages: `/` (plain HTML fed by the page), `/react.html` (React), `/runtime.html?runtime=ws://...` (fed by a runtime). `?backend=webgl` or `?backend=webgpu` forces one graphics API on any of them; `make viewer-web ARGS="--backend webgl"` does the same for the viewer.
 
 ## Checks
 
@@ -223,7 +261,11 @@ make check         # rustfmt, clippy, oxfmt, oxlint, unit tests; run before each
 make docs          # agentdoc: structure, mirrors, claims, code pointers, route budgets
 make live-check    # runtime, signals, native viewer: click, panels, overlays (live-check-web in Chromium)
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
+make scan-check    # scans in the factory: occlusion, picked point, particles, budgets (scan-check-web in Chromium)
+make splat-check   # trained splats: pixels against a CPU rendering, picks, particles, budgets (splat-check-web in Chromium)
+make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
+make styles-page   # render the panel images of docs/design-panel-styles.html again
 make embed-test    # Playwright tests of the element and React component in Chromium
 ```
 
-Screenshots and UI trees from the checks go to `shots/`. Browser automation targets require Linux Chromium/Vulkan.
+Screenshots and UI trees from the checks go to `shots/`. Browser targets need Chromium/Vulkan on Linux or Google Chrome on macOS; `make embed-test` needs Linux.

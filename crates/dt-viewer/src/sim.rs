@@ -1,10 +1,11 @@
 //! Simulation runtime bridge inside `dt-viewer` (shared with `dt-web` via `Stage`).
 //!
 //! Extracts solid obstacle AABBs from `RenderScene`, instantiates `dt_sim::ParticleSolver`s from
-//! `Document.sim`, evaluates signal-bound parameters each frame, steps solvers on the GPU before
+//! `Document.sim`, evaluates signal-bound parameters each frame, steps solvers before
 //! `Renderer::encode`, binds their GPU particle buffers to `Renderer::set_particle_clouds`, and
 //! writes async probe readbacks back into `Twin`'s local store.
 
+use crate::assets::Assets;
 use crate::twin::Twin;
 use dt_data::{ParticleColorBySpec, SimProvenance, SimSpec};
 use dt_renderer::{ParticleCloud, ParticleColorBy, RenderScene, Renderer};
@@ -14,10 +15,13 @@ use dt_sim::{
 };
 use glam::{Affine3A, Mat3A, Vec3, Vec3A};
 use std::collections::HashMap;
+use std::time::Duration;
 
 struct SimEntry {
     spec: SimSpec,
     solver: ParticleSolver,
+    /// Grid cells that scans and splats fill.
+    scan_cells: usize,
     scheduler: Scheduler,
     warmed: bool,
 }
@@ -26,8 +30,13 @@ struct SimEntry {
 pub struct SimManager {
     obstacles: Vec<ObstacleBox>,
     specs: Vec<SimSpec>,
+    /// `Assets::revision` the solvers were built with.
+    assets: u64,
     entries: Vec<SimEntry>,
     had_clouds: bool,
+    /// Time per frame for warming up solvers that run on the CPU, so opening a document does not
+    /// stall the page. Their particles are drawn once warm.
+    pub warm_budget: Duration,
 }
 
 impl SimManager {
@@ -43,8 +52,10 @@ impl SimManager {
         Self {
             obstacles,
             specs: Vec::new(),
+            assets: 0,
             entries: Vec::new(),
             had_clouds: false,
+            warm_budget: Duration::from_millis(8),
         }
     }
 
@@ -57,13 +68,17 @@ impl SimManager {
         self.entries.iter().any(|e| !e.scheduler.paused)
     }
 
-    /// Rebuilds solvers whenever `Document.sim` changes; no-op when specs match.
-    pub fn sync(&mut self, device: &wgpu::Device, twin: &mut Twin) {
+    /// Rebuilds solvers whenever `Document.sim` or the scans and splats that block particles
+    /// change; no-op otherwise. Waits for files that still load, so that solvers start once.
+    pub fn sync(&mut self, device: &wgpu::Device, twin: &mut Twin, assets: &Assets) {
         let specs = &twin.world.document.sim;
-        if self.specs == *specs {
+        if (self.specs == *specs && self.assets == assets.revision())
+            || (!specs.is_empty() && assets.obstacles_loading())
+        {
             return;
         }
         self.specs = specs.clone();
+        self.assets = assets.revision();
         self.entries.clear();
 
         let now = unix_now_ns();
@@ -90,7 +105,13 @@ impl SimManager {
                     })
                     .collect(),
             };
-            let solver = ParticleSolver::new(device, cfg, &self.obstacles);
+            let mut obstacles = assets.obstacles(cfg.domain_min, cfg.domain_max, cfg.grid);
+            let scan_cells = obstacles.len();
+            if scan_cells > 0 {
+                log::info!("sim '{}': scans and splats fill {scan_cells} grid cells", spec.id);
+            }
+            obstacles.extend_from_slice(&self.obstacles);
+            let solver = ParticleSolver::new(device, cfg, &obstacles);
             let mut scheduler = Scheduler::new(spec.dt, spec.max_substeps);
             if let Some(p) = &spec.paused {
                 scheduler.paused = p.eval(&twin.world.catalog, &twin.world.store) >= 0.5;
@@ -123,6 +144,7 @@ impl SimManager {
             self.entries.push(SimEntry {
                 spec: spec.clone(),
                 solver,
+                scan_cells,
                 scheduler,
                 warmed: false,
             });
@@ -153,6 +175,8 @@ impl SimManager {
         }
         let empty_params = HashMap::new();
         let mut total_steps = 0u32;
+        // The warm-up budget covers all solvers of the frame together.
+        let start = web_time::Instant::now();
         for entry in &mut self.entries {
             let wind = eval_wind_params(&entry.spec, twin);
             let emitters = eval_emitters(&entry.spec, twin);
@@ -162,6 +186,14 @@ impl SimManager {
                 // Bring particle field to steady-state flow before frame 0 so plumes are developed.
                 entry.solver.warmup(device, queue, 100, 0.05);
                 entry.warmed = true;
+            }
+            if entry.solver.warming() {
+                while entry.solver.warming() && start.elapsed() < self.warm_budget {
+                    entry.solver.warm_step();
+                }
+                if entry.solver.warming() {
+                    continue;
+                }
             }
             if let Some(p) = &entry.spec.paused {
                 entry.scheduler.paused = p.eval(&twin.world.catalog, &twin.world.store) >= 0.5;
@@ -179,6 +211,7 @@ impl SimManager {
                 };
                 entry.solver.step(&mut ctx, dt);
             });
+            entry.solver.upload(queue);
             total_steps += ran;
             if ran > 0 {
                 entry.solver.encode_probes(encoder);
@@ -221,6 +254,7 @@ impl SimManager {
                     entry.solver.step(&mut ctx, dt);
                 });
             }
+            entry.solver.upload(queue);
             entry.solver.encode_probes(&mut encoder);
         }
         self.bind_clouds(device, queue, renderer);
@@ -236,7 +270,7 @@ impl SimManager {
                 let st = &e.spec.style;
                 ParticleCloud {
                     buffer: e.solver.buffer(),
-                    count: e.solver.count(),
+                    count: if e.solver.warming() { 0 } else { e.solver.count() },
                     radius: st.radius,
                     stretch: st.stretch,
                     max_streak: st.max_streak,
@@ -257,7 +291,6 @@ impl SimManager {
     }
 
     /// Starts async probe readbacks and writes landed probe values & solver telemetry into `twin`.
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     pub fn after_submit(&mut self, device: &wgpu::Device, twin: &mut Twin) {
         if self.entries.is_empty() {
             return;
@@ -265,7 +298,6 @@ impl SimManager {
         for entry in &mut self.entries {
             entry.solver.after_submit();
         }
-        #[cfg(not(target_arch = "wasm32"))]
         let _ = device.poll(wgpu::PollType::Poll);
 
         let now = unix_now_ns();
@@ -345,6 +377,7 @@ impl SimManager {
                 "particle_count": stats.particle_count,
                 "grid": stats.grid,
                 "solid_voxels": stats.solid_voxels,
+                "scan_cells": entry.scan_cells,
                 "total_voxels": total_voxels,
                 "steps_run": stats.steps_run,
                 "sim_time": stats.sim_time,
@@ -543,7 +576,7 @@ fn extract_obstacles(scene: &RenderScene) -> Vec<ObstacleBox> {
     boxes
 }
 
-fn unix_now_ns() -> i64 {
+pub(crate) fn unix_now_ns() -> i64 {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i64)

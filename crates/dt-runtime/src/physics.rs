@@ -272,7 +272,9 @@ impl Sim {
 
     /// Builds the world for document `d`, or none with the reason.
     fn rebuild(&mut self, d: &Document) {
-        self.running = None;
+        if let Some(old) = self.running.take() {
+            self.withdraw(&old);
+        }
         self.off.clear();
         self.catalog = Catalog::default();
         self.store = Store::default();
@@ -316,6 +318,43 @@ impl Sim {
             self.local[hub_id] = self.catalog.get(path);
         }
         self.epoch = 0;
+    }
+
+    /// Puts what `old` wrote in the hub back to the start: no contacts, forces, loads on holds or
+    /// counts, dynamic bodies at rest in their own shape.
+    /// The next world starts there and writes only changes, and may leave some of the bodies out.
+    fn withdraw(&self, old: &Running) {
+        let mut writes = Vec::new();
+        for ((&(part, kind), &contacts), &load) in old.bodies.iter().zip(&old.written).zip(&old.loads) {
+            let id = self.parts[part].part_id;
+            if contacts != 0 {
+                writes.push(sample(part_path(CONTACTS_SIGNAL, &self.parts[part]), 0.0));
+            }
+            if load != 0.0 {
+                writes.push(sample(part_path(FORCE_SIGNAL, &self.parts[part]), 0.0));
+            }
+            // A body that never moved has no pose signals.
+            if kind == BodyKind::Dynamic && self.hub.value(&format!("physics/{id}/{}", POSE_FIELDS[0])).is_some() {
+                write_pose(id, &self.model.rest()[part], &mut writes);
+            }
+        }
+        for (h, grip) in old.grips.iter().enumerate() {
+            if grip.written != 0.0 {
+                writes.push(sample(old.holds.load(h).to_string(), 0.0));
+            }
+        }
+        for y in old.yielding.iter().filter(|y| y.told != 0) {
+            let part = old.bodies[y.body.0 as usize].0;
+            writes.push(sample(part_path(SHAPE_SIGNAL, &self.parts[part]), 0.0));
+        }
+        for (count, path) in old.line.counts.iter().zip(old.line.flow.counts()) {
+            if count.1 > 0.0 {
+                writes.push(sample(path.to_owned(), 0.0));
+            }
+        }
+        if !writes.is_empty() {
+            self.hub.write(&writes);
+        }
     }
 
     fn build(&mut self, spec: PhysicsSpec, d: &Document) -> Result<Running, String> {
@@ -444,13 +483,6 @@ impl Sim {
                 return Err(format!("physics sources: part {id} slides, so it cannot come and go"));
             }
         }
-        // The hub may still show where the bodies of the world before were.
-        for (i, (part, kind)) in bodies.iter().enumerate() {
-            let x = format!("physics/{}/{}", m.part_id(*part), POSE_FIELDS[0]);
-            if *kind == BodyKind::Dynamic && self.hub.value(&x).is_some() {
-                world.report(BodyId(i as u32));
-            }
-        }
         let line = Line {
             // A count nobody wrote yet is written as 0.
             counts: (flow.counts())
@@ -466,13 +498,12 @@ impl Sim {
             let body = body.ok_or_else(|| format!("physics yields: part {} is not a dynamic body", m.part_id(part)))?;
             let meshes = std::iter::once(m.part_mesh(part)).chain((1..).map_while(|k| yields.mesh(entry, k)));
             let shapes = meshes.map(|mesh| hull(&mut world, mesh)).collect();
-            let told = self.hub.value(&part_path(SHAPE_SIGNAL, &self.parts[part]));
             yielding.push(Yielding {
                 body,
                 entry,
                 shapes,
                 stage: 0,
-                told: told.unwrap_or(0.0) as usize,
+                told: 0,
                 load: 0.0,
                 over: 0.0,
             });
@@ -486,21 +517,12 @@ impl Sim {
             problems.push("some kinematic bodies have no motion and stay at rest".into());
         }
         let n = bodies.len();
-        // What the hub shows from the world before, so a value that is now 0 is written.
-        let shown = |template: &str| -> Vec<f64> {
-            bodies
-                .iter()
-                .map(|b| self.hub.value(&part_path(template, &self.parts[b.0])).unwrap_or(0.0))
-                .collect()
-        };
-        let written = shown(CONTACTS_SIGNAL).into_iter().map(|v| v as u32).collect();
-        let loads = shown(FORCE_SIGNAL).into_iter().map(|v| v as f32).collect();
         let grips = (0..holds.len())
-            .map(|h| Grip {
+            .map(|_| Grip {
                 body: None,
                 spent: false,
                 load: 0.0,
-                written: self.hub.value(holds.load(h)).unwrap_or(0.0) as f32,
+                written: 0.0,
             })
             .collect();
         Ok(Running {
@@ -524,8 +546,8 @@ impl Sim {
             inputs,
             limits,
             counts: vec![0; n],
-            written,
-            loads,
+            written: vec![0; n],
+            loads: vec![0.0; n],
             times: VecDeque::with_capacity(TIMES),
             problems,
         })
@@ -851,12 +873,7 @@ impl Sim {
             }
         }
         for (id, pose) in r.world.moved(POSE_EPS) {
-            let part = &self.parts[r.bodies[id.0 as usize].0];
-            let (_, q, t) = pose.to_scale_rotation_translation();
-            let v = [t.x, t.y, t.z, q.x, q.y, q.z, q.w];
-            for (f, x) in POSE_FIELDS.iter().zip(v) {
-                writes.push(sample(format!("physics/{}/{f}", part.part_id), x as f64));
-            }
+            write_pose(self.parts[r.bodies[id.0 as usize].0].part_id, &pose, &mut writes);
         }
         if !writes.is_empty() {
             self.hub.write(&writes);
@@ -1122,6 +1139,15 @@ fn sample(path: String, value: f64) -> WriteSample {
         value,
         time_ns: None,
         quality: None,
+    }
+}
+
+/// Adds the pose signals of part `id`, which viewers read through a motion `pose` step.
+fn write_pose(id: u64, pose: &Affine3A, writes: &mut Vec<WriteSample>) {
+    let (_, q, t) = pose.to_scale_rotation_translation();
+    let v = [t.x, t.y, t.z, q.x, q.y, q.z, q.w];
+    for (f, x) in POSE_FIELDS.iter().zip(v) {
+        writes.push(sample(format!("physics/{id}/{f}"), x as f64));
     }
 }
 
@@ -1491,6 +1517,74 @@ mod tests {
             (z - sim.model.rest()[top].translation.z as f64).abs() < 0.01,
             "back at z {z}"
         );
+    }
+
+    #[test]
+    fn a_new_document_clears_the_contacts_forces_and_poses_of_the_world_before() {
+        let (mut sim, hub) = setup();
+        run(&mut sim, 4.0);
+        let r = sim.running.as_ref().unwrap();
+        let &(part, _) = r.bodies.iter().find(|b| b.1 == BodyKind::Dynamic).unwrap();
+        let (id, body) = (sim.parts[part].part_id, r.body_of[&part]);
+        let push = Impulse {
+            part_id: id,
+            impulse: [0.0, -2.0 * r.world.mass(body), 0.0],
+            point: None,
+        };
+        assert_eq!(sim.command(Command::Impulse(push)), Ok(()));
+        run(&mut sim, 5.0);
+        let rest = sim.model.rest()[part].translation;
+        let at = |hub: &Hub| POSE_FIELDS.map(|f| hub.value(&format!("physics/{id}/{f}")).unwrap());
+        assert!((at(&hub)[1] - rest.y as f64).abs() > 0.1, "{:?} from {rest}", at(&hub));
+        let touched: Vec<String> = (sim.parts.iter())
+            .map(|p| format!("physics/{}/contacts", p.part_id))
+            .filter(|p| hub.value(p).is_some_and(|v| v > 0.0))
+            .collect();
+        assert!(touched.len() > 168, "crates and pallets: {}", touched.len());
+        let loaded: Vec<String> = (sim.parts.iter())
+            .map(|p| part_path(FORCE_SIGNAL, p))
+            .filter(|p| hub.value(p).is_some_and(|v| v > 0.0))
+            .collect();
+        assert!(loaded.len() > 168, "crates and pallets: {}", loaded.len());
+        // The next world has the same bodies, or none.
+        let with = sim.document.borrow().clone();
+        let without = Document {
+            physics: None,
+            ..with.clone()
+        };
+        for d in [with, without] {
+            hub.set_document(d).unwrap();
+            assert_eq!(sim.tick(0.0), Some(true));
+            for p in touched.iter().chain(&loaded) {
+                assert_eq!(hub.value(p), Some(0.0), "{p}");
+            }
+            for (now, start) in at(&hub).into_iter().zip(rest.to_array()) {
+                assert!((now - start as f64).abs() < 1e-6, "{now} at rest at {start}");
+            }
+            run(&mut sim, 1.0);
+        }
+    }
+
+    #[test]
+    fn a_toggle_reads_the_writes_before_it_in_the_same_batch() {
+        let (sim, hub) = setup();
+        let rules = |json: &str| -> Vec<Rule> { serde_json::from_str(json).unwrap() };
+        let event = Event::now(SOURCE, 0, "dt.contact.begin", serde_json::json!({}));
+        let last = |rules: &[Rule], times: usize| {
+            let mut writes = Vec::new();
+            for _ in 0..times {
+                run_rules(rules, &event, &[0, 1], &sim.parts, &hub, &mut writes);
+            }
+            writes.last().unwrap().value
+        };
+        let toggle = rules(r#"[{"on": "dt.contact.begin", "do": [{"toggle": "lamp"}]}]"#);
+        assert_eq!((last(&toggle, 1), last(&toggle, 2), last(&toggle, 3)), (1.0, 0.0, 1.0));
+        let set = rules(
+            r#"[{"on": "dt.contact.begin", "do": [{"set": {"signal": "lamp", "value": 1}}, {"toggle": "lamp"}]}]"#,
+        );
+        assert_eq!(last(&set, 1), 0.0);
+        hub.write(&[sample("lamp".into(), 1.0)]);
+        assert_eq!(last(&toggle, 1), 0.0);
     }
 
     #[test]
