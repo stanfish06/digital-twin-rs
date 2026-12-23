@@ -2,13 +2,15 @@
 //! -> GTAO -> material and lighting pass into HDR -> part outlines -> scene paths -> tone map
 //! -> FXAA into the target. Overlays (UI panels) are drawn over the target afterwards.
 
+use crate::cull::{CpuCull, Draw};
 use crate::env::{EnvGpu, EnvImage, SPEC_MIPS};
 use crate::gpu::{
-    bind_group_entries, compute_with_layout, empty_buffer, init_buffer, layout, pipeline_layout, sampler, shader,
-    storage, storage_texture, target, texture, uniform, wgsl_section,
+    bind_group_entries, compute_with_layout, empty_buffer, fullscreen_pipeline, init_buffer, layout, pipeline_layout,
+    sampler, shader, storage, target, texture, uniform, wgsl_section, wgsl_sections,
 };
 use crate::scene::{CLASS_TRIS, GpuInstance, RenderScene};
 use crate::shadow::{self, CASCADES};
+use crate::table::{TABLE_WIDTH, Table, Tier, table};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
@@ -26,19 +28,35 @@ const OVERLAY: &str = include_str!("shaders/overlay.wgsl");
 const OUTLINE: &str = include_str!("shaders/outline.wgsl");
 const PATH: &str = include_str!("shaders/path.wgsl");
 const PARTICLE: &str = include_str!("shaders/particle.wgsl");
+const FETCH_STORAGE: &str = include_str!("shaders/fetch_storage.wgsl");
+const FETCH_TEXTURE: &str = include_str!("shaders/fetch_texture.wgsl");
 
-/// WGSL source of each renderer module, composed from the shared files.
-fn source(name: &str) -> String {
+/// WGSL source of each renderer module, composed from the shared files. Scene tables are read
+/// through the tier's `fetch_*.wgsl` functions.
+fn source(name: &str, tier: Tier) -> String {
+    let fetch = |sections: &[&str]| {
+        let src = match tier {
+            Tier::Core => FETCH_STORAGE,
+            Tier::WebGl2 => FETCH_TEXTURE,
+        };
+        wgsl_sections(src, sections)
+    };
     let parts: Vec<String> = match name {
         "cull" => vec![COMMON.into(), SELECT.into(), CULL.into()],
-        "raster" => vec![COMMON.into(), RASTER.into()],
-        "shade" => vec![COMMON.into(), PATTERN.into(), BRDF.into(), SHADE.into()],
+        "raster" => vec![COMMON.into(), fetch(&["geometry"]), RASTER.into()],
+        "shade" => vec![
+            COMMON.into(),
+            fetch(&["geometry", "shade"]),
+            PATTERN.into(),
+            BRDF.into(),
+            SHADE.into(),
+        ],
         "gtao" | "blur" => vec![COMMON.into(), wgsl_section(AO, name)],
         "tonemap" => vec![COMMON.into(), wgsl_section(POST, name)],
         "fxaa" | "downsample" => vec![wgsl_section(POST, name)],
-        "pick" => vec![COMMON.into(), PICK.into()],
+        "pick" => vec![fetch(&["visible"]), PICK.into()],
         "overlay" => vec![OVERLAY.into()],
-        "outline" => vec![OUTLINE.into()],
+        "outline" => vec![fetch(&["visible", "outline"]), OUTLINE.into()],
         "path" => vec![COMMON.into(), PATH.into()],
         "particle" => vec![COMMON.into(), PARTICLE.into()],
         _ => panic!("no shader module {name}"),
@@ -64,10 +82,20 @@ const MODULES: [&str; 13] = [
 ];
 
 const VIS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+/// Texture form of a visible list: (instance, cluster) per texel.
+const VISIBLE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+const PICK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+
+/// Ambient occlusion format. WebGL2 contexts with only half-float targets cannot draw to R32Float.
+fn ao_format(tier: Tier) -> wgpu::TextureFormat {
+    match tier {
+        Tier::Core => wgpu::TextureFormat::R32Float,
+        Tier::WebGl2 => wgpu::TextureFormat::R16Float,
+    }
+}
 
 /// Bytes of `Control` cleared before each cull; the rest is written by the shaders.
 const CONTROL_COUNTERS: u64 = 36;
@@ -80,17 +108,17 @@ const NEAR: f32 = 0.05;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct CameraUniform {
-    view_proj: [[f32; 4]; 4],
-    inv_view_proj: [[f32; 4]; 4],
-    planes: [[f32; 4]; 6],
-    eye: [f32; 4],
-    params: [f32; 4],
-    proj: [f32; 4],
-    forward: [f32; 4],
-    counts: [u32; 4],
-    bucket_base: [u32; 4],
-    bucket_cap: [u32; 4],
+pub(crate) struct CameraUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub planes: [[f32; 4]; 6],
+    pub eye: [f32; 4],
+    pub params: [f32; 4],
+    pub proj: [f32; 4],
+    pub forward: [f32; 4],
+    pub counts: [u32; 4],
+    pub bucket_base: [u32; 4],
+    pub bucket_cap: [u32; 4],
 }
 const CAMERA_SIZE: u64 = size_of::<CameraUniform>() as u64;
 
@@ -234,22 +262,60 @@ fn capacities(scene: &RenderScene, max_binding: u64) -> Capacities {
     }
 }
 
-/// Cull outputs and the bind groups that read them. The main view and the shadow cascades each
-/// have one set; cascades reuse theirs one after another.
+/// The visible clusters of a view and the bind groups that draw them. On `Tier::Core` the main view
+/// and the shadow cascades each have one; cascades reuse theirs one after another. On
+/// `Tier::WebGl2` all views share one.
 struct Lists {
-    caps: Capacities,
-    visible: wgpu::Buffer,
-    control: wgpu::Buffer,
-    args: wgpu::Buffer,
-    cull_bg: wgpu::BindGroup,
-    args_bg: wgpu::BindGroup,
+    visible: Table,
     geo_bg: wgpu::BindGroup,
     bucket_bg: wgpu::BindGroup,
 }
 
+/// Compute cull outputs of one `Lists`.
+struct GpuList {
+    caps: Capacities,
+    control: wgpu::Buffer,
+    args: wgpu::Buffer,
+    cull_bg: wgpu::BindGroup,
+    args_bg: wgpu::BindGroup,
+}
+
+struct GpuCull {
+    main: GpuList,
+    shadow: GpuList,
+    cull_instances: wgpu::ComputePipeline,
+    prepare: wgpu::ComputePipeline,
+    cull_clusters: wgpu::ComputePipeline,
+    write_draws: wgpu::ComputePipeline,
+    instance_groups: (u32, u32),
+}
+
+/// Views culled per frame: the camera and the cascades.
+const VIEWS: usize = 1 + CASCADES;
+
+struct CpuCullState {
+    cull: CpuCull,
+    draws: [[Draw; 4]; VIEWS],
+    /// `Bucket` uniforms, one per view and size class at `BUCKET_STRIDE`.
+    buckets: wgpu::Buffer,
+    /// Instances changed since the last upload.
+    changed: Option<(usize, usize)>,
+    /// Views of the last cull; the same views over unchanged instances need no new one.
+    views: Vec<CameraUniform>,
+}
+
+impl CpuCullState {
+    fn touch(&mut self, first: usize, end: usize) {
+        self.changed = Some(self.changed.map_or((first, end), |(a, b)| (a.min(first), b.max(end))));
+    }
+}
+
+enum Cull {
+    Gpu(Box<GpuCull>),
+    Cpu(Box<CpuCullState>),
+}
+
 struct Layouts {
-    cull: wgpu::BindGroupLayout,
-    args: wgpu::BindGroupLayout,
     geo: wgpu::BindGroupLayout,
     bucket: wgpu::BindGroupLayout,
     shade: wgpu::BindGroupLayout,
@@ -266,18 +332,15 @@ struct Layouts {
 }
 
 struct SceneBuffers {
-    instances: wgpu::Buffer,
-    meshes: wgpu::Buffer,
-    lods: wgpu::Buffer,
-    clusters: wgpu::Buffer,
-    cluster_vertices: wgpu::Buffer,
-    cluster_triangles: wgpu::Buffer,
-    vertices: wgpu::Buffer,
-    materials: wgpu::Buffer,
+    instances: Table,
+    clusters: Table,
+    cluster_vertices: Table,
+    cluster_triangles: Table,
+    vertices: Table,
+    materials: Table,
     /// Per instance `InstanceStyle` for the shading and outline passes.
-    states: wgpu::Buffer,
+    states: Table,
     pick_at: wgpu::Buffer,
-    pick_out: wgpu::Buffer,
 }
 
 /// Size-dependent targets and the bind groups that read them.
@@ -286,6 +349,8 @@ struct Targets {
     depth: wgpu::TextureView,
     hdr: wgpu::TextureView,
     ldr: wgpu::TextureView,
+    ao_raw: wgpu::TextureView,
+    ao: wgpu::TextureView,
     shade_bg: wgpu::BindGroup,
     gtao_bg: wgpu::BindGroup,
     blur_bg: wgpu::BindGroup,
@@ -301,37 +366,40 @@ struct Targets {
 }
 
 pub struct Renderer {
+    tier: Tier,
+    device: wgpu::Device,
     layouts: Layouts,
     buffers: SceneBuffers,
     cameras: wgpu::Buffer,
     lighting: wgpu::Buffer,
     ao_params: wgpu::Buffer,
     main: Lists,
-    shadow: Lists,
-    cull_instances: wgpu::ComputePipeline,
-    prepare: wgpu::ComputePipeline,
-    cull_clusters: wgpu::ComputePipeline,
-    write_draws: wgpu::ComputePipeline,
+    /// None when the cascades share `main`.
+    shadow: Option<Lists>,
+    cull: Cull,
     geometry: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
     shade: wgpu::RenderPipeline,
-    gtao: wgpu::ComputePipeline,
-    blur: wgpu::ComputePipeline,
+    gtao: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
     tonemap: wgpu::RenderPipeline,
     fxaa: wgpu::RenderPipeline,
     shadow_layers: Vec<wgpu::TextureView>,
     shadow_array: wgpu::TextureView,
     lin: wgpu::Sampler,
     cmp: wgpu::Sampler,
+    /// Nearest, for reading depth as float.
+    near: wgpu::Sampler,
     env: EnvGpu,
     targets: Targets,
     instance_count: u32,
-    instance_groups: (u32, u32),
     bounds: (Vec3, Vec3),
     size: (u32, u32),
     frame: u32,
     pub settings: Settings,
-    pick: wgpu::ComputePipeline,
+    pick: wgpu::RenderPipeline,
+    /// 1x1 result of the pick pass, copied to `pick_read`.
+    pick_out: wgpu::Texture,
     pick_read: wgpu::Buffer,
     pick_state: PickState,
     pick_slot: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
@@ -365,17 +433,21 @@ pub struct Renderer {
 
 struct ParticleSlot {
     params: wgpu::Buffer,
+    /// Instance-rate vertex buffer of particle records.
     source: wgpu::Buffer,
     bg: wgpu::BindGroup,
     count: u32,
 }
 
-const PICK_BYTES: u64 = 32;
+/// Bytes of the pick result, one Rgba32Uint texel.
+const PICK_BYTES: u64 = 16;
 const OVERLAY_QUAD_SIZE: u64 = size_of::<OverlayQuad>() as u64;
 const _: () = assert!(OVERLAY_QUAD_SIZE <= OVERLAY_STRIDE);
 /// Levels of the backdrop blur chain, the half-resolution base included.
 const BLUR_LEVELS: u32 = 6;
 const FX_SIZE: u64 = 16;
+/// Entries the visible table starts with on `Tier::WebGl2`; it doubles when a view needs more.
+const VISIBLE_START: u64 = 1 << 18;
 /// Path vertices per frame; points beyond it are dropped.
 const MAX_PATH_VERTICES: usize = 65536;
 /// Uniform offsets must be multiples of 256 bytes.
@@ -426,6 +498,21 @@ pub struct Overlay<'a> {
     pub glow: f32,
     /// Halo strength in [0, 1].
     pub glow_strength: f32,
+    /// Ordered dither of the backdrop and the opening.
+    pub dither: Option<OverlayDither>,
+}
+
+/// Ordered dither of an overlay in square cells of its texture, with an 8x8 Bayer matrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayDither {
+    /// Cell side, and the x and y the cells are counted from, in texture pixels.
+    pub cell: f32,
+    pub origin: f32,
+    /// Draws the scene in the backdrop's shape in this many tones between two sRGB colors
+    /// (dark, light), instead of blur. Needs `Overlay::backdrop`.
+    pub scene: Option<([u8; 4], [u8; 4], u32)>,
+    /// Share of the cells drawn; 1 draws the whole overlay.
+    pub reveal: f32,
 }
 
 /// Blurred scene behind an overlay, inside a rounded rectangle of the panel texture.
@@ -515,6 +602,9 @@ struct OverlayQuad {
     surface2: [f32; 4],
     surface3: [f32; 4],
     world_mvp: [[f32; 4]; 4],
+    dither: [f32; 4],
+    dither_dark: [f32; 4],
+    dither_light: [f32; 4],
 }
 
 fn unit_rgba(c: [u8; 4]) -> [f32; 4] {
@@ -585,6 +675,8 @@ struct ParticleParamsUniform {
     range: [f32; 4],
     stops: [[f32; 4]; 4],
 }
+/// Bytes of a particle record: position and age, velocity and scalar, seed and size.
+const PARTICLE_BYTES: u64 = 48;
 const PARTICLE_PARAMS_SIZE: u64 = size_of::<ParticleParamsUniform>() as u64;
 
 /// Mirrors `PathIn` in `path.wgsl`.
@@ -703,7 +795,7 @@ fn path_geometry(paths: &[Path], max_vertices: usize) -> (Vec<PathVertex>, Vec<u
 }
 /// `GpuInstance` size.
 const INSTANCE_BYTES: u64 = 64;
-const INSTANCE_HIDDEN: u32 = 0x8000_0000;
+pub(crate) const INSTANCE_HIDDEN: u32 = 0x8000_0000;
 
 /// Flags of `InstanceStyle`.
 pub const STATE_HIDDEN: u32 = 1;
@@ -758,124 +850,185 @@ fn camera_binding(buf: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
     })
 }
 
-fn fullscreen_pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    pl: &wgpu::PipelineLayout,
-    fs: &str,
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(fs),
-        layout: Some(pl),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs_fullscreen"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fs),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
 impl Lists {
+    /// `buckets` holds the `Bucket` uniforms at `BUCKET_STRIDE`.
     fn new(
         device: &wgpu::Device,
         l: &Layouts,
         b: &SceneBuffers,
         cameras: &wgpu::Buffer,
-        work: &wgpu::Buffer,
-        caps: Capacities,
-        label: &str,
+        visible: Table,
+        buckets: &wgpu::Buffer,
     ) -> Self {
-        let st = wgpu::BufferUsages::STORAGE;
-        let visible_len: u64 = caps.bucket_cap.iter().map(|&c| c as u64).sum();
-        let visible = empty_buffer(device, &format!("{label} visible"), visible_len * 8, st);
-        let control = empty_buffer(
-            device,
-            &format!("{label} control"),
-            CONTROL_SIZE,
-            st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-        );
-        let args = empty_buffer(
-            device,
-            &format!("{label} args"),
-            ARGS_SIZE,
-            st | wgpu::BufferUsages::INDIRECT,
-        );
-        let mut bucket_data = vec![0u8; (BUCKET_STRIDE * 4) as usize];
-        for (c, (base, tris)) in caps.bucket_base.iter().zip(CLASS_TRIS).enumerate() {
-            let at = c * BUCKET_STRIDE as usize;
-            bucket_data[at..at + 16].copy_from_slice(bytemuck::cast_slice(&[*base, tris, 0, 0]));
-        }
-        let bucket = init_buffer(
-            device,
-            &format!("{label} buckets"),
-            &bucket_data,
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let cull_bg = bind_group_entries(
-            device,
-            &l.cull,
-            &[
-                camera_binding(cameras),
-                b.instances.as_entire_binding(),
-                b.meshes.as_entire_binding(),
-                b.lods.as_entire_binding(),
-                b.clusters.as_entire_binding(),
-                work.as_entire_binding(),
-                visible.as_entire_binding(),
-                control.as_entire_binding(),
-            ],
-        );
-        let args_bg = bind_group_entries(device, &l.args, &[args.as_entire_binding()]);
         let geo_bg = bind_group_entries(
             device,
             &l.geo,
             &[
                 camera_binding(cameras),
-                b.instances.as_entire_binding(),
-                b.clusters.as_entire_binding(),
-                b.cluster_vertices.as_entire_binding(),
-                b.cluster_triangles.as_entire_binding(),
-                b.vertices.as_entire_binding(),
-                visible.as_entire_binding(),
+                b.instances.binding(),
+                b.clusters.binding(),
+                b.cluster_vertices.binding(),
+                b.cluster_triangles.binding(),
+                b.vertices.binding(),
+                visible.binding(),
             ],
         );
         let bucket_bg = bind_group_entries(
             device,
             &l.bucket,
             &[wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &bucket,
+                buffer: buckets,
                 offset: 0,
                 size: wgpu::BufferSize::new(16),
             })],
         );
         Self {
-            caps,
             visible,
-            control,
-            args,
-            cull_bg,
-            args_bg,
             geo_bg,
             bucket_bg,
         }
+    }
+}
+
+/// `Bucket` uniforms (first entry, triangles per cluster) at `BUCKET_STRIDE`.
+fn bucket_bytes(buckets: impl ExactSizeIterator<Item = (u32, u32)>) -> Vec<u8> {
+    let mut out = vec![0u8; BUCKET_STRIDE as usize * buckets.len()];
+    for (slot, (base, tris)) in out
+        .as_chunks_mut::<{ BUCKET_STRIDE as usize }>()
+        .0
+        .iter_mut()
+        .zip(buckets)
+    {
+        slot[..16].copy_from_slice(bytemuck::cast_slice(&[base, tris, 0, 0]));
+    }
+    out
+}
+
+impl GpuCull {
+    /// The compute culling of `Tier::Core` with the main and shadow lists it fills.
+    fn new(
+        device: &wgpu::Device,
+        scene: &RenderScene,
+        l: &Layouts,
+        b: &SceneBuffers,
+        cameras: &wgpu::Buffer,
+    ) -> (Self, Lists, Lists) {
+        let cs = wgpu::ShaderStages::COMPUTE;
+        let cull_layout = layout(
+            device,
+            "cull",
+            &[
+                uniform(0, cs, true, CAMERA_SIZE),
+                storage(1, true, cs),
+                storage(2, true, cs),
+                storage(3, true, cs),
+                storage(4, true, cs),
+                storage(5, false, cs),
+                storage(6, false, cs),
+                storage(7, false, cs),
+            ],
+        );
+        let args_layout = layout(device, "args", &[storage(0, false, cs)]);
+        let st = wgpu::BufferUsages::STORAGE;
+        let meshes = init_buffer(device, "meshes", bytemuck::cast_slice(&scene.meshes), st);
+        let lods = init_buffer(device, "lods", bytemuck::cast_slice(&scene.lods), st);
+        let limits = device.limits();
+        let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        // Main and shadow culls run sequentially, so both share the work scratch buffer and keep
+        // full worst-case capacity for every shadow cascade.
+        let work = empty_buffer(device, "cull work", capacities(scene, max_binding).work as u64 * 8, st);
+        let list = |label: &str| {
+            let caps = capacities(scene, max_binding);
+            let visible_len: u64 = caps.bucket_cap.iter().map(|&c| c as u64).sum();
+            let visible = Table::empty(
+                device,
+                Tier::Core,
+                &format!("{label} visible"),
+                visible_len * 8,
+                VISIBLE_FORMAT,
+            );
+            let control = empty_buffer(
+                device,
+                &format!("{label} control"),
+                CONTROL_SIZE,
+                st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            );
+            let args = empty_buffer(
+                device,
+                &format!("{label} args"),
+                ARGS_SIZE,
+                st | wgpu::BufferUsages::INDIRECT,
+            );
+            let buckets = init_buffer(
+                device,
+                &format!("{label} buckets"),
+                &bucket_bytes(caps.bucket_base.into_iter().zip(CLASS_TRIS)),
+                wgpu::BufferUsages::UNIFORM,
+            );
+            let cull_bg = bind_group_entries(
+                device,
+                &cull_layout,
+                &[
+                    camera_binding(cameras),
+                    b.instances.binding(),
+                    meshes.as_entire_binding(),
+                    lods.as_entire_binding(),
+                    b.clusters.binding(),
+                    work.as_entire_binding(),
+                    visible.binding(),
+                    control.as_entire_binding(),
+                ],
+            );
+            let args_bg = bind_group_entries(device, &args_layout, &[args.as_entire_binding()]);
+            let gpu = GpuList {
+                caps,
+                control,
+                args,
+                cull_bg,
+                args_bg,
+            };
+            (gpu, Lists::new(device, l, b, cameras, visible, &buckets))
+        };
+        let (main, main_lists) = list("main");
+        let (shadow, shadow_lists) = list("shadow");
+        let module = shader(device, "cull", &[&source("cull", Tier::Core)]);
+        let cull_only = pipeline_layout(device, "cull", &[Some(&cull_layout)]);
+        let cull_args = pipeline_layout(device, "cull+args", &[Some(&cull_layout), Some(&args_layout)]);
+        let groups = (scene.instances.len() as u32).div_ceil(64);
+        let gx = groups.clamp(1, 65535);
+        let cull = Self {
+            main,
+            shadow,
+            cull_instances: compute_with_layout(device, &module, "cull_instances", &cull_args),
+            prepare: compute_with_layout(device, &module, "prepare_cluster_dispatch", &cull_args),
+            cull_clusters: compute_with_layout(device, &module, "cull_clusters", &cull_only),
+            write_draws: compute_with_layout(device, &module, "write_draws", &cull_args),
+            instance_groups: (gx, groups.div_ceil(gx)),
+        };
+        (cull, main_lists, shadow_lists)
+    }
+
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, view: u32) {
+        let list = if view == 0 { &self.main } else { &self.shadow };
+        encoder.clear_buffer(&list.control, 0, Some(CONTROL_COUNTERS));
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("cull"),
+            timestamp_writes: None,
+        });
+        let (gx, gy) = self.instance_groups;
+        pass.set_bind_group(0, &list.cull_bg, &[view * CAMERA_STRIDE as u32]);
+        pass.set_bind_group(1, &list.args_bg, &[]);
+        pass.set_pipeline(&self.cull_instances);
+        pass.dispatch_workgroups(gx, gy, 1);
+        pass.set_pipeline(&self.prepare);
+        pass.dispatch_workgroups(1, 1, 1);
+        // The args buffer is the indirect source here, so it must not be bound as storage.
+        pass.set_bind_group(1, None, &[]);
+        pass.set_pipeline(&self.cull_clusters);
+        pass.dispatch_workgroups_indirect(&list.args, 0);
+        pass.set_bind_group(1, &list.args_bg, &[]);
+        pass.set_pipeline(&self.write_draws);
+        pass.dispatch_workgroups(1, 1, 1);
     }
 }
 
@@ -892,36 +1045,21 @@ impl Renderer {
         use wgpu::ShaderStages as S;
         use wgpu::TextureSampleType as T;
         use wgpu::TextureViewDimension as D;
-        let cs = S::COMPUTE;
+        let tier = Tier::of(device);
         let vf = S::VERTEX_FRAGMENT;
         let fs = S::FRAGMENT;
         let layouts = Layouts {
-            cull: layout(
-                device,
-                "cull",
-                &[
-                    uniform(0, cs, true, CAMERA_SIZE),
-                    storage(1, true, cs),
-                    storage(2, true, cs),
-                    storage(3, true, cs),
-                    storage(4, true, cs),
-                    storage(5, false, cs),
-                    storage(6, false, cs),
-                    storage(7, false, cs),
-                ],
-            ),
-            args: layout(device, "args", &[storage(0, false, cs)]),
             geo: layout(
                 device,
                 "geometry",
                 &[
                     uniform(0, vf, true, CAMERA_SIZE),
-                    storage(1, true, vf),
-                    storage(2, true, vf),
-                    storage(3, true, vf),
-                    storage(4, true, vf),
-                    storage(5, true, vf),
-                    storage(6, true, vf),
+                    table(tier, 1, vf),
+                    table(tier, 2, vf),
+                    table(tier, 3, vf),
+                    table(tier, 4, vf),
+                    table(tier, 5, vf),
+                    table(tier, 6, vf),
                 ],
             ),
             bucket: layout(device, "bucket", &[uniform(0, S::VERTEX, true, 16)]),
@@ -929,7 +1067,7 @@ impl Renderer {
                 device,
                 "shade",
                 &[
-                    storage(0, true, fs),
+                    table(tier, 0, fs),
                     uniform(1, fs, false, LIGHTING_SIZE),
                     texture(2, fs, T::Uint, D::D2),
                     texture(3, fs, T::Float { filterable: false }, D::D2),
@@ -939,40 +1077,38 @@ impl Renderer {
                     texture(7, fs, T::Float { filterable: true }, D::Cube),
                     texture(8, fs, T::Float { filterable: true }, D::D2),
                     sampler(9, fs, wgpu::SamplerBindingType::Filtering),
-                    storage(10, true, fs),
+                    table(tier, 10, fs),
                 ],
             ),
             pick: layout(
                 device,
                 "pick",
                 &[
-                    uniform(0, cs, true, CAMERA_SIZE),
-                    storage(1, true, cs),
-                    storage(2, true, cs),
-                    storage(3, false, cs),
-                    texture(4, cs, T::Uint, D::D2),
-                    texture(5, cs, T::Depth, D::D2),
-                    uniform(6, cs, false, 16),
+                    uniform(0, fs, false, 16),
+                    texture(1, fs, T::Uint, D::D2),
+                    table(tier, 2, fs),
+                    texture(3, fs, T::Float { filterable: false }, D::D2),
+                    sampler(4, fs, wgpu::SamplerBindingType::NonFiltering),
                 ],
             ),
             gtao: layout(
                 device,
                 "gtao",
                 &[
-                    uniform(0, cs, true, CAMERA_SIZE),
-                    texture(1, cs, T::Depth, D::D2),
-                    storage_texture(2, AO_FORMAT),
-                    uniform(3, cs, false, 16),
+                    uniform(0, fs, true, CAMERA_SIZE),
+                    texture(1, fs, T::Float { filterable: false }, D::D2),
+                    uniform(2, fs, false, 16),
+                    sampler(3, fs, wgpu::SamplerBindingType::NonFiltering),
                 ],
             ),
             blur: layout(
                 device,
                 "ao blur",
                 &[
-                    uniform(0, cs, true, CAMERA_SIZE),
-                    texture(1, cs, T::Depth, D::D2),
-                    texture(2, cs, T::Float { filterable: false }, D::D2),
-                    storage_texture(3, AO_FORMAT),
+                    uniform(0, fs, true, CAMERA_SIZE),
+                    texture(1, fs, T::Float { filterable: false }, D::D2),
+                    texture(2, fs, T::Float { filterable: false }, D::D2),
+                    sampler(3, fs, wgpu::SamplerBindingType::NonFiltering),
                 ],
             ),
             tonemap: layout(
@@ -998,7 +1134,7 @@ impl Renderer {
                     uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT, false, OVERLAY_QUAD_SIZE),
                     texture(1, fs, T::Float { filterable: true }, D::D2),
                     sampler(2, fs, wgpu::SamplerBindingType::Filtering),
-                    texture(3, fs, T::Depth, D::D2),
+                    texture(3, fs, T::Float { filterable: false }, D::D2),
                     texture(4, fs, T::Float { filterable: true }, D::D2),
                     texture(5, fs, T::Float { filterable: true }, D::D2),
                 ],
@@ -1009,8 +1145,8 @@ impl Renderer {
                 &[
                     uniform(0, fs, false, FX_SIZE),
                     texture(1, fs, T::Uint, D::D2),
-                    storage(2, true, fs),
-                    storage(3, true, fs),
+                    table(tier, 2, fs),
+                    table(tier, 3, fs),
                 ],
             ),
             path: layout(
@@ -1024,7 +1160,6 @@ impl Renderer {
                 &[
                     uniform(0, vf, true, CAMERA_SIZE),
                     uniform(1, vf, false, PARTICLE_PARAMS_SIZE),
-                    storage(2, true, wgpu::ShaderStages::VERTEX),
                 ],
             ),
             downsample: layout(
@@ -1036,36 +1171,29 @@ impl Renderer {
                 ],
             ),
         };
-        let st = wgpu::BufferUsages::STORAGE;
+        let tab = |label: &str, data: &[u8], format| Table::new(device, queue, tier, label, data, format);
+        use wgpu::TextureFormat::{R32Uint, Rgba32Uint};
         let buffers = SceneBuffers {
-            instances: init_buffer(
-                device,
-                "instances",
-                bytemuck::cast_slice(&scene.instances),
-                st | wgpu::BufferUsages::COPY_DST,
-            ),
-            meshes: init_buffer(device, "meshes", bytemuck::cast_slice(&scene.meshes), st),
-            lods: init_buffer(device, "lods", bytemuck::cast_slice(&scene.lods), st),
-            clusters: init_buffer(device, "clusters", bytemuck::cast_slice(&scene.clusters), st),
-            cluster_vertices: init_buffer(
-                device,
+            instances: tab("instances", bytemuck::cast_slice(&scene.instances), Rgba32Uint),
+            clusters: tab("clusters", bytemuck::cast_slice(&scene.clusters), Rgba32Uint),
+            cluster_vertices: tab(
                 "cluster vertices",
                 bytemuck::cast_slice(&scene.cluster_vertices),
-                st,
+                R32Uint,
             ),
-            cluster_triangles: init_buffer(
-                device,
+            cluster_triangles: tab(
                 "cluster triangles",
                 bytemuck::cast_slice(&scene.cluster_triangles),
-                st,
+                R32Uint,
             ),
-            vertices: init_buffer(device, "vertices", bytemuck::cast_slice(&scene.vertices), st),
-            materials: init_buffer(device, "materials", bytemuck::cast_slice(&scene.materials), st),
-            states: empty_buffer(
+            vertices: tab("vertices", bytemuck::cast_slice(&scene.vertices), Rgba32Uint),
+            materials: tab("materials", bytemuck::cast_slice(&scene.materials), Rgba32Uint),
+            states: Table::empty(
                 device,
+                tier,
                 "instance states",
                 (scene.instances.len().max(1) * size_of::<InstanceStyle>()) as u64,
-                st | wgpu::BufferUsages::COPY_DST,
+                Rgba32Uint,
             ),
             pick_at: empty_buffer(
                 device,
@@ -1073,7 +1201,6 @@ impl Renderer {
                 16,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             ),
-            pick_out: empty_buffer(device, "pick out", PICK_BYTES, st | wgpu::BufferUsages::COPY_SRC),
         };
         let cameras = empty_buffer(
             device,
@@ -1099,30 +1226,33 @@ impl Renderer {
             FX_SIZE,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
-        let limits = device.limits();
-        let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        let main_caps = capacities(scene, max_binding);
-        // Main and shadow culls run sequentially, so both share the work scratch buffer and keep
-        // full worst-case capacity for every shadow cascade.
-        let work = empty_buffer(
-            device,
-            "cull work",
-            main_caps.work as u64 * 8,
-            wgpu::BufferUsages::STORAGE,
-        );
-        let main = Lists::new(device, &layouts, &buffers, &cameras, &work, main_caps, "main");
-        let shadow = Lists::new(
-            device,
-            &layouts,
-            &buffers,
-            &cameras,
-            &work,
-            capacities(scene, max_binding),
-            "shadow",
-        );
+        let (cull, main, shadow) = match tier {
+            Tier::Core => {
+                let (cull, main, shadow) = GpuCull::new(device, scene, &layouts, &buffers, &cameras);
+                (Cull::Gpu(Box::new(cull)), main, Some(shadow))
+            }
+            Tier::WebGl2 => {
+                let buckets = empty_buffer(
+                    device,
+                    "buckets",
+                    BUCKET_STRIDE * 4 * VIEWS as u64,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                );
+                let visible = Table::empty(device, tier, "visible", VISIBLE_START * 8, VISIBLE_FORMAT);
+                let main = Lists::new(device, &layouts, &buffers, &cameras, visible, &buckets);
+                let limit = TABLE_WIDTH as usize * device.limits().max_texture_dimension_2d as usize;
+                let state = CpuCullState {
+                    cull: CpuCull::new(scene, limit),
+                    draws: Default::default(),
+                    buckets,
+                    changed: None,
+                    views: Vec::new(),
+                };
+                (Cull::Cpu(Box::new(state)), main, None)
+            }
+        };
 
-        let m = |name: &str| shader(device, name, &[&source(name)]);
-        let cull_module = m("cull");
+        let m = |name: &str| shader(device, name, &[&source(name, tier)]);
         let raster_module = m("raster");
         let shade_module = m("shade");
         let gtao_module = m("gtao");
@@ -1131,8 +1261,6 @@ impl Renderer {
         let fxaa_module = m("fxaa");
         let pick_module = m("pick");
 
-        let cull_only = pipeline_layout(device, "cull", &[Some(&layouts.cull)]);
-        let cull_args = pipeline_layout(device, "cull+args", &[Some(&layouts.cull), Some(&layouts.args)]);
         let geo_pl = pipeline_layout(device, "geometry", &[Some(&layouts.geo), Some(&layouts.bucket)]);
         let geometry = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("visibility"),
@@ -1194,7 +1322,11 @@ impl Renderer {
         let shade = fullscreen_pipeline(
             device,
             &shade_module,
-            &pipeline_layout(device, "shade", &[Some(&layouts.geo), Some(&layouts.shade)]),
+            Some(&pipeline_layout(
+                device,
+                "shade",
+                &[Some(&layouts.geo), Some(&layouts.shade)],
+            )),
             "fs_shade",
             HDR_FORMAT,
             None,
@@ -1207,7 +1339,7 @@ impl Renderer {
         let outline = fullscreen_pipeline(
             device,
             &m("outline"),
-            &pipeline_layout(device, "outline", &[Some(&layouts.outline)]),
+            Some(&pipeline_layout(device, "outline", &[Some(&layouts.outline)])),
             "fs_outline",
             HDR_FORMAT,
             Some(wgpu::BlendState {
@@ -1218,7 +1350,7 @@ impl Renderer {
         let downsample = fullscreen_pipeline(
             device,
             &m("downsample"),
-            &pipeline_layout(device, "downsample", &[Some(&layouts.downsample)]),
+            Some(&pipeline_layout(device, "downsample", &[Some(&layouts.downsample)])),
             "fs_downsample",
             LDR_FORMAT,
             None,
@@ -1275,7 +1407,11 @@ impl Renderer {
                 module: &particle_module,
                 entry_point: Some("vs_particle"),
                 compilation_options: Default::default(),
-                buffers: &[],
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: PARTICLE_BYTES,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &particle_module,
@@ -1302,7 +1438,7 @@ impl Renderer {
         let tonemap = fullscreen_pipeline(
             device,
             &tonemap_module,
-            &pipeline_layout(device, "tonemap", &[Some(&layouts.tonemap)]),
+            Some(&pipeline_layout(device, "tonemap", &[Some(&layouts.tonemap)])),
             "fs_tonemap",
             LDR_FORMAT,
             None,
@@ -1310,22 +1446,26 @@ impl Renderer {
         let fxaa = fullscreen_pipeline(
             device,
             &fxaa_module,
-            &pipeline_layout(device, "fxaa", &[Some(&layouts.fxaa)]),
+            Some(&pipeline_layout(device, "fxaa", &[Some(&layouts.fxaa)])),
             "fs_fxaa",
             target_format,
             None,
         );
-        let gtao = compute_with_layout(
+        let gtao = fullscreen_pipeline(
             device,
             &gtao_module,
-            "gtao",
-            &pipeline_layout(device, "gtao", &[Some(&layouts.gtao)]),
+            Some(&pipeline_layout(device, "gtao", &[Some(&layouts.gtao)])),
+            "fs_gtao",
+            ao_format(tier),
+            None,
         );
-        let blur = compute_with_layout(
+        let blur = fullscreen_pipeline(
             device,
             &blur_module,
-            "blur",
-            &pipeline_layout(device, "ao blur", &[Some(&layouts.blur)]),
+            Some(&pipeline_layout(device, "ao blur", &[Some(&layouts.blur)])),
+            "fs_blur",
+            ao_format(tier),
+            None,
         );
 
         let res = settings.shadow_resolution;
@@ -1367,11 +1507,13 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let near = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nearest"),
+            ..Default::default()
+        });
         let env = EnvGpu::bake(device, queue, env);
         let b = &scene.bounds;
         let n = scene.instances.len() as u32;
-        let groups = n.div_ceil(64);
-        let gx = groups.clamp(1, 65535);
         let targets = Self::make_targets(
             device,
             &layouts,
@@ -1384,8 +1526,17 @@ impl Renderer {
             &env,
             &lin,
             &cmp,
+            &near,
             &main.visible,
             size,
+        );
+        let pick_out = target(
+            device,
+            "pick out",
+            (1, 1),
+            1,
+            PICK_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         let pick_read = empty_buffer(
             device,
@@ -1480,12 +1631,15 @@ impl Renderer {
             particle_pipe,
             particle_slots: Vec::new(),
             particle_draw_count: 0,
-            pick: compute_with_layout(
+            pick: fullscreen_pipeline(
                 device,
                 &pick_module,
-                "pick",
-                &pipeline_layout(device, "pick", &[Some(&layouts.pick)]),
+                Some(&pipeline_layout(device, "pick", &[Some(&layouts.pick)])),
+                "fs_pick",
+                PICK_FORMAT,
+                None,
             ),
+            pick_out,
             pick_read,
             pick_state: PickState::Idle,
             pick_slot: Default::default(),
@@ -1493,10 +1647,9 @@ impl Renderer {
             last_view_proj: glam::Mat4::IDENTITY,
             instances: scene.instances.clone(),
             hidden: vec![false; scene.instances.len()],
-            cull_instances: compute_with_layout(device, &cull_module, "cull_instances", &cull_args),
-            prepare: compute_with_layout(device, &cull_module, "prepare_cluster_dispatch", &cull_args),
-            cull_clusters: compute_with_layout(device, &cull_module, "cull_clusters", &cull_only),
-            write_draws: compute_with_layout(device, &cull_module, "write_draws", &cull_args),
+            tier,
+            device: device.clone(),
+            cull,
             layouts,
             buffers,
             cameras,
@@ -1515,10 +1668,10 @@ impl Renderer {
             shadow_array,
             lin,
             cmp,
+            near,
             env,
             targets,
             instance_count: n,
-            instance_groups: (gx, groups.div_ceil(gx)),
             bounds: (Vec3::new(b[0], b[1], b[2]), Vec3::new(b[3], b[4], b[5])),
             size,
             frame: 0,
@@ -1539,7 +1692,8 @@ impl Renderer {
         env: &EnvGpu,
         lin: &wgpu::Sampler,
         cmp: &wgpu::Sampler,
-        visible: &wgpu::Buffer,
+        near: &wgpu::Sampler,
+        visible: &Table,
         size: (u32, u32),
     ) -> Targets {
         use wgpu::BindingResource::{Sampler, TextureView};
@@ -1551,13 +1705,14 @@ impl Renderer {
         let depth = view("depth", DEPTH_FORMAT, rt);
         let hdr = view("hdr", HDR_FORMAT, rt);
         let ldr = view("ldr", LDR_FORMAT, rt);
-        let ao_raw = view("ao raw", AO_FORMAT, U::STORAGE_BINDING | U::TEXTURE_BINDING);
-        let ao = view("ao", AO_FORMAT, U::STORAGE_BINDING | U::TEXTURE_BINDING);
+        let ao_format = ao_format(Tier::of(device));
+        let ao_raw = view("ao raw", ao_format, rt);
+        let ao = view("ao", ao_format, rt);
         let shade_bg = bind_group_entries(
             device,
             &l.shade,
             &[
-                b.materials.as_entire_binding(),
+                b.materials.binding(),
                 lighting.as_entire_binding(),
                 TextureView(&vis),
                 TextureView(&ao),
@@ -1567,20 +1722,18 @@ impl Renderer {
                 TextureView(&env.spec_view),
                 TextureView(&env.dfg_view),
                 Sampler(lin),
-                b.states.as_entire_binding(),
+                b.states.binding(),
             ],
         );
         let pick_bg = bind_group_entries(
             device,
             &l.pick,
             &[
-                camera_binding(cameras),
-                b.instances.as_entire_binding(),
-                visible.as_entire_binding(),
-                b.pick_out.as_entire_binding(),
-                TextureView(&vis),
-                TextureView(&depth),
                 b.pick_at.as_entire_binding(),
+                TextureView(&vis),
+                visible.binding(),
+                TextureView(&depth),
+                Sampler(near),
             ],
         );
         let gtao_bg = bind_group_entries(
@@ -1589,8 +1742,8 @@ impl Renderer {
             &[
                 camera_binding(cameras),
                 TextureView(&depth),
-                TextureView(&ao_raw),
                 ao_params.as_entire_binding(),
+                Sampler(near),
             ],
         );
         let blur_bg = bind_group_entries(
@@ -1600,7 +1753,7 @@ impl Renderer {
                 camera_binding(cameras),
                 TextureView(&depth),
                 TextureView(&ao_raw),
-                TextureView(&ao),
+                Sampler(near),
             ],
         );
         let tonemap_bg = bind_group_entries(device, &l.tonemap, &[lighting.as_entire_binding(), TextureView(&hdr)]);
@@ -1611,8 +1764,8 @@ impl Renderer {
             &[
                 fx.as_entire_binding(),
                 TextureView(&vis),
-                visible.as_entire_binding(),
-                b.states.as_entire_binding(),
+                visible.binding(),
+                b.states.binding(),
             ],
         );
         // Backdrop blur chain: half resolution, each level half the one before.
@@ -1657,6 +1810,8 @@ impl Renderer {
             depth,
             hdr,
             ldr,
+            ao_raw,
+            ao,
             shade_bg,
             gtao_bg,
             blur_bg,
@@ -1679,6 +1834,7 @@ impl Renderer {
             &self.env,
             &self.lin,
             &self.cmp,
+            &self.near,
             &self.main.visible,
             self.size,
         );
@@ -1693,6 +1849,31 @@ impl Renderer {
     pub fn set_environment(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, env: &EnvImage) {
         self.env = EnvGpu::bake(device, queue, env);
         self.rebuild_targets(device);
+    }
+
+    pub fn tier(&self) -> Tier {
+        self.tier
+    }
+
+    /// Whether `scene` fits what `device` can bind, with the reason when it does not.
+    pub fn check_scene(device: &wgpu::Device, scene: &RenderScene) -> anyhow::Result<()> {
+        let l = device.limits();
+        // (records, bytes per record, texels per record)
+        let tables = [
+            ("instances", scene.instances.len(), 64, 4),
+            ("clusters", scene.clusters.len(), 32, 2),
+            ("cluster vertices", scene.cluster_vertices.len(), 4, 1),
+            ("cluster triangles", scene.cluster_triangles.len(), 4, 1),
+            ("vertices", scene.vertices.len(), 16, 1),
+        ];
+        for (name, n, bytes, texels) in tables {
+            let max = match Tier::of(device) {
+                Tier::Core => l.max_storage_buffer_binding_size.min(l.max_buffer_size) / bytes,
+                Tier::WebGl2 => TABLE_WIDTH as u64 * l.max_texture_dimension_2d as u64 / texels,
+            };
+            anyhow::ensure!(n as u64 <= max, "the scene has {n} {name}; this device can bind {max}");
+        }
+        Ok(())
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1719,27 +1900,28 @@ impl Renderer {
         self.last_inv_view_proj = vp.inverse();
         self.last_view_proj = vp;
         let s = &self.settings;
-        let mut bytes = vec![0u8; (CAMERA_STRIDE * (1 + CASCADES as u64)) as usize];
-        let mut put = |k: usize, u: CameraUniform| {
-            let at = k * CAMERA_STRIDE as usize;
-            bytes[at..at + CAMERA_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&u));
+        // Fields only the compute culling reads: (work list capacity, bucket bases, bucket
+        // capacities) of the main and shadow lists, and the instance dispatch width.
+        let (gx, main_caps, shadow_caps) = match &self.cull {
+            Cull::Gpu(g) => {
+                let caps = |l: &GpuList| (l.caps.work, l.caps.bucket_base, l.caps.bucket_cap);
+                (g.instance_groups.0, caps(&g.main), caps(&g.shadow))
+            }
+            Cull::Cpu(_) => (0, Default::default(), Default::default()),
         };
-        let (gx, _) = self.instance_groups;
-        put(
-            0,
-            CameraUniform {
-                view_proj: vp.to_cols_array_2d(),
-                inv_view_proj: vp.inverse().to_cols_array_2d(),
-                planes: shadow::planes(vp, true).map(|p| p.to_array()),
-                eye: [cam.eye.x, cam.eye.y, cam.eye.z, h / (2.0 * (fov * 0.5).tan())],
-                params: [w, h, s.lod_tolerance_px, s.min_size_px],
-                proj: [0.0, NEAR, (fov * 0.5).tan(), aspect],
-                forward: [forward.x, forward.y, forward.z, 0.0],
-                counts: [self.instance_count, gx, self.main.caps.work, 0],
-                bucket_base: self.main.caps.bucket_base,
-                bucket_cap: self.main.caps.bucket_cap,
-            },
-        );
+        let mut views = Vec::with_capacity(VIEWS);
+        views.push(CameraUniform {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            planes: shadow::planes(vp, true).map(|p| p.to_array()),
+            eye: [cam.eye.x, cam.eye.y, cam.eye.z, h / (2.0 * (fov * 0.5).tan())],
+            params: [w, h, s.lod_tolerance_px, s.min_size_px],
+            proj: [0.0, NEAR, (fov * 0.5).tan(), aspect],
+            forward: [forward.x, forward.y, forward.z, 0.0],
+            counts: [self.instance_count, gx, main_caps.0, 0],
+            bucket_base: main_caps.1,
+            bucket_cap: main_caps.2,
+        });
         let sun = light.sun_direction.normalize();
         let res = s.shadow_resolution;
         // Fit the cascades to the view depths that hold geometry: from the box's nearest point
@@ -1772,24 +1954,32 @@ impl Renderer {
             self.bounds,
             res,
         );
-        for (k, c) in cascades.iter().enumerate() {
-            put(
-                k + 1,
-                CameraUniform {
-                    view_proj: c.view_proj.to_cols_array_2d(),
-                    inv_view_proj: c.view_proj.inverse().to_cols_array_2d(),
-                    planes: shadow::planes(c.view_proj, false).map(|p| p.to_array()),
-                    eye: [0.0, 0.0, 0.0, c.texels_per_m],
-                    params: [res as f32, res as f32, s.shadow_lod_texels, s.shadow_min_texels],
-                    proj: [1.0, 0.0, 0.0, 1.0],
-                    forward: [-sun.x, -sun.y, -sun.z, 0.0],
-                    counts: [self.instance_count, gx, self.shadow.caps.work, 0],
-                    bucket_base: self.shadow.caps.bucket_base,
-                    bucket_cap: self.shadow.caps.bucket_cap,
-                },
-            );
+        for c in &cascades {
+            views.push(CameraUniform {
+                view_proj: c.view_proj.to_cols_array_2d(),
+                inv_view_proj: c.view_proj.inverse().to_cols_array_2d(),
+                planes: shadow::planes(c.view_proj, false).map(|p| p.to_array()),
+                eye: [0.0, 0.0, 0.0, c.texels_per_m],
+                params: [res as f32, res as f32, s.shadow_lod_texels, s.shadow_min_texels],
+                proj: [1.0, 0.0, 0.0, 1.0],
+                forward: [-sun.x, -sun.y, -sun.z, 0.0],
+                counts: [self.instance_count, gx, shadow_caps.0, 0],
+                bucket_base: shadow_caps.1,
+                bucket_cap: shadow_caps.2,
+            });
+        }
+        let mut bytes = vec![0u8; CAMERA_STRIDE as usize * VIEWS];
+        for (slot, u) in bytes
+            .as_chunks_mut::<{ CAMERA_STRIDE as usize }>()
+            .0
+            .iter_mut()
+            .zip(&views)
+        {
+            slot[..CAMERA_SIZE as usize].copy_from_slice(bytemuck::bytes_of(u));
         }
         queue.write_buffer(&self.cameras, 0, &bytes);
+        // Without shadows the cascades are cleared but nothing is drawn into them.
+        views.truncate(if light.shadows { VIEWS } else { 1 });
         let cvp: [[[f32; 4]; 4]; 4] = std::array::from_fn(|k| cascades[k].view_proj.to_cols_array_2d());
         let u = LightingUniform {
             sun_dir: [sun.x, sun.y, sun.z, 0.0],
@@ -1828,36 +2018,80 @@ impl Renderer {
             0,
             bytemuck::cast_slice(&[s.outline_width, s.outline_glow, s.time, 1.0 / light.exposure.max(1e-4)]),
         );
+        self.cull_on_cpu(queue, views);
     }
 
-    fn cull(&self, encoder: &mut wgpu::CommandEncoder, lists: &Lists, camera: u32) {
-        encoder.clear_buffer(&lists.control, 0, Some(CONTROL_COUNTERS));
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("cull"),
-            timestamp_writes: None,
-        });
-        let (gx, gy) = self.instance_groups;
-        let off = camera * CAMERA_STRIDE as u32;
-        pass.set_bind_group(0, &lists.cull_bg, &[off]);
-        pass.set_bind_group(1, &lists.args_bg, &[]);
-        pass.set_pipeline(&self.cull_instances);
-        pass.dispatch_workgroups(gx, gy, 1);
-        pass.set_pipeline(&self.prepare);
-        pass.dispatch_workgroups(1, 1, 1);
-        // The args buffer is the indirect source here, so it must not be bound as storage.
-        pass.set_bind_group(1, None, &[]);
-        pass.set_pipeline(&self.cull_clusters);
-        pass.dispatch_workgroups_indirect(&lists.args, 0);
-        pass.set_bind_group(1, &lists.args_bg, &[]);
-        pass.set_pipeline(&self.write_draws);
-        pass.dispatch_workgroups(1, 1, 1);
+    /// On `Tier::WebGl2`: uploads changed instances, culls `views` and uploads the visible list and
+    /// its draws. Does nothing on `Tier::Core`, where `encode` culls on the GPU.
+    fn cull_on_cpu(&mut self, queue: &wgpu::Queue, views: Vec<CameraUniform>) {
+        let Cull::Cpu(c) = &mut self.cull else { return };
+        let changed = c.changed.take();
+        if let Some((a, b)) = changed {
+            self.buffers.instances.write(
+                queue,
+                a as u64 * INSTANCE_BYTES,
+                bytemuck::cast_slice(&self.instances[a..b]),
+            );
+        } else if bytemuck::cast_slice::<_, u8>(&c.views) == bytemuck::cast_slice::<_, u8>(&views) {
+            return;
+        }
+        c.cull.visible.clear();
+        c.draws = Default::default();
+        for (draws, view) in c.draws.iter_mut().zip(&views) {
+            *draws = c.cull.view(&self.instances, view);
+        }
+        c.views = views;
+        let buckets = c
+            .draws
+            .iter()
+            .flat_map(|v| v.iter().zip(CLASS_TRIS))
+            .map(|(d, tris)| (d.base, tris));
+        let buckets: Vec<(u32, u32)> = buckets.collect();
+        queue.write_buffer(&c.buckets, 0, &bucket_bytes(buckets.into_iter()));
+        let need = c.cull.visible.len() as u64;
+        let grow = need > self.main.visible.capacity(8);
+        if grow {
+            let limit = TABLE_WIDTH as u64 * self.device.limits().max_texture_dimension_2d as u64;
+            let entries = need.next_power_of_two().min(limit);
+            let visible = Table::empty(&self.device, self.tier, "visible", entries * 8, VISIBLE_FORMAT);
+            self.main = Lists::new(
+                &self.device,
+                &self.layouts,
+                &self.buffers,
+                &self.cameras,
+                visible,
+                &c.buckets,
+            );
+        }
+        self.main.visible.write(queue, 0, bytemuck::cast_slice(&c.cull.visible));
+        if grow {
+            let device = self.device.clone();
+            self.rebuild_targets(&device);
+        }
     }
 
-    fn draw_clusters(&self, pass: &mut wgpu::RenderPass, lists: &Lists, camera: u32) {
-        pass.set_bind_group(0, &lists.geo_bg, &[camera * CAMERA_STRIDE as u32]);
+    /// Draws the clusters of view 0 (the camera) or 1 + k (cascade k).
+    fn draw_clusters(&self, pass: &mut wgpu::RenderPass, view: u32) {
+        let lists = match &self.shadow {
+            Some(shadow) if view > 0 => shadow,
+            _ => &self.main,
+        };
+        pass.set_bind_group(0, &lists.geo_bg, &[view * CAMERA_STRIDE as u32]);
         for k in 0..4u32 {
-            pass.set_bind_group(1, &lists.bucket_bg, &[k * BUCKET_STRIDE as u32]);
-            pass.draw_indirect(&lists.args, 16 + k as u64 * 16);
+            match &self.cull {
+                Cull::Gpu(g) => {
+                    let list = if view == 0 { &g.main } else { &g.shadow };
+                    pass.set_bind_group(1, &lists.bucket_bg, &[k * BUCKET_STRIDE as u32]);
+                    pass.draw_indirect(&list.args, 16 + k as u64 * 16);
+                }
+                Cull::Cpu(c) => {
+                    let draw = c.draws[view as usize][k as usize];
+                    if draw.count > 0 {
+                        pass.set_bind_group(1, &lists.bucket_bg, &[(view * 4 + k) * BUCKET_STRIDE as u32]);
+                        pass.draw(0..CLASS_TRIS[k as usize] * 3, 0..draw.count);
+                    }
+                }
+            }
         }
     }
 
@@ -1865,7 +2099,12 @@ impl Renderer {
     /// given to `new` and whose size must match `resize`.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView) {
         let t = &self.targets;
-        self.cull(encoder, &self.main, 0);
+        let cull = |encoder: &mut wgpu::CommandEncoder, view| {
+            if let Cull::Gpu(g) = &self.cull {
+                g.encode(encoder, view);
+            }
+        };
+        cull(encoder, 0);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("visibility"),
@@ -1891,10 +2130,10 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.geometry);
-            self.draw_clusters(&mut pass, &self.main, 0);
+            self.draw_clusters(&mut pass, 0);
         }
         for k in 0..CASCADES as u32 {
-            self.cull(encoder, &self.shadow, k + 1);
+            cull(encoder, k + 1);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
                 color_attachments: &[],
@@ -1911,20 +2150,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.shadow_pipe);
-            self.draw_clusters(&mut pass, &self.shadow, k + 1);
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ao"),
-                timestamp_writes: None,
-            });
-            let (gx, gy) = (self.size.0.div_ceil(8), self.size.1.div_ceil(8));
-            pass.set_pipeline(&self.gtao);
-            pass.set_bind_group(0, &t.gtao_bg, &[0]);
-            pass.dispatch_workgroups(gx, gy, 1);
-            pass.set_pipeline(&self.blur);
-            pass.set_bind_group(0, &t.blur_bg, &[0]);
-            pass.dispatch_workgroups(gx, gy, 1);
+            self.draw_clusters(&mut pass, k + 1);
         }
         let fullscreen = |encoder: &mut wgpu::CommandEncoder,
                           label: &str,
@@ -1953,6 +2179,8 @@ impl Renderer {
             }
             pass.draw(0..3, 0..1);
         };
+        fullscreen(encoder, "gtao", &t.ao_raw, &self.gtao, &[(&t.gtao_bg, &[0])]);
+        fullscreen(encoder, "ao blur", &t.ao, &self.blur, &[(&t.blur_bg, &[0])]);
         fullscreen(
             encoder,
             "shade",
@@ -2024,6 +2252,7 @@ impl Renderer {
             for slot in &self.particle_slots[..self.particle_draw_count] {
                 if slot.count > 0 {
                     pass.set_bind_group(0, &slot.bg, &[0]);
+                    pass.set_vertex_buffer(0, slot.source.slice(..));
                     pass.draw(0..6, 0..slot.count);
                 }
             }
@@ -2031,16 +2260,16 @@ impl Renderer {
         fullscreen(encoder, "tonemap", &t.ldr, &self.tonemap, &[(&t.tonemap_bg, &[])]);
         fullscreen(encoder, "fxaa", target_view, &self.fxaa, &[(&t.fxaa_bg, &[])]);
         if let PickState::Requested(..) = self.pick_state {
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("pick"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pick);
-                pass.set_bind_group(0, &t.pick_bg, &[0]);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&self.buffers.pick_out, 0, &self.pick_read, 0, PICK_BYTES);
+            let out = self.pick_out.create_view(&Default::default());
+            fullscreen(encoder, "pick", &out, &self.pick, &[(&t.pick_bg, &[])]);
+            encoder.copy_texture_to_buffer(
+                self.pick_out.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.pick_read,
+                    layout: Default::default(),
+                },
+                self.pick_out.size(),
+            );
         }
     }
 
@@ -2126,6 +2355,13 @@ impl Renderer {
             };
             let pad_u = if reach > 0.0 { reach / o.rect[2].max(1.0) } else { 0.0 };
             let pad_v = if reach > 0.0 { reach / o.rect[3].max(1.0) } else { 0.0 };
+            let d = o.dither.unwrap_or(OverlayDither {
+                cell: 1.0,
+                origin: 0.0,
+                scene: None,
+                reveal: 1.0,
+            });
+            let (dark, light, tones) = d.scene.map_or(([0; 4], [0; 4], 0), |(a, b, n)| (a, b, n.max(2)));
             let q = OverlayQuad {
                 rect: o.rect,
                 viewport: [self.size.0 as f32, self.size.1 as f32],
@@ -2150,6 +2386,9 @@ impl Renderer {
                 surface2: [pitch_rad, yaw_rad, cols as f32, rows as f32],
                 surface3: [metric_y, use_sdf, pad_u, pad_v],
                 world_mvp,
+                dither: [d.cell.max(1.0), d.origin, tones as f32, d.reveal.clamp(0.0, 1.0)],
+                dither_dark: unit_rgba(dark),
+                dither_light: unit_rgba(light),
             };
             let at = i * OVERLAY_STRIDE as usize;
             data[at..at + OVERLAY_QUAD_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&q));
@@ -2261,11 +2500,23 @@ impl Renderer {
                 inst.mesh |= INSTANCE_HIDDEN;
             }
         }
-        queue.write_buffer(
-            &self.buffers.instances,
-            first as u64 * INSTANCE_BYTES,
-            bytemuck::cast_slice(v),
-        );
+        if let Cull::Cpu(c) = &mut self.cull {
+            c.cull.moved(first, v);
+        }
+        self.upload_instances(queue, first, first + instances.len());
+    }
+
+    /// Sends instances `first..end` to the GPU; on `Tier::WebGl2` the next `prepare` sends all
+    /// changes of the frame at once.
+    fn upload_instances(&mut self, queue: &wgpu::Queue, first: usize, end: usize) {
+        match &mut self.cull {
+            Cull::Gpu(_) => self.buffers.instances.write(
+                queue,
+                first as u64 * INSTANCE_BYTES,
+                bytemuck::cast_slice(&self.instances[first..end]),
+            ),
+            Cull::Cpu(c) => c.touch(first, end),
+        }
     }
 
     /// Writes the styles of instances `first..first + styles.len()`. `STATE_HIDDEN` removes an
@@ -2274,22 +2525,15 @@ impl Renderer {
         if styles.is_empty() {
             return;
         }
-        queue.write_buffer(
-            &self.buffers.states,
+        self.buffers.states.write(
+            queue,
             (first * size_of::<InstanceStyle>()) as u64,
             bytemuck::cast_slice(styles),
         );
         // Instances whose hidden bit changed, uploaded as runs: changes closer than GAP
         // instances share one write, so hiding most of a large scene is a few writes.
         const GAP: usize = 64;
-        let mut run: Option<(usize, usize)> = None;
-        let flush = |run: (usize, usize), instances: &[GpuInstance]| {
-            queue.write_buffer(
-                &self.buffers.instances,
-                run.0 as u64 * INSTANCE_BYTES,
-                bytemuck::cast_slice(&instances[run.0..run.1]),
-            );
-        };
+        let mut runs: Vec<(usize, usize)> = Vec::new();
         for (k, s) in styles.iter().enumerate() {
             let i = first + k;
             let outlined = s.outline >> 24 != 0;
@@ -2306,18 +2550,14 @@ impl Renderer {
                 self.hidden[i] = hide;
                 let mesh = &mut self.instances[i].mesh;
                 *mesh = (*mesh & !INSTANCE_HIDDEN) | if hide { INSTANCE_HIDDEN } else { 0 };
-                run = match run {
-                    Some((a, b)) if i <= b + GAP => Some((a, i + 1)),
-                    Some(r) => {
-                        flush(r, &self.instances);
-                        Some((i, i + 1))
-                    }
-                    None => Some((i, i + 1)),
-                };
+                match runs.last_mut() {
+                    Some((_, end)) if i <= *end + GAP => *end = i + 1,
+                    _ => runs.push((i, i + 1)),
+                }
             }
         }
-        if let Some(r) = run {
-            flush(r, &self.instances);
+        for (a, b) in runs {
+            self.upload_instances(queue, a, b);
         }
     }
 
@@ -2400,15 +2640,6 @@ impl Renderer {
                 queue.write_buffer(&slot.params, 0, bytemuck::bytes_of(&uniform));
                 if &slot.source != cloud.buffer {
                     slot.source = cloud.buffer.clone();
-                    slot.bg = bind_group_entries(
-                        device,
-                        &self.layouts.particle,
-                        &[
-                            camera_binding(&self.cameras),
-                            slot.params.as_entire_binding(),
-                            cloud.buffer.as_entire_binding(),
-                        ],
-                    );
                 }
                 slot.count = cloud.count;
             } else {
@@ -2421,11 +2652,7 @@ impl Renderer {
                 let bg = bind_group_entries(
                     device,
                     &self.layouts.particle,
-                    &[
-                        camera_binding(&self.cameras),
-                        params.as_entire_binding(),
-                        cloud.buffer.as_entire_binding(),
-                    ],
+                    &[camera_binding(&self.cameras), params.as_entire_binding()],
                 );
                 self.particle_slots.push(ParticleSlot {
                     params,
@@ -2473,23 +2700,26 @@ impl Renderer {
         if !ok {
             return None;
         }
-        let words: [u32; 8] = {
+        let words: [u32; 4] = {
             let data = self.pick_read.get_mapped_range(..).ok()?;
             bytemuck::pod_read_unaligned(&data[..PICK_BYTES as usize])
         };
         self.pick_read.unmap();
-        let hit = (words[0] == 1).then(|| {
+        // (instance + 1, depth bits), zeros over the background.
+        let instance = words[0].checked_sub(1).filter(|&i| (i as usize) < self.instances.len());
+        let hit = instance.map(|instance| {
             let (w, h) = (self.size.0 as f32, self.size.1 as f32);
             let ndc = glam::Vec4::new(
                 (x as f32 + 0.5) / w * 2.0 - 1.0,
                 1.0 - (y as f32 + 0.5) / h * 2.0,
-                f32::from_bits(words[4]),
+                f32::from_bits(words[1]),
                 1.0,
             );
             let p = self.last_inv_view_proj * ndc;
+            let part = &self.instances[instance as usize];
             PickHit {
-                instance: words[1],
-                part_id: words[2] as u64 | (words[3] as u64) << 32,
+                instance,
+                part_id: part.part_lo as u64 | (part.part_hi as u64) << 32,
                 position: p.truncate() / p.w,
             }
         });
@@ -2513,10 +2743,49 @@ mod tests {
     #[test]
     fn shaders_validate_for_webgpu_core() {
         for name in MODULES {
-            validate(name, &source(name));
+            validate(name, &source(name, Tier::Core));
         }
         for name in crate::env::SECTIONS {
             validate(name, &wgsl_section(crate::env::ENV_WGSL, name));
+        }
+    }
+
+    /// The WebGL2 modules bind no storage and translate to GLSL ES 3.00, as wgpu does in a browser.
+    #[test]
+    fn shaders_translate_for_webgl2() {
+        use naga::back::glsl;
+        let translate = |label: &str, src: &str| {
+            let module =
+                naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(src)));
+            for (_, v) in module.global_variables.iter() {
+                let storage = matches!(v.space, naga::AddressSpace::Storage { .. });
+                assert!(!storage, "{label}: {:?} is a storage buffer", v.name);
+            }
+            let info =
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(src)));
+            for entry in &module.entry_points {
+                let options = glsl::Options {
+                    version: glsl::Version::new_gles(300),
+                    ..Default::default()
+                };
+                let pipeline = glsl::PipelineOptions {
+                    shader_stage: entry.stage,
+                    entry_point: entry.name.clone(),
+                    multiview: None,
+                };
+                let mut out = String::new();
+                glsl::Writer::new(&mut out, &module, &info, &options, &pipeline, Default::default())
+                    .and_then(|mut w| w.write())
+                    .unwrap_or_else(|e| panic!("{label} {}: {e}", entry.name));
+            }
+        };
+        for name in MODULES.iter().filter(|n| **n != "cull") {
+            translate(name, &source(name, Tier::WebGl2));
+        }
+        for name in crate::env::SECTIONS {
+            translate(name, &wgsl_section(crate::env::ENV_WGSL, name));
         }
     }
 
@@ -2524,7 +2793,7 @@ mod tests {
     #[test]
     fn mirrored_layouts() {
         assert_eq!(size_of::<InstanceStyle>(), 16);
-        assert_eq!(size_of::<OverlayQuad>(), 304);
+        assert_eq!(size_of::<OverlayQuad>(), 352);
         assert_eq!(size_of::<PathVertex>(), 68);
     }
 

@@ -27,6 +27,7 @@
 // It writes the PNGs and OUT/snapshot.json (shot times, rectangles, coverage).
 
 import { parseArgs } from "jsr:@std/cli@1/parse-args";
+import { decodePng, type Image } from "./png.ts";
 
 const args = parseArgs(Deno.args, {
   string: ["url", "out", "robot", "line"],
@@ -72,7 +73,6 @@ const REQUEST_S = 60;
 const deadline = (s = REQUEST_S) => AbortSignal.timeout(s * 1000);
 
 type Cam = { eye: number[]; target: number[]; fov_y_deg: number };
-type Image = { w: number; h: number; data: Uint8Array };
 type Shot = {
   status: number;
   error?: { code: string; message: string };
@@ -136,59 +136,6 @@ if (args.wait) {
     }
     await new Promise((r) => setTimeout(r, 250));
   }
-}
-
-// Decodes the 8-bit RGBA, non-interlaced PNGs the runtime writes.
-async function decodePng(bytes: Uint8Array): Promise<Image> {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let off = 8;
-  let w = 0;
-  let h = 0;
-  const idat: Uint8Array[] = [];
-  while (off < bytes.length) {
-    const len = dv.getUint32(off);
-    const type = String.fromCharCode(...bytes.subarray(off + 4, off + 8));
-    if (type === "IHDR") {
-      w = dv.getUint32(off + 8);
-      h = dv.getUint32(off + 12);
-      if (bytes[off + 16] !== 8 || bytes[off + 17] !== 6 || bytes[off + 20] !== 0) {
-        throw new Error("expected 8-bit RGBA without interlace");
-      }
-    } else if (type === "IDAT") {
-      idat.push(bytes.subarray(off + 8, off + 8 + len));
-    } else if (type === "IEND") {
-      break;
-    }
-    off += 12 + len;
-  }
-  const raw = new Uint8Array(
-    await new Response(new Blob(idat).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer(),
-  );
-  const stride = w * 4;
-  const out = new Uint8Array(h * stride);
-  for (let y = 0; y < h; y++) {
-    const filter = raw[y * (stride + 1)];
-    const src = y * (stride + 1) + 1;
-    const dst = y * stride;
-    for (let x = 0; x < stride; x++) {
-      const a = x >= 4 ? out[dst + x - 4] : 0;
-      const b = y > 0 ? out[dst - stride + x] : 0;
-      const c = x >= 4 && y > 0 ? out[dst - stride + x - 4] : 0;
-      let v = raw[src + x];
-      if (filter === 1) v += a;
-      else if (filter === 2) v += b;
-      else if (filter === 3) v += (a + b) >> 1;
-      else if (filter === 4) {
-        const p = a + b - c;
-        const pa = Math.abs(p - a);
-        const pb = Math.abs(p - b);
-        const pc = Math.abs(p - c);
-        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      }
-      out[dst + x] = v & 255;
-    }
-  }
-  return { w, h, data: out };
 }
 
 async function shoot(body: Record<string, unknown>, name?: string): Promise<Shot> {

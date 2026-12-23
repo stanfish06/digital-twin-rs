@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Panel styles</title>
+    <style>
+      @font-face {
+        font-family: Geist;
+        src: url("../crates/dt-ui/fonts/Geist-Regular.ttf");
+        font-weight: 400;
+      }
+      @font-face {
+        font-family: Geist;
+        src: url("../crates/dt-ui/fonts/Geist-SemiBold.ttf");
+        font-weight: 600;
+      }
+      :root {
+        color-scheme: light dark;
+        --page: light-dark(#f6f6f4, #141515);
+        --ink: light-dark(#191b1b, #eceeed);
+        --soft: light-dark(#565c5b, #a3aaa8);
+        --code: light-dark(#e9eae7, #212423);
+        /* Panel images are drawn at two pixels per logical pixel. */
+        --text-column: 17rem;
+        --section-gap: 5rem;
+      }
+      body {
+        font: 16px/1.55 Geist, system-ui, sans-serif;
+        background: var(--page);
+        color: var(--ink);
+        max-width: 80rem;
+        margin: 0 auto;
+        padding: 3.5rem 2rem 5rem;
+      }
+      h1,
+      h2 {
+        font-weight: 600;
+        letter-spacing: -0.015em;
+        text-wrap: balance;
+        margin: 0;
+      }
+      h1 {
+        font-size: 2.25rem;
+        line-height: 1.15;
+      }
+      h2 {
+        font-size: 1.375rem;
+        line-height: 1.25;
+      }
+      p {
+        margin: 0.75rem 0 0;
+        color: var(--soft);
+        max-width: 65ch;
+        text-wrap: pretty;
+      }
+      nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem 1.5rem;
+        margin-top: 1.5rem;
+      }
+      a {
+        color: inherit;
+        text-underline-offset: 0.2em;
+        text-decoration-thickness: 1px;
+      }
+      section {
+        display: grid;
+        grid-template-columns: var(--text-column) minmax(0, 1fr);
+        gap: 1.5rem 2.5rem;
+        margin-top: var(--section-gap);
+        scroll-margin-top: 2rem;
+      }
+      pre {
+        font: inherit;
+        font-size: 0.875rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        background: var(--code);
+        border-radius: 8px;
+        padding: 0.75rem 0.875rem;
+        margin: 1rem 0 0;
+      }
+      .panels {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 1rem;
+        align-items: start;
+      }
+      img {
+        display: block;
+        width: 100%;
+        height: auto;
+        border-radius: 8px;
+      }
+      @media (max-width: 68rem) {
+        section {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      @media (max-width: 40rem) {
+        body {
+          padding: 2rem 1rem 3rem;
+        }
+        .panels {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Panel styles</h1>
+    <p>
+      The looks a document can give its panels (record D36 in <a href="design.md">design.md</a>), drawn by the viewer over
+      the example factory. The left panel is from styles.json and the right one, with the other widgets, from
+      styles-widgets.json.
+    </p>
+    <p>
+      A style goes in the document's <q>theme</q> for every panel, or in one panel's <q>style</q>. Fields next to the
+      preset override it.
+    </p>
+    <nav>
+      <a href="#material-light">Material light</a>
+      <a href="#material-dark">Material dark</a>
+      <a href="#dither">Dither</a>
+      <a href="#gradient">Gradient</a>
+      <a href="#device">Device</a>
+      <a href="#device-painted">Device, painted</a>
+    </nav>
+<section id="material-light" data-ref="Material light">
+      <div>
+        <h2>Material light</h2>
+        <p>Material Design 3 on opaque surfaces. Nine colors follow from one seed, and document colors keep their hue at a tone that reads on a light panel. For product UIs and bright rooms.</p>
+        <pre>"preset": "material",
+"mode": "light",
+"seed": "#4DBEEE"</pre>
+      </div>
+      <div class="panels">
+        <img
+          src="images/panel-styles/material-light-line.webp"
+          width="428"
+          height="355"
+          alt="Material light panel with gauge, chart, bar, status, count and choice"
+        />
+        <img
+          src="images/panel-styles/material-light-widgets.webp"
+          width="412"
+          height="407"
+          alt="Material light panel with clock, readout, timeline, tape, bars, statuses, values and buttons"
+        />
+      </div>
+    </section>
+
+    <section id="material-dark" data-ref="Material dark">
+      <div>
+        <h2>Material dark</h2>
+        <p>The same scheme for a dark control room. Dark is the default mode, so the preset alone is enough.</p>
+        <pre>"preset": "material",
+"seed": "#4DBEEE"</pre>
+      </div>
+      <div class="panels">
+        <img
+          src="images/panel-styles/material-dark-line.webp"
+          width="428"
+          height="355"
+          alt="Material dark panel with gauge, chart, bar, status, count and choice"
+        />
+        <img
+          src="images/panel-styles/material-dark-widgets.webp"
+          width="412"
+          height="407"
+          alt="Material dark panel with clock, readout, timeline, tape, bars, statuses, values and buttons"
+        />
+      </div>
+    </section>
+
+    <section id="dither" data-ref="Dither">
+      <div>
+        <h2>Dither</h2>
+        <p>Fills, the background, the scene behind the panel and the opening are drawn in square cells of two pixels. Text stays clean. The <q>dither</q> field sets the cell size and switches each part off.</p>
+        <pre>"preset": "dither"</pre>
+      </div>
+      <div class="panels">
+        <img
+          src="images/panel-styles/dither-line.webp"
+          width="424"
+          height="330"
+          alt="Dither panel with gauge, chart, bar, status, count and choice"
+        />
+        <img
+          src="images/panel-styles/dither-widgets.webp"
+          width="403"
+          height="376"
+          alt="Dither panel with clock, readout, timeline, tape, bars, statuses, values and buttons"
+        />
+      </div>
+    </section>
+
+    <section id="gradient" data-ref="Gradient">
+      <div>
+        <h2>Gradient</h2>
+        <p>A ramp runs over the whole scale of a widget, so the color at the end of an arc or bar tells its level. It gets lighter with the value and reads without color vision. Widgets with their own colors keep them.</p>
+        <pre>"preset": "gradient",
+"ramp": ["#1FA39A", "#7FD069", "#F2E65A"]</pre>
+      </div>
+      <div class="panels">
+        <img
+          src="images/panel-styles/gradient-line.webp"
+          width="428"
+          height="334"
+          alt="Gradient panel with gauge, chart, bar, status, count and choice"
+        />
+        <img
+          src="images/panel-styles/gradient-widgets.webp"
+          width="407"
+          height="380"
+          alt="Gradient panel with clock, readout, timeline, tape, bars, statuses, values and buttons"
+        />
+      </div>
+    </section>
+
+    <section id="device" data-ref="Device">
+      <div>
+        <h2>Device</h2>
+        <p>A physical instrument: brushed metal, a dial with a needle, a screen, lamps, seven-segment displays and lit keys. Buttons move down when pressed.</p>
+        <pre>"preset": "device"</pre>
+      </div>
+      <div class="panels">
+        <img
+          src="images/panel-styles/device-line.webp"
+          width="444"
+          height="417"
+          alt="Device panel with gauge, chart, bar, status, count and choice"
+        />
+        <img
+          src="images/panel-styles/device-widgets.webp"
+          width="466"
+          height="449"
+          alt="Device panel with clock, readout, timeline, tape, bars, statuses, values and buttons"
+        />
+      </div>
+    </section>
+
+    <section id="device-painted" data-ref="Device, painted">
+      <div>
+        <h2>Device, painted</h2>
+        <p>The same instrument with a powder-coated plate. The background color is the color of the plate.</p>
+        <pre>"preset": "device",
+"device": { "finish": "painted" },
+"background": "#33403C",
+"text": "#F2F4F2",
+"label": "#C9D1CD"</pre>
+      </div>
+      <div class="panels">
+        <img
+          src="images/panel-styles/device-painted-line.webp"
+          width="444"
+          height="417"
+          alt="Device, painted panel with gauge, chart, bar, status, count and choice"
+        />
+        <img
+          src="images/panel-styles/device-painted-widgets.webp"
+          width="466"
+          height="449"
+          alt="Device, painted panel with clock, readout, timeline, tape, bars, statuses, values and buttons"
+        />
+      </div>
+    </section>
+  </body>
+</html>

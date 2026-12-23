@@ -43,8 +43,8 @@ pub use sim::{
 };
 pub use state::{InstanceState, InstanceStates};
 pub use ui::{
-    Action, Align, ArchEdge, BoxSpec, Coord, Dock, Document, GlassKind, GlassLook, GlassSpec, Justify, LineSpec,
-    MISSING, MarkerShape, Node, NumberFormat, Paint, PanelSpec, PanelStyle, Place, Resolver, Rule, SceneSpec,
-    SeriesSpec, ShapeSpec, Subject, SubjectFrom, SurfaceSpec, TextSize, VectorLayer, VectorSpec, action_sample, expand,
-    format_value, glob,
+    Action, Align, ArchEdge, BoxSpec, ButtonVariant, Coord, DeviceSpec, DitherSpec, Dock, Document, Finish, GlassKind,
+    GlassLook, GlassSpec, Justify, LineSpec, MISSING, MarkerShape, Mode, Node, NumberFormat, Paint, PanelSpec,
+    PanelStyle, Place, Preset, Resolver, Rule, SceneSpec, SeriesSpec, ShapeSpec, Subject, SubjectFrom, SurfaceSpec,
+    TextSize, VectorLayer, VectorSpec, action_sample, expand, format_value, glob,
 };

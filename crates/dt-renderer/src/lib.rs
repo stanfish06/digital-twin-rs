@@ -3,22 +3,27 @@
 //! A frame culls instances and clusters on the GPU, draws a visibility buffer, renders four
 //! shadow cascades, computes ambient occlusion from depth, shades every pixel once from the
 //! visibility buffer with PBR materials and image-based lighting, then tone maps and applies
-//! FXAA. Only WebGPU core features and default limits are used, so the same code runs natively
-//! and in a browser.
+//! FXAA. `Tier::Core` uses only WebGPU core features and default limits, so the same code runs
+//! natively and in a browser. `Tier::WebGl2` draws the same passes without storage buffers and
+//! compute: scene tables are data textures and culling runs on the CPU.
 
+mod cull;
 mod env;
 mod gpu;
 mod material;
 mod renderer;
 mod scene;
 mod shadow;
+mod table;
 
 pub use env::EnvImage;
 pub use material::{Material, Pattern};
 pub use renderer::{
-    Backdrop, Camera, Glass, GlassBend, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, OverlaySurface, ParticleCloud,
-    ParticleColorBy, Path, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SELECTED, Settings,
+    Backdrop, Camera, Glass, GlassBend, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, OverlayDither, OverlaySurface,
+    ParticleCloud, ParticleColorBy, Path, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SELECTED,
+    Settings,
 };
 pub use scene::{GpuCluster, GpuInstance, GpuLod, GpuMesh, InstanceInput, MeshInput, RenderScene};
 #[cfg(not(target_arch = "wasm32"))]
 pub use scene::{PrepOptions, build};
+pub use table::Tier;

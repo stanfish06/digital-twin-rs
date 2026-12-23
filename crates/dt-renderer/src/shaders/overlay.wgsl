@@ -42,12 +42,18 @@ struct Quad {
     surface3: vec4<f32>,
     // Column-major view_proj * panel_model for World3d surfaces.
     world_mvp: mat4x4<f32>,
+    // x: cell side, y: cell origin (texture px). z: tones of a dithered backdrop, 0 for none.
+    // w: share of the cells drawn.
+    dither: vec4<f32>,
+    // sRGB colours of the darkest and the lightest tone.
+    dither_dark: vec4<f32>,
+    dither_light: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> quad: Quad;
 @group(0) @binding(1) var panel: texture_2d<f32>;
 @group(0) @binding(2) var lin: sampler;
-@group(0) @binding(3) var scene_depth: texture_depth_2d;
+@group(0) @binding(3) var scene_depth: texture_2d<f32>;
 // Half-resolution blurred frame with a mip chain; level L has texels of 2^(L + 1) target pixels.
 @group(0) @binding(4) var backdrop: texture_2d<f32>;
 // Per-panel R16Float signed distance field (in texture pixels) for custom silhouettes.
@@ -199,6 +205,38 @@ fn blurred(screen_uv: vec2<f32>, radius: f32) -> vec3<f32> {
         }
     }
     return c / 16.0;
+}
+
+// Cell of texture pixel `tp` in the panel's dither grid.
+fn dither_cell(tp: vec2<f32>) -> vec2<f32> {
+    return floor((tp - vec2<f32>(quad.dither.y)) / quad.dither.x);
+}
+
+// 8x8 Bayer threshold of a cell, in (0, 1); `threshold` in dt-ui's dither.rs is the same matrix.
+fn bayer(cell: vec2<f32>) -> f32 {
+    let c = bitcast<vec2<u32>>(vec2<i32>(cell)) & vec2<u32>(7u);
+    let q = c.x ^ c.y;
+    var v = 0u;
+    for (var b = 0u; b < 3u; b = b + 1u) {
+        v = v | (((q >> b) & 1u) << (5u - (2u * b)));
+        v = v | (((c.y >> b) & 1u) << (4u - (2u * b)));
+    }
+    return (f32(v) + 0.5) / 64.0;
+}
+
+// The frame behind texture pixel `tp` (at target pixel `at`), one luminance per cell, in
+// `quad.dither.z` tones from dark to light. `scale` is texture px per target px.
+fn dithered_scene(at: vec2<f32>, tp: vec2<f32>, scale: f32) -> vec3<f32> {
+    let cell = dither_cell(tp);
+    let centre = (cell + 0.5) * quad.dither.x + quad.dither.y;
+    let lod = clamp(log2(max(quad.dither.x / scale, 1.0)) - 1.0, 0.0, quad.extra.z);
+    let uv = (at + (centre - tp) / scale) / quad.viewport;
+    let s = textureSampleLevel(backdrop, lin, uv, lod).rgb;
+    let luma = clamp(linear_to_srgb(vec3<f32>(dot(s, LUMA))).x, 0.0, 1.0);
+    let steps = quad.dither.z - 1.0;
+    let low = min(floor(luma * steps), steps - 1.0);
+    let up = step(bayer(cell), luma * steps - low);
+    return srgb_to_linear(mix(quad.dither_dark.rgb, quad.dither_light.rgb, (low + up) / steps));
 }
 
 fn round_rect(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
@@ -400,7 +438,12 @@ fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> {
         // Anti-alias over one target pixel, measured in texture pixels.
         let cov = clamp(0.5 - d / scale, 0.0, 1.0);
         if (cov > 0.0) {
-            let b = blurred(in.pos.xy / quad.viewport, quad.style.y);
+            var b: vec3<f32>;
+            if (quad.dither.z > 0.5) {
+                b = dithered_scene(in.pos.xy, tp, scale);
+            } else {
+                b = blurred(in.pos.xy / quad.viewport, quad.style.y);
+            }
             let full = max(a, cov);
             rgb = mix(b, rgb, a / full);
             a = full;
@@ -409,9 +452,13 @@ fn fs_overlay(in: VsOut) -> @location(0) vec4<f32> {
     if (in.depth_z > 0.0) {
         let size = vec2<i32>(textureDimensions(scene_depth));
         let p = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), size - 1);
-        if (textureLoad(scene_depth, p, 0) > in.depth_z) {
+        if (textureLoad(scene_depth, p, 0).x > in.depth_z) {
             a *= quad.occluded_alpha;
         }
+    }
+    // An opening panel shows the cells below its progress.
+    if (quad.dither.w < 1.0 && bayer(dither_cell(tp)) > quad.dither.w) {
+        a = 0.0;
     }
     return vec4<f32>(rgb, a * quad.extra.x);
 }

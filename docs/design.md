@@ -9,7 +9,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | ID | Decision | Instead of |
 | --- | --- | --- |
 | D1 | Custom renderer on wgpu, not Bevy | Bevy |
-| D2 | One render path on WebGPU core, no WebGL2 | A WebGL2 fallback renderer |
+| D2 | One render path on WebGPU core | A separate WebGL2 renderer |
 | D3 | Cluster vertex pulling and a visibility buffer | Looped indirect draws per mesh LOD |
 | D4 | The wgpu version follows the slowest UI dependency | The latest wgpu release |
 | D5 | Dense scene tables, no ECS | Bevy ECS |
@@ -43,7 +43,9 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D33 | Part model as a containment graph walked in one topological order | A mount tree walked with per-client server state |
 | D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
 | D35 | Rigid-body contacts in the runtime with rapier3d and an exact distance check | Contact detection in each viewer |
+| D36 | Named panel looks: Material 3, ordered dither, color ramps and a device face | One instrument style with free fields only |
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
+| D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -78,7 +80,7 @@ decision D1
   at crates/dt-renderer/Cargo.toml "wgpu.workspace = true"
 ```
 
-## D2. One render path on WebGPU core, no WebGL2
+## D2. One render path on WebGPU core
 
 Context:
 
@@ -86,13 +88,13 @@ Context:
 - WebGPU covers 86.7% of global browser usage, plus 3.3% partial (caniuse).
 - Gaps: Firefox stable has no WebGPU on Linux. Chrome on Linux enables it by default only on Intel Gen12+ and NVIDIA GPUs.
 
-Decision: every target runs one render path on WebGPU core features and default limits. A native fast path is added on top only after a measurement shows a gain on a named scene.
+Decision: every target with WebGPU, Vulkan, Metal or DX12 runs one render path on WebGPU core features and default limits. A native fast path is added on top only after a measurement shows a gain on a named scene. This record first ruled out WebGL2 as well; D38 replaces that part.
 
 Alternatives:
 
-- A WebGL2 fallback: without storage buffers and compute it needs a second, CPU-driven renderer.
+- A separate WebGL2 renderer with its own passes and shaders: every material, shadow and overlay change would be made twice.
 
-Consequences: users in those gaps get no browser view.
+Consequences: a new pass must run within WebGPU core limits, and D38 says what it needs to run on WebGL2 too.
 
 Sources: [research/renderer-core.md](research/renderer-core.md).
 
@@ -100,9 +102,8 @@ Sources: [research/renderer-core.md](research/renderer-core.md).
 fun device_limits() -> policy
 decision D2
   infer device_limits(webgpu_default)
-  forbid renderer_backend(webgl2)
-  at crates/dt-viewer/src/stage.rs "required_features: wgpu::Features::empty()"
-  at crates/dt-viewer/src/stage.rs "required_limits: wgpu::Limits::default()"
+  at crates/dt-viewer/src/gpu.rs "required_features: wgpu::Features::empty()"
+  at crates/dt-viewer/src/gpu.rs "device_with(&adapter, wgpu::Limits::default())"
 ```
 
 ## D3. Cluster vertex pulling and a visibility buffer
@@ -529,7 +530,7 @@ decision D20
   infer shadow_cascades(4)
   require shadow_cull(cluster) => mesh_draw_scheme(cluster_vertex_pulling)
   at crates/dt-renderer/src/shadow.rs "CASCADES: usize = 4"
-  at crates/dt-renderer/src/renderer.rs "self.cull(encoder, &self.shadow, k + 1)"
+  at crates/dt-renderer/src/renderer.rs "cull(encoder, k + 1);"
 ```
 
 ## D21. Image-based lighting with the sun extracted from the environment
@@ -904,7 +905,7 @@ Alternatives:
 - Trimesh shapes: parry has no trimesh-trimesh contact query, and hulls are within the tolerance needed.
 - A new instance-transform message for poses: signals reuse the store, batches and the motion path.
 
-Consequences: only moving bodies are visited, and an idle step skips rapier (0.01 ms). On an Apple M1 Pro (release), the 20 000-part factory with `documents/physics.json` has 2 532 bodies; with all 32 robots moving and 20 crates falling a step takes 0.41 ms p50 back to back and 2.2 to 2.4 ms p50 (4 to 5 ms p95) at the runtime's pace, as the CPU wakes from the 16 ms sleep with a lower clock and cold caches. A fence grid is a solid panel, and kinematic bodies pass through static parts while reporting the contact. The browser build does not link rapier: only `dt-runtime` enables the `dt-sim` `rigid` feature.
+Consequences: only moving bodies are visited, and an idle step skips rapier (0.01 ms). On an Apple M1 Pro (release), the 20 000-part factory with `documents/physics.json` has 2 532 bodies; with all 32 robots moving and 20 crates falling a step takes 0.41 ms p50 back to back and 2.2 to 2.4 ms p50 (4 to 5 ms p95) at the runtime's pace, as the CPU wakes from the 16 ms sleep with a lower clock and cold caches. A fence grid is a solid panel, and kinematic bodies pass through static parts while reporting the contact. Motions that run on time (`rate`, `wave`, `integrate`) follow the runtime's clock in the contact test and each viewer's own clock on screen, so such a body can be drawn away from where its contacts are found; drive a body whose contacts matter with signals. The browser build does not link rapier: only `dt-runtime` enables the `dt-sim` `rigid` feature.
 
 ```claim
 fun physics_owner() -> process
@@ -919,6 +920,42 @@ decision D35
   at crates/dt-runtime/src/physics.rs "fn run_rules("
   at crates/dt-data/src/physics.rs "pub fn pose_motions"
   at crates/dt-api/src/server.rs ".route(\"/v1/physics:impulse\", axum::routing::post(physics::impulse))"
+```
+
+## D36. Named panel looks: Material 3, ordered dither, color ramps and a device face
+
+Context: every panel had the instrument look of D26 and D28 (thin gauges, beveled buttons), varied by color, blur and glass. A document that wanted a product-style panel or a pixel look had to set a dozen fields and still got the same widgets.
+
+Decision: a style names a `preset` (`material`, `dither`, `gradient`, `device`). A preset is a set of default fields (`Preset::style`), so any field a document sets wins. A preset on a panel replaces the theme except its `seed` and `mode`, and a Material panel in a glass document gets no glass. Without a preset nothing changes.
+
+- **Material.** Color roles come from one `seed` color through the `material-colors` crate (HCT, tonal spot scheme, 2021 spec), for a `dark` or `light` `mode`. Widgets follow the Material 3 sizes: 40 px buttons, connected button groups, progress indicators with a gap and a stop dot, and its type scale. The face stays Geist, as no second font is embedded. Threshold and series colors of a document keep their hue and move to tone 80 (dark) or 40 (light), so amber stays legible on a light panel.
+- **Dither.** Fills, the background gradient, the scene behind the panel and the opening are thresholded per square cell with one 8x8 Bayer matrix, counted from the panel's corner. vello paints fills and background as nearest-sampled images with one texel per cell; the overlay shader draws the scene in a few tones and the opening. Text is never dithered.
+- **Gradient.** `ramp` is a list of colors over a widget's whole scale, so the color at the end of an arc or bar tells its level. A widget with its own colors keeps them. The default ramp gets lighter with the value and reads without color vision.
+- **Device.** Panels look like a physical instrument: a metal plate with grain and screws, a dial with a needle, recessed screens, LED bars, lamps and keys that move down when pressed. `device.finish` is `brushed` or `painted`; the background color is the color of the plate. Numbers are drawn as seven-segment digits where every character has a segment form, and as text otherwise. The grain is one generated tile per finish, so no image files are shipped.
+- **Controls.** `choice` is a row of joined buttons that write one of several values to a signal. Material, dithered, ramp and device buttons show hover and press, also when selected; instrument buttons keep their look.
+
+Alternatives:
+
+- Free fields only: Material widgets differ in shape and size, which no color field expresses.
+- Material colors written by hand per document: tones and contrast would be checked by eye, and a new brand color would mean picking nine colors again.
+- Dithering the finished panel texture in the shader: it breaks up text and thin lines.
+- Blue noise or error diffusion: noise needs a texture and has no visible pattern at 2 px cells; diffusion runs in sequence and crawls when a value moves.
+
+Consequences: `documents/styles.json` shows one panel in every look, `documents/styles-widgets.json` the other widgets, and [design-panel-styles.html](design-panel-styles.html) has images of both (`make styles-page` renders them again). Text and label colors of each preset have a contrast of at least 4.5 on its background colors, on the lightest dithered scene tone and on the darkest and lightest shade of a device plate, by unit test; a document's own colors are not checked. Dithered panels are drawn on whole pixels, except world panels that distance shrinks and panels on a `surface`, whose cells are resampled. Material, device and dithered fills ignore `ramp`. The Bayer matrix exists twice, in `dither.rs` and `overlay.wgsl`, and has to stay the same in both.
+
+```claim
+decision D36
+  infer panel_look(preset)
+  infer dither_threshold(bayer8)
+  infer material_colors(seed)
+  require panel_look(preset) => panel_content(widget_tree)
+  at crates/dt-data/src/ui.rs "pub fn layered("
+  at crates/dt-ui/src/material.rs "pub fn from_seed("
+  at crates/dt-ui/src/dither.rs "pub fn threshold("
+  at crates/dt-renderer/src/shaders/overlay.wgsl "fn dithered_scene("
+  at crates/dt-ui/src/widgets.rs "fn ramp_fill("
+  at crates/dt-ui/src/device.rs "fn plate("
+  at crates/dt-viewer/src/present.rs "fn preset_text_reads_on_every_color_its_panel_can_show"
 ```
 
 ## D37. Forces from document entries, and contact forces from the solver
@@ -953,4 +990,46 @@ decision D37
   at crates/dt-sim/src/rigid.rs "fn solved_impulse("
   at crates/dt-runtime/src/physics.rs "fn check_springs("
   at crates/dt-runtime/src/physics.rs "fn buttons(&mut self)"
+```
+
+## D38. WebGL2 fallback with CPU culling over data textures
+
+Context: the viewer and the `<digital-twin>` element failed to start in a browser without WebGPU (the gaps listed in D2, and any page not served over https or from localhost). The owner asked for a WebGL2 fallback: the 3D scene first, panels after it. This replaces the part of D2 that ruled WebGL2 out. WebGL2 has no storage buffers, no compute and no indirect draws, which the cull, the particle solver and the panel painter (vello) use.
+
+Decision: one renderer with two tiers. `Tier::of` reads the tier from the device limits.
+
+- **Tables.** Shaders read instances, meshes, clusters, vertices, triangles, materials and the visible list through `load_*` functions. `Tier::Core` links `fetch_storage.wgsl` (storage buffers), `Tier::WebGl2` `fetch_texture.wgsl` (integer textures 2048 texels wide). The raster, shading and outline shaders are the same source on both.
+- **Culling.** `cull.rs` runs the tests of `select.wgsl` and `cull.wgsl` on the CPU (frustum, minimum size, LOD, cluster frustum) for the camera and every cascade, and writes one visible list. It runs again only when a view or an instance changed. Each pass then draws once per cluster size class.
+- **Other passes.** The environment bake, ambient occlusion and picking are fragment passes on both tiers.
+- **Depth.** wgpu's GL backend gives a depth texture GL's default mipmapped filter, which leaves it incomplete, so `textureLoad` returns 0. Shaders that run on WebGL2 read depth with `textureSampleLevel` through a non-filtering nearest sampler.
+- **Particles.** Without compute, `ParticleSolver` steps at most 16 384 particles on the CPU with a port of `advect.wgsl`. Warm-up is spread over frames at 8 ms each.
+- **Choice of backend.** `dt_viewer::gpu::Gpu::open` takes `auto`, `webgpu` or `webgl`. `auto` tries WebGPU and falls back with a warning in the log. The option is `--backend` in the viewer and the `backend` attribute on the element. A canvas keeps the first context type it is given, so the WebGPU surface is made only after a device exists, and the element makes a new canvas on each restart. Natively `webgl` runs the WebGL2 code path on the platform's API.
+
+Alternatives:
+
+- A second renderer for WebGL2: two sets of material, shadow and overlay shaders to keep equal.
+- One draw per mesh with instancing: draw count grows with meshes and LODs, and the cluster shading path could not be shared.
+- Uniform buffers for the tables: WebGL2 guarantees 16 KB per binding, 256 instances.
+- Transform feedback for particles: wgpu does not expose it.
+- A second wasm module with only WebGL2: saves WebGPU users the download below, but both builds have to be published and picked before loading.
+
+Consequences: UI panels are not drawn on WebGL2 and `panels()` returns an empty list; their painter needs a replacement without compute. The overlay shader still reads depth with `textureLoad` and has to follow the depth rule then. The dt-web module grows from 9.2 to 13.3 MB (2.4 to 3.6 MB gzipped) for every browser. On the development machine (Apple M1 Pro, Chrome, camera orbiting, so the CPU culls every frame) the median frame at 1920x1080 is 8.3 ms at 20 000 parts and 8.7 ms at 100 000, the same as WebGPU within 0.2 ms. At 3840x2160 it is 30 and 34 ms, against 24 and 28 ms with WebGPU. The cull takes about 1 ms of CPU time a frame at 20 000 parts and 4 ms at 100 000. GL maps clip depth from [-1, 1], which loses most of the reverse-Z precision far away: by calculation a recovered distance is off by up to 5 mm at 100 m and 84 mm at 400 m, so surfaces closer together than that can flicker and picked positions carry the same error. `make webgl-check` compares the named views: at most 0.02% of pixels differ by more than 8 of 255 from WebGPU.
+
+```claim
+fun cull_processor(tier) -> processor
+fun scene_table(tier) -> storage
+decision D38
+  infer cull_processor(core, gpu)
+  infer cull_processor(webgl2, cpu)
+  infer scene_table(core, storage_buffer)
+  infer scene_table(webgl2, data_texture)
+  infer browser_fallback(webgl2)
+  infer cpu_particle_limit(16384)
+  forbid panel_painter(webgl2)
+  at crates/dt-renderer/src/table.rs "pub fn of(device: &wgpu::Device) -> Self"
+  at crates/dt-renderer/src/cull.rs "pub struct CpuCull"
+  at crates/dt-renderer/src/renderer.rs "fn shaders_translate_for_webgl2"
+  at crates/dt-sim/src/particles.rs "pub const MAX_CPU_PARTICLES: u32 = 16_384"
+  at crates/dt-viewer/src/gpu.rs "drawing with WebGL2"
+  at packages/web/src/element.ts "this.getAttribute(\"backend\")"
 ```
