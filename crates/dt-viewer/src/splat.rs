@@ -26,8 +26,9 @@ impl Asset for Splats {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn read(name: &str, bytes: &[u8]) -> anyhow::Result<Self> {
-        Splats::from_bytes(name, bytes)
+    async fn fetch(url: String, name: String) -> anyhow::Result<Self> {
+        let bytes = g1_common::web::fetch_bytes(&url).await.map_err(anyhow::Error::msg)?;
+        Splats::from_bytes(&name, &bytes)
     }
 }
 

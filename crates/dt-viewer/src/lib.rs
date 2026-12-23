@@ -17,6 +17,7 @@ mod shape;
 pub mod sim;
 pub mod splat;
 pub mod stage;
+mod stream;
 pub mod twin;
 
 pub use assets::{AssetFolder, Assets};

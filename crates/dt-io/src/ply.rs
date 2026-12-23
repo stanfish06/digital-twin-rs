@@ -278,9 +278,9 @@ pub fn read(bytes: &[u8]) -> Result<PointCloud> {
         out.positions.push(xyz.map(get));
         if let Some(c) = rgb {
             out.rgb.push(c.map(|i| match v.props[i].kind {
-                Kind::F32 | Kind::F64 => (get(i).clamp(0.0, 1.0) * 255.0).round() as u8,
-                Kind::U16 => (get(i) / 257.0).round() as u8,
-                _ => get(i).clamp(0.0, 255.0) as u8,
+                Kind::F32 | Kind::F64 => (get(i).clamp(0.0, 1.0) * 255.0).round() as u16,
+                Kind::U16 => (get(i) / 257.0).round() as u16,
+                _ => get(i).clamp(0.0, 255.0) as u16,
             }));
         }
         if let Some(i) = intensity {
@@ -330,7 +330,7 @@ mod tests {
         for f in files {
             let c = read(&f).unwrap();
             assert_eq!(c.positions, want.map(|w| w.0));
-            assert_eq!(c.rgb, want.map(|w| w.1));
+            assert_eq!(c.rgb, want.map(|w| w.1.map(u16::from)));
             assert!(c.intensity.is_empty() && c.class.is_empty());
         }
     }

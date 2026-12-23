@@ -50,6 +50,52 @@ pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     Ok(js_sys::Uint8Array::new(&buf).to_vec())
 }
 
+/// GETs the bytes in `range` of a file. A server that knows no ranges sends the whole file; it is
+/// returned as the second kind, unless it is larger than `most`.
+pub async fn fetch_range(url: &str, range: std::ops::Range<u64>, most: u64) -> Result<Fetched, String> {
+    let headers = web_sys::Headers::new().map_err(js_err)?;
+    let asked = format!("bytes={}-{}", range.start, range.end.saturating_sub(1));
+    headers.set("Range", &asked).map_err(js_err)?;
+    let init = web_sys::RequestInit::new();
+    init.set_headers(&headers);
+    let resp: web_sys::Response = JsFuture::from(window()?.fetch_with_str_and_init(url, &init))
+        .await
+        .map_err(js_err)?
+        .dyn_into()
+        .map_err(js_err)?;
+    let whole = resp.status() == 200;
+    if !resp.ok() {
+        return Err(format!("GET {url}: HTTP {}", resp.status()));
+    }
+    // Checked before the body is held in memory.
+    let length = resp.headers().get("Content-Length").ok().flatten();
+    let length: Option<u64> = length.and_then(|n| n.parse().ok());
+    if whole && length.is_none_or(|n| n > most) {
+        return Err(format!(
+            "GET {url}: the server does not send parts of files (HTTP ranges)"
+        ));
+    }
+    if !whole && length.is_some_and(|n| n != range.end - range.start) {
+        return Err(format!("GET {url}: the file ends before {asked} does"));
+    }
+    let buf = JsFuture::from(resp.array_buffer().map_err(js_err)?)
+        .await
+        .map_err(js_err)?;
+    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+    if whole {
+        return Ok(Fetched::Whole(bytes));
+    }
+    if bytes.len() as u64 != range.end - range.start {
+        return Err(format!("GET {url}: {} bytes for {asked}", bytes.len()));
+    }
+    Ok(Fetched::Part(bytes))
+}
+
+pub enum Fetched {
+    Part(Vec<u8>),
+    Whole(Vec<u8>),
+}
+
 /// Starts a POST and returns its promise without waiting.
 fn start_post(path: &str, body: &[u8]) -> Result<js_sys::Promise, String> {
     let init = web_sys::RequestInit::new();

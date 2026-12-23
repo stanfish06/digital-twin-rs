@@ -2975,7 +2975,10 @@ dependencies = [
  "clap",
  "fastrand",
  "glam 0.33.12",
+ "las",
+ "parry3d",
  "png",
+ "rayon",
  "serde",
  "serde_json",
 ]

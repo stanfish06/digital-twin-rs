@@ -7,7 +7,7 @@
 
 use crate::layer::{LayerManager, PER_FRAME};
 use crate::map::MapManager;
-use crate::scan::ScanManager;
+use crate::scan::{Domain, ScanManager};
 use crate::splat::SplatManager;
 use crate::twin::Twin;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,7 +27,8 @@ pub enum AssetFolder {
     /// A directory. Point clouds other than `.dtscan` are converted when they load.
     #[cfg(not(target_arch = "wasm32"))]
     Dir(std::path::PathBuf),
-    /// A URL that holds `.dtscan` and splat files.
+    /// A URL that holds `.dtscan` and splat files. Large scans need a server that sends parts of files
+    /// (HTTP ranges).
     #[cfg(target_arch = "wasm32")]
     Url(String),
 }
@@ -37,7 +38,7 @@ pub(crate) trait Asset: Sized + Send + 'static {
     #[cfg(not(target_arch = "wasm32"))]
     fn open(path: &std::path::Path) -> anyhow::Result<Self>;
     #[cfg(target_arch = "wasm32")]
-    fn read(name: &str, bytes: &[u8]) -> anyhow::Result<Self>;
+    fn fetch(url: String, name: String) -> impl Future<Output = anyhow::Result<Self>>;
 }
 
 enum File<T> {
@@ -69,12 +70,19 @@ impl<R: Asset, T> Library<R, T> {
         }
     }
 
-    /// Requests the files that are not here yet and drops those not in `names`. A file that failed
-    /// gets another try: it may be there now. `Tier::WebGl2` draws no such files, so there every
-    /// one fails without a request.
-    pub fn want<'a>(&mut self, names: impl Iterator<Item = &'a str> + Clone, tier: Tier) {
-        self.files
-            .retain(|name, f| !matches!(f, File::Failed(_)) && names.clone().any(|n| n == name));
+    /// Requests the files that are not here yet and returns those not in `names`, which it drops. A
+    /// file that failed gets another try: it may be there now. `Tier::WebGl2` draws no such files, so
+    /// there every one fails without a request.
+    pub fn want<'a>(&mut self, names: impl Iterator<Item = &'a str> + Clone, tier: Tier) -> Vec<T> {
+        let gone = self
+            .files
+            .extract_if(|name, f| matches!(f, File::Failed(_)) || names.clone().all(|n| n != name));
+        let dropped = gone
+            .filter_map(|(_, f)| match f {
+                File::Ready(t) => Some(t),
+                _ => None,
+            })
+            .collect();
         for name in names {
             if !self.files.contains_key(name) {
                 self.requests += 1;
@@ -87,6 +95,7 @@ impl<R: Asset, T> Library<R, T> {
                 }
             }
         }
+        dropped
     }
 
     /// Takes in the files that finished loading and returns their names.
@@ -117,6 +126,28 @@ impl<R: Asset, T> Library<R, T> {
             Some(File::Ready(t)) => Some(t),
             _ => None,
         }
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut T> {
+        match self.files.get_mut(name) {
+            Some(File::Ready(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The files that are ready.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.files.values().filter_map(|f| match f {
+            File::Ready(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.files.values_mut().filter_map(|f| match f {
+            File::Ready(t) => Some(t),
+            _ => None,
+        })
     }
 
     pub fn is_loading(&self, name: &str) -> bool {
@@ -162,10 +193,7 @@ impl<R: Asset, T> Library<R, T> {
             AssetFolder::Url(base) => {
                 let url = format!("{base}/{name}");
                 wasm_bindgen_futures::spawn_local(async move {
-                    let result = match g1_common::web::fetch_bytes(&url).await {
-                        Ok(bytes) => R::read(&name, &bytes).map_err(|e| format!("{e:#}")),
-                        Err(e) => Err(e.to_string()),
-                    };
+                    let result = R::fetch(url, name.clone()).await.map_err(|e| format!("{e:#}"));
                     let _ = tx.send((name, request, result));
                 });
             }
@@ -240,7 +268,7 @@ impl Assets {
         twin: &mut Twin,
         sun: Vec3,
     ) {
-        self.scans.sync(device, renderer, twin);
+        self.scans.sync(device, queue, renderer, twin);
         let tier = renderer.tier();
         let splats = self.splats.sync(device, queue, tier, twin);
         // `Tier::WebGl2` draws no splats and so no shapes. Shapes that change all the time would make
@@ -264,9 +292,14 @@ impl Assets {
         self.scans.loading() || self.splats.loading() || self.layers.working()
     }
 
-    /// A file that blocks particles is still loading.
-    pub fn obstacles_loading(&self) -> bool {
-        self.scans.obstacles_loading() || self.splats.obstacles_loading()
+    /// Whether `obstacles` can answer for `domains`. Asks for what is missing.
+    pub fn obstacles_ready(&mut self, domains: &[Domain]) -> bool {
+        self.scans.obstacles_ready(domains) && !self.splats.obstacles_loading()
+    }
+
+    /// The solvers are built: frees what was loaded for `obstacles`.
+    pub fn obstacles_done(&mut self) {
+        self.scans.obstacles_done();
     }
 
     /// Changes whenever `obstacles` would. Both numbers only grow, so their sum does too.
@@ -275,9 +308,9 @@ impl Assets {
     }
 
     /// Grid cells of a simulation domain that entries marked `obstacle` fill.
-    pub fn obstacles(&self, lo: Vec3, hi: Vec3, dims: [u32; 3]) -> Vec<ObstacleBox> {
-        let mut out = self.scans.obstacles(lo, hi, dims);
-        out.extend(self.splats.obstacles(lo, hi, dims));
+    pub fn obstacles(&self, domain: &Domain) -> Vec<ObstacleBox> {
+        let mut out = self.scans.obstacles(domain);
+        out.extend(self.splats.obstacles(domain.0, domain.1, domain.2));
         out
     }
 

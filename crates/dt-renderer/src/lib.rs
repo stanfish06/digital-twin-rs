@@ -30,7 +30,9 @@ pub use renderer::{
     ParticleCloud, ParticleColorBy, Path, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SELECTED,
     ScanHit, Settings, SplatHit,
 };
-pub use scan::{SCAN_CHUNK_DISKS, ScanBuffers, ScanChunk, ScanColorBy, ScanDraw, ScanStats};
+pub use scan::{
+    SCAN_CHUNK_DISKS, ScanChunk, ScanColorBy, ScanDraw, ScanKey, ScanNode, ScanPoolFull, ScanStats, ScanTree,
+};
 pub use scene::{GpuCluster, GpuInstance, GpuLod, GpuMesh, InstanceInput, MeshInput, RenderScene};
 #[cfg(not(target_arch = "wasm32"))]
 pub use scene::{PrepOptions, build};
