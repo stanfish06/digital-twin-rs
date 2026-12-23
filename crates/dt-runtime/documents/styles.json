@@ -1,0 +1,892 @@
+{
+  "bindings": [
+    {
+      "id": "motor-temp",
+      "select": {
+        "family": "motor"
+      },
+      "source": "line/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [
+            60,
+            "#77AC30"
+          ],
+          [
+            80,
+            "#EDB120"
+          ]
+        ],
+        "else": "#A2142F"
+      },
+      "target": "color",
+      "opacity": 0.85
+    },
+    {
+      "id": "cabinet-alarm-outline",
+      "select": {
+        "family": "cabinet"
+      },
+      "source": "line/cabinet/{n}/alarm",
+      "map": {
+        "thresholds": [
+          [
+            0.5,
+            "#00000000"
+          ]
+        ],
+        "else": "#FF453A"
+      },
+      "target": "outline"
+    },
+    {
+      "id": "motor-hot-outline",
+      "select": {
+        "family": "motor"
+      },
+      "source": "line/motor/{n}/temp",
+      "map": {
+        "thresholds": [
+          [
+            85,
+            "#00000000"
+          ]
+        ],
+        "else": "#EDB120"
+      },
+      "target": "outline"
+    }
+  ],
+  "theme": {
+    "preset": "material",
+    "mode": "dark",
+    "seed": "#4DBEEE"
+  },
+  "panels": [
+    {
+      "id": "material-light",
+      "title": "Material light",
+      "place": {
+        "hud": "top-left"
+      },
+      "style": {
+        "mode": "light"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/44/temp",
+                "label": "Motor 44",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [
+                      60,
+                      "#77AC30"
+                    ],
+                    [
+                      80,
+                      "#EDB120"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "width": 128
+              },
+              {
+                "chart": [
+                  "line/belt/speed"
+                ],
+                "label": "Belt speed",
+                "unit": "m/s",
+                "window": 60,
+                "min": 0,
+                "max": 1.4,
+                "fill": true,
+                "width": 220,
+                "grow": 1
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "bar": "agv/0/battery",
+            "label": "AGV 0 battery",
+            "unit": "%",
+            "digits": 0,
+            "min": 0,
+            "max": 100
+          },
+          {
+            "status": "agv/0/state",
+            "label": "AGV 0",
+            "states": [
+              [
+                1,
+                "Driving"
+              ],
+              [
+                2,
+                "Blocked"
+              ]
+            ],
+            "colors": {
+              "thresholds": [
+                [
+                  1.5,
+                  "#77AC30"
+                ]
+              ],
+              "else": "#EDB120"
+            }
+          },
+          {
+            "label": "Motors above 80 °C",
+            "count": "line/motor/*/temp",
+            "above": 80
+          },
+          {
+            "choice": "local/line/mode",
+            "options": [
+              [
+                0,
+                "Auto"
+              ],
+              [
+                1,
+                "Manual"
+              ],
+              [
+                2,
+                "Hold"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "material-dark",
+      "title": "Material dark",
+      "place": {
+        "hud": "top"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/44/temp",
+                "label": "Motor 44",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [
+                      60,
+                      "#77AC30"
+                    ],
+                    [
+                      80,
+                      "#EDB120"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "width": 128
+              },
+              {
+                "chart": [
+                  "line/belt/speed"
+                ],
+                "label": "Belt speed",
+                "unit": "m/s",
+                "window": 60,
+                "min": 0,
+                "max": 1.4,
+                "fill": true,
+                "width": 220,
+                "grow": 1
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "bar": "agv/0/battery",
+            "label": "AGV 0 battery",
+            "unit": "%",
+            "digits": 0,
+            "min": 0,
+            "max": 100
+          },
+          {
+            "status": "agv/0/state",
+            "label": "AGV 0",
+            "states": [
+              [
+                1,
+                "Driving"
+              ],
+              [
+                2,
+                "Blocked"
+              ]
+            ],
+            "colors": {
+              "thresholds": [
+                [
+                  1.5,
+                  "#77AC30"
+                ]
+              ],
+              "else": "#EDB120"
+            }
+          },
+          {
+            "label": "Motors above 80 °C",
+            "count": "line/motor/*/temp",
+            "above": 80
+          },
+          {
+            "choice": "local/line/mode",
+            "options": [
+              [
+                0,
+                "Auto"
+              ],
+              [
+                1,
+                "Manual"
+              ],
+              [
+                2,
+                "Hold"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "dither",
+      "title": "Dither",
+      "place": {
+        "hud": "top-right"
+      },
+      "style": {
+        "preset": "dither"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/44/temp",
+                "label": "Motor 44",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [
+                      60,
+                      "#77AC30"
+                    ],
+                    [
+                      80,
+                      "#EDB120"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "width": 128
+              },
+              {
+                "chart": [
+                  "line/belt/speed"
+                ],
+                "label": "Belt speed",
+                "unit": "m/s",
+                "window": 60,
+                "min": 0,
+                "max": 1.4,
+                "fill": true,
+                "width": 220,
+                "grow": 1
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "bar": "agv/0/battery",
+            "label": "AGV 0 battery",
+            "unit": "%",
+            "digits": 0,
+            "min": 0,
+            "max": 100
+          },
+          {
+            "status": "agv/0/state",
+            "label": "AGV 0",
+            "states": [
+              [
+                1,
+                "Driving"
+              ],
+              [
+                2,
+                "Blocked"
+              ]
+            ],
+            "colors": {
+              "thresholds": [
+                [
+                  1.5,
+                  "#77AC30"
+                ]
+              ],
+              "else": "#EDB120"
+            }
+          },
+          {
+            "label": "Motors above 80 °C",
+            "count": "line/motor/*/temp",
+            "above": 80
+          },
+          {
+            "choice": "local/line/mode",
+            "options": [
+              [
+                0,
+                "Auto"
+              ],
+              [
+                1,
+                "Manual"
+              ],
+              [
+                2,
+                "Hold"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "gradient",
+      "title": "Gradient",
+      "place": {
+        "hud": "bottom-left"
+      },
+      "style": {
+        "preset": "gradient"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/44/temp",
+                "label": "Motor 44",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "width": 128
+              },
+              {
+                "chart": [
+                  "line/belt/speed"
+                ],
+                "label": "Belt speed",
+                "unit": "m/s",
+                "window": 60,
+                "min": 0,
+                "max": 1.4,
+                "fill": true,
+                "width": 220,
+                "grow": 1
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "bar": "agv/0/battery",
+            "label": "AGV 0 battery",
+            "unit": "%",
+            "digits": 0,
+            "min": 0,
+            "max": 100
+          },
+          {
+            "status": "agv/0/state",
+            "label": "AGV 0",
+            "states": [
+              [
+                1,
+                "Driving"
+              ],
+              [
+                2,
+                "Blocked"
+              ]
+            ],
+            "colors": {
+              "thresholds": [
+                [
+                  1.5,
+                  "#77AC30"
+                ]
+              ],
+              "else": "#EDB120"
+            }
+          },
+          {
+            "label": "Motors above 80 °C",
+            "count": "line/motor/*/temp",
+            "above": 80
+          },
+          {
+            "choice": "local/line/mode",
+            "options": [
+              [
+                0,
+                "Auto"
+              ],
+              [
+                1,
+                "Manual"
+              ],
+              [
+                2,
+                "Hold"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "device-painted",
+      "title": "Device, painted",
+      "place": {
+        "hud": "bottom"
+      },
+      "style": {
+        "preset": "device",
+        "device": {
+          "finish": "painted"
+        },
+        "background": "#33403C",
+        "text": "#F2F4F2",
+        "label": "#C9D1CD"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/44/temp",
+                "label": "Motor 44",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [
+                      60,
+                      "#77AC30"
+                    ],
+                    [
+                      80,
+                      "#EDB120"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "width": 128
+              },
+              {
+                "chart": [
+                  "line/belt/speed"
+                ],
+                "label": "Belt speed",
+                "unit": "m/s",
+                "window": 60,
+                "min": 0,
+                "max": 1.4,
+                "fill": true,
+                "width": 220,
+                "grow": 1
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "bar": "agv/0/battery",
+            "label": "AGV 0 battery",
+            "unit": "%",
+            "digits": 0,
+            "min": 0,
+            "max": 100
+          },
+          {
+            "status": "agv/0/state",
+            "label": "AGV 0",
+            "states": [
+              [
+                1,
+                "Driving"
+              ],
+              [
+                2,
+                "Blocked"
+              ]
+            ],
+            "colors": {
+              "thresholds": [
+                [
+                  1.5,
+                  "#77AC30"
+                ]
+              ],
+              "else": "#EDB120"
+            }
+          },
+          {
+            "label": "Motors above 80 °C",
+            "count": "line/motor/*/temp",
+            "above": 80
+          },
+          {
+            "choice": "local/line/mode",
+            "options": [
+              [
+                0,
+                "Auto"
+              ],
+              [
+                1,
+                "Manual"
+              ],
+              [
+                2,
+                "Hold"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "device",
+      "title": "Device",
+      "place": {
+        "hud": "bottom-right"
+      },
+      "style": {
+        "preset": "device"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/44/temp",
+                "label": "Motor 44",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [
+                      60,
+                      "#77AC30"
+                    ],
+                    [
+                      80,
+                      "#EDB120"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "width": 128
+              },
+              {
+                "chart": [
+                  "line/belt/speed"
+                ],
+                "label": "Belt speed",
+                "unit": "m/s",
+                "window": 60,
+                "min": 0,
+                "max": 1.4,
+                "fill": true,
+                "width": 220,
+                "grow": 1
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "bar": "agv/0/battery",
+            "label": "AGV 0 battery",
+            "unit": "%",
+            "digits": 0,
+            "min": 0,
+            "max": 100
+          },
+          {
+            "status": "agv/0/state",
+            "label": "AGV 0",
+            "states": [
+              [
+                1,
+                "Driving"
+              ],
+              [
+                2,
+                "Blocked"
+              ]
+            ],
+            "colors": {
+              "thresholds": [
+                [
+                  1.5,
+                  "#77AC30"
+                ]
+              ],
+              "else": "#EDB120"
+            }
+          },
+          {
+            "label": "Motors above 80 °C",
+            "count": "line/motor/*/temp",
+            "above": 80
+          },
+          {
+            "choice": "local/line/mode",
+            "options": [
+              [
+                0,
+                "Auto"
+              ],
+              [
+                1,
+                "Manual"
+              ],
+              [
+                2,
+                "Hold"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "motor-info",
+      "title": "Motor {n}",
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "gauge": "line/motor/{n}/temp",
+                "label": "Temperature",
+                "unit": "°C",
+                "min": 20,
+                "max": 100,
+                "digits": 1,
+                "colors": {
+                  "thresholds": [
+                    [
+                      60,
+                      "#77AC30"
+                    ],
+                    [
+                      80,
+                      "#EDB120"
+                    ]
+                  ],
+                  "else": "#FF453A"
+                },
+                "width": 120
+              },
+              {
+                "chart": [
+                  {
+                    "signal": "line/motor/{n}/temp",
+                    "color": "#4DBEEE"
+                  }
+                ],
+                "label": "Last 60 s",
+                "unit": "°C",
+                "window": 60,
+                "min": 20,
+                "max": 100,
+                "fill": true,
+                "width": 220,
+                "grow": 1
+              }
+            ],
+            "gap": 12
+          },
+          {
+            "label": "Temperature",
+            "signal": "line/motor/{n}/temp",
+            "unit": "°C",
+            "digits": 1,
+            "colors": {
+              "thresholds": [
+                [
+                  60,
+                  "#77AC30"
+                ],
+                [
+                  80,
+                  "#EDB120"
+                ]
+              ],
+              "else": "#FF453A"
+            }
+          },
+          {
+            "label": "Part",
+            "text": "{part}"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cabinet-info",
+      "title": "Cabinet {n}",
+      "style": {
+        "preset": "dither"
+      },
+      "rows": [
+        {
+          "status": "line/cabinet/{n}/door",
+          "label": "Door",
+          "states": [
+            [
+              0,
+              "Closed"
+            ],
+            [
+              1,
+              "Open"
+            ]
+          ],
+          "colors": {
+            "thresholds": [
+              [
+                0.5,
+                "#77AC30"
+              ]
+            ],
+            "else": "#EDB120"
+          }
+        },
+        {
+          "status": "line/cabinet/{n}/alarm",
+          "label": "Alarm",
+          "states": [
+            [
+              0,
+              "OK"
+            ],
+            [
+              1,
+              "Alarm"
+            ]
+          ],
+          "colors": {
+            "thresholds": [
+              [
+                0.5,
+                "#77AC30"
+              ]
+            ],
+            "else": "#FF453A"
+          }
+        },
+        {
+          "status": "local/cabinet/{n}/ack",
+          "label": "Acknowledged",
+          "states": [
+            [
+              0,
+              "No"
+            ],
+            [
+              1,
+              "Yes"
+            ]
+          ],
+          "colors": {
+            "thresholds": [
+              [
+                0.5,
+                "#A0A6AF"
+              ]
+            ],
+            "else": "#4DBEEE"
+          }
+        },
+        {
+          "button": "Acknowledge",
+          "do": [
+            {
+              "toggle": "local/cabinet/{n}/ack"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "motor"
+      },
+      "do": [
+        {
+          "open": "motor-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "cabinet"
+      },
+      "do": [
+        {
+          "open": "cabinet-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
+    }
+  ]
+}

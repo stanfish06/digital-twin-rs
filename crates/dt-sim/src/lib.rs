@@ -11,7 +11,7 @@ pub mod scheduler;
 pub mod solver;
 
 pub use field::{FieldDesc, FieldKind, ParamDesc, ProbeDesc, Provenance};
-pub use obstacle::{ObstacleBox, ObstacleSdf};
+pub use obstacle::{ObstacleBox, ObstacleSdf, occupied_cells};
 pub use particles::{
     Emitter, MAX_EMITTERS, MAX_PROBES, ParticleConfig, ParticleRecord, ParticleSolver, ParticleStats, WindParams,
     curl_noise_cpu, evaluate_flow_cpu,

@@ -10,6 +10,10 @@ const part = document.querySelector<HTMLInputElement>("#part")!;
 const noisy = document.querySelector<HTMLInputElement>("#noisy")!;
 const log = document.querySelector<HTMLOListElement>("#events")!;
 
+// ?backend=webgl (or webgpu) forces one graphics API.
+const backend = new URLSearchParams(location.search).get("backend");
+if (backend) twin.setAttribute("backend", backend);
+
 twin.load(doc);
 twin.addEventListener("twin-error", (e) => console.error(e.detail));
 

@@ -101,8 +101,9 @@ impl World {
             }
         };
         self.states.mark_all();
-        // Preserve integrated motion state across HUD-only document reloads.
-        if document.motions != self.document.motions || document.physics != self.document.physics {
+        // Integrated motions keep their state unless the reload changes a motion: the panels or
+        // the physics settings alone do not.
+        if document.all_motions() != self.document.all_motions() {
             self.load_motions(&document);
         }
         self.open = document
@@ -266,10 +267,9 @@ impl World {
         let Some(spec) = self.document.panels.iter().find(|p| p.id == panel) else {
             return;
         };
-        let Some(Node::Button { actions, .. }) = spec.node_at(&path) else {
+        let Some((_, actions)) = spec.pressed(&path) else {
             return;
         };
-        let actions = actions.clone();
         let subject = self.event_part(e);
         for a in &actions {
             self.run(a, subject, None);
@@ -771,7 +771,7 @@ impl Twin {
             let nodes: Vec<Node> = spec.nodes().cloned().collect();
             let body = ctx.nodes(&nodes, &[], s.as_ref());
             let content = dt_ui::Content {
-                look: present::look(&spec.style.over(&w.document.theme), spec.place == Place::World),
+                look: present::look(&spec.style.layered(&w.document.theme), spec.place == Place::World),
                 title: expand_title(&spec.title, s.as_ref()),
                 body,
                 surface: spec.surface.as_ref().map(present::surface),
@@ -834,6 +834,34 @@ impl Twin {
         }
     }
 
+    /// Sends `dt.scan.click` and writes the clicked point to `scan/<id>/pick/{x,y,z}` (its
+    /// coordinates in the source file) and `scan/<id>/pick/point`, for panels to show.
+    pub fn on_scan_click(&mut self, data: serde_json::Value) {
+        self.write_pick("scan", "point", &data);
+        self.bus.emit("dt.scan.click", data);
+    }
+
+    /// The same for splats: `dt.splat.click`, `splat/<id>/pick/{x,y,z}` and `splat/<id>/pick/splat`.
+    pub fn on_splat_click(&mut self, data: serde_json::Value) {
+        self.write_pick("splat", "splat", &data);
+        self.bus.emit("dt.splat.click", data);
+    }
+
+    /// `index` names the field of `data` that holds the point's place in the file.
+    fn write_pick(&mut self, kind: &str, index: &str, data: &serde_json::Value) {
+        let id = if kind == "scan" { &data["scan"] } else { &data["splats"] };
+        let (Some(id), Some(p)) = (id.as_str(), data["source_position"].as_array()) else {
+            return;
+        };
+        let mut signals: Vec<(String, f64)> = ["x", "y", "z"]
+            .iter()
+            .zip(p)
+            .filter_map(|(axis, v)| Some((format!("{kind}/{id}/pick/{axis}"), v.as_f64()?)))
+            .collect();
+        signals.extend(data[index].as_f64().map(|v| (format!("{kind}/{id}/pick/{index}"), v)));
+        self.write(signals.iter().map(|(k, v)| (k.as_str(), *v)), crate::sim::unix_now_ns());
+    }
+
     /// A click on a panel button at node `path` of panel `key`.
     pub fn press(&mut self, key: &str, path: &[usize]) {
         let w = &self.world;
@@ -847,10 +875,8 @@ impl Twin {
             .panels
             .iter()
             .find(|p| p.id == key)
-            .and_then(|p| match p.node_at(path) {
-                Some(Node::Button { button, .. }) => Some(button.clone()),
-                _ => None,
-            });
+            .and_then(|p| p.pressed(path))
+            .map(|(label, _)| label);
         self.bus.emit(
             "dt.ui.button",
             serde_json::json!({
@@ -969,6 +995,31 @@ mod tests {
 
         let doc_c: Document = serde_json::from_str(r#"{ "motions": [] }"#).unwrap();
         twin.load_document(doc_c);
+        assert_eq!(twin.world.motion_time, None);
+    }
+
+    #[test]
+    fn a_physics_reload_resets_motions_only_when_it_changes_which_bodies_are_dynamic() {
+        let mut twin = test_twin();
+        let doc = |gravity: f32, kind: &str| -> Document {
+            serde_json::from_value(serde_json::json!({
+                "motions": [{
+                    "id": "rollers",
+                    "select": { "family": "roller" },
+                    "motion": [{ "rotate": "y", "angle": { "signal": "belt/speed", "integrate": true } }]
+                }],
+                "physics": {
+                    "gravity": [0.0, 0.0, gravity],
+                    "bodies": [{ "id": "crates", "select": { "family": "crate" }, "kind": kind }]
+                }
+            }))
+            .unwrap()
+        };
+        twin.load_document(doc(-9.81, "dynamic"));
+        twin.world.motion_time = Some(12.5);
+        twin.load_document(doc(-1.62, "dynamic"));
+        assert_eq!(twin.world.motion_time, Some(12.5));
+        twin.load_document(doc(-1.62, "static"));
         assert_eq!(twin.world.motion_time, None);
     }
 }
