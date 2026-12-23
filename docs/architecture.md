@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh.md)
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D36 and D38 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
+Records D1 to D38 and D45 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
 
 ## Scope
 
@@ -18,7 +18,7 @@ Records D1 to D36 and D38 in `design.md` give the reason for each choice. `resea
 
 **Decided.**
 
-- Targets are native desktop (Vulkan, Metal, DX12) and browser (wasm32 + WebGPU).
+- Targets are native desktop (Vulkan, Metal, DX12) and browser (wasm32 + WebGPU, with WebGL2 as the fallback).
 - The framework ships as library crates plus a runtime binary driven by a scene file.
 - First CAD sources are STEP and IGES, IFC, and tessellated formats (glTF, USD, FBX, OBJ).
 - The first twin is a factory or production line: thousands to about 1M parts, live PLC and sensor signals, local coordinates.
@@ -33,7 +33,7 @@ Records D1 to D36 and D38 in `design.md` give the reason for each choice. `resea
 - 10k to 1M signals at 1 Hz to 1 kHz.
 - "Simple physics" means signal-driven fields for visualization and what-if exploration, not certified analysis.
 
-**Out of the first version.** WebGL2, geospatial reference systems and terrain, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
+**Out of the first version.** Geospatial reference systems and terrain, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
 
 ## Processes
 
@@ -53,7 +53,7 @@ The target processes share one set of library crates. Today `dt-viewer` owns the
 |---|---|---|
 | `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
 | `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model, rigid-body contacts and offscreen rendering. Protocol adapters are planned. |
-| `dt-web` | wasm32 + WebGPU | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
+| `dt-web` | wasm32 + WebGPU or WebGL2 | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ One Cargo workspace holds every Rust crate. The table and dependency diagram bel
 | `dt-core` | Scene model, identifiers, f64 transforms, scene-file types, capability tiers | yes |
 | `dt-renderer` | wgpu renderer for meshes, points, splats, fields and labels; picking and outlines | yes |
 | `dt-ui` | Retained UI tree, layout, text shaping, glyph atlas, widgets, charts, 2D painter | yes |
-| `dt-io` | Point cloud readers, disk fit and packed scans (D38), splat readers (D9). Planned: pack reader and builder, glTF loader, COPC streaming, field readers, file and HTTP-range fetch | reader yes, builder native |
+| `dt-io` | Point cloud readers, disk fit and packed scans (D45), splat readers (D9). Planned: pack reader and builder, glTF loader, COPC streaming, field readers, file and HTTP-range fetch | reader yes, builder native |
 | `dt-data` | Signal catalog and store, derived signals, bindings, event bus | yes |
 | `dt-sim` | Fields, solver scheduler, compute solvers, rigid bodies | yes |
 | `dt-api` | Wire types, API client, API server behind the `server` feature | client yes, server no |
@@ -194,6 +194,9 @@ section "Renderer"
   depends D20
   depends D21
   depends D22
+  depends D38
+  conclude cull_processor(webgl2, cpu)
+  conclude scene_table(webgl2, data_texture)
   conclude device_limits(webgpu_default)
   conclude mesh_draw_scheme(cluster_vertex_pulling)
   conclude wgpu_major(30)
@@ -206,7 +209,7 @@ section "Renderer"
 
 `dt-renderer` is a GPU-driven renderer on wgpu. Scene data lives in GPU storage buffers and compute passes decide what to draw.
 
-**Capability tiers.** `Core` uses only WebGPU core features and default limits and runs on every target. `Native` turns on a fast path when the adapter reports the feature it needs (indirect count, 64-bit atomics, mesh shaders). Both tiers share one code path, and a fast path replaces a single pass.
+**Capability tiers.** `Core` uses only WebGPU core features and default limits and runs on every target that has them. `WebGl2` is the browser fallback without storage buffers and compute (D38): scene tables are integer textures, the CPU culls, and UI panels are not drawn yet. `Native` is planned and turns on a fast path when the adapter reports the feature it needs (indirect count, 64-bit atomics, mesh shaders). All tiers share the raster and shading shaders, and a fast path replaces a single pass.
 
 **GPU scene.** Storage buffers hold instances (transform, mesh, material, per-instance state), clusters (bounds, offsets, LOD error), quantized vertices, indices and materials. The pack builder cuts each mesh into clusters of at most 128 triangles and builds a chain of simplified LODs.
 
@@ -293,7 +296,7 @@ GPU memory is a set of fixed pools with least-recently-used eviction. Uploads st
 
 ## Point clouds and splats
 
-- **Points (D38).** `dt-io` reads LAS, LAZ, E57 and PLY and fits each point with an oriented Gaussian disk. `scan-convert` writes the result as a packed `.dtscan` file, the only form the browser loads; the native viewer also converts when it loads. `Renderer::set_scans` takes the disks and their placements. Each frame the CPU culls chunks and picks how many disks of each to draw; one pass writes depth and disk id, one adds weighted colors near that depth, and one writes their mean into HDR.
+- **Points (D45).** `dt-io` reads LAS, LAZ, E57 and PLY and fits each point with an oriented Gaussian disk. `scan-convert` writes the result as a packed `.dtscan` file, the only form the browser loads; the native viewer also converts when it loads. `Renderer::set_scans` takes the disks and their placements. Each frame the CPU culls chunks and picks how many disks of each to draw; one pass writes depth and disk id, one adds weighted colors near that depth, and one writes their mean into HDR.
 - **Scans in the viewer.** `ScanManager` follows the document's `scans`: it loads the files in the background, writes `scan/<id>/loaded` and `scan/<id>/points`, and gives `SimManager` the grid cells that scans fill.
 - **Streaming (D8, planned).** The runtime streams COPC: octree nodes are fetched by byte range, decoded on worker threads, and selected each frame by projected point spacing until a point budget is spent. A compute rasterizer is a `Native` fast path.
 - **Splats (D9).** `dt-io` reads PLY, SPZ and glTF `KHR_gaussian_splatting` into one chunked GPU layout, natively and in the browser. `Renderer::set_splats` takes the buffers and their placements. Each frame the CPU culls chunks, a compute pass projects their splats, a GPU radix sort orders them over all placements, and indexed quads blend back to front, hidden by the depth of parts and scans. The result is composited into HDR, and where splats cover most of a pixel their mean depth is written.
@@ -458,8 +461,9 @@ flowchart LR
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
 | `dt.ui.button` | `panel`, `node` (index path in the panel body), `label`, `part_id`, `instance` |
 | `dt.key.down` | `key`; Escape closes pop-up world panels (those without `at`) |
-| `dt.contact.begin` | From the runtime (D35): `a`, `b` (part id, name, family, `n`, kind, mass of dynamic bodies), `point`, `normal` (a to b), `depth`, `speed`, `sim_time` |
+| `dt.contact.begin` | From the runtime (D35): `a`, `b` (part id, name, family, `n`, kind, mass of dynamic bodies), `point`, `normal` (a to b), `depth`, `speed`, `force` (N), `sim_time` |
 | `dt.contact.end` | From the runtime: `a`, `b`, `duration`, `sim_time` |
+| `dt.force.over`, `dt.force.clear` | From the runtime (D37): `body`, `force` and `limit` in N, `sim_time` |
 
 ### API
 
@@ -492,7 +496,7 @@ The control plane is REST with JSON. The implemented routes are marked built in 
 | `/v1/model`, `/v1/model/nodes` | Built: the part model's summary, and paged walks of its containment graph, of the whole twin or of one subsystem by `root` and `depth`, with optional live fields (D33) |
 | `/v1/model/meshes`, `/v1/model/meshes/{name}` | Built: the mesh list with counts and boxes, and one mesh as binary glTF |
 | `/v1/snapshots` | Built: `POST` renders a PNG of a named view, a fitted subsystem or a given camera with live state; `GET` lists the views and the renderer's status (D34, runtime started with `--render`) |
-| `/v1/physics`, `/v1/physics/contacts` | Built: simulation status and the pairs touching now; `POST /v1/physics:impulse` and `:reset` act on dynamic bodies (D35) |
+| `/v1/physics`, `/v1/physics/contacts` | Built: simulation status and the pairs touching now with their forces; `POST /v1/physics:impulse` and `:reset` act on dynamic bodies (D35) |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
 | `/v1/stream` | Built: WebSocket upgrade for the data plane |
@@ -606,22 +610,26 @@ Three adapters implement the trait: GPU (compute passes in WGSL), CPU (user Rust
 section "Rigid bodies"
   depends D31
   depends D35
+  depends D37
   conclude physics_owner(runtime)
   conclude contact_report(event_bus)
   conclude contact_test(exact_query)
   conclude free_body_pose(signals)
+  conclude force_owner(runtime)
+  conclude force_reading(solved_impulse)
   at crates/dt-runtime/src/physics.rs "fn an_arm_swung_through_the_fence_begins_and_ends_contacts_and_latches_the_fence_alarm"
 ```
 
-With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses, steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns pairs that start or stop touching into events, rule writes and signals. No GPU; the browser build does not link rapier.
+With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses and `forces` on dynamic bodies (D37), steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns pairs that start or stop touching and forces over a limit into events, rule writes and signals. No GPU; the browser build does not link rapier.
 
 ```mermaid
 flowchart LR
   SIG["Hub signals"] --> W["RigidWorld.step"]
   CMD["impulse, reset"] --> W
-  W --> EV["dt.contact.*"]
+  BTN["dt.ui.button"] -->|"force inputs"| SIG
+  W --> EV["dt.contact.*, dt.force.*"]
   EV --> RU["rules"]
-  W --> OUT["contacts, poses"]
+  W --> OUT["contacts, forces, poses"]
   RU --> SIG
   OUT --> SIG
 ```
@@ -629,11 +637,12 @@ flowchart LR
 | `physics` field | Meaning |
 |---|---|
 | `rate_hz`, `gravity` | Default 60 Hz (at most 1000) and `[0, 0, -9.81]` m/s² |
-| `bodies` | `id`, `select` (family, mesh glob, part ids), `kind` (`auto`, `static`, `kinematic`, `dynamic`), `density`, `friction`, `restitution` |
+| `bodies` | `id`, `select` (family, mesh glob, part ids), `kind` (`auto`, `static`, `kinematic`, `dynamic`), `density`, `friction`, `restitution`, `force_limit` (N) |
+| `forces` | `id`, `select` (dynamic bodies) and one of `push` (`force`, `frame`, `at`), `spring` (`to` a `point` or `part`, `at`, `length`, `stiffness`, `damping`), `drag` (`flow`, `area`, `cd`, `density`) |
 | `ignore` | Up to 64 selection pairs that never touch |
 | `rules` | `on`, optional `select` (the subject side), `do` with `set` or `toggle` |
 
-Signals: `physics/{part_id}/contacts`, and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
+Signals: `physics/{part_id}/contacts`, `physics/{part_id}/force` (sum of its contacts' normal forces, N), and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
 
 ## Web embedding
 
@@ -641,6 +650,8 @@ Signals: `physics/{part_id}/contacts`, and `physics/{part_id}/{x,y,z,qx,qy,qz,qw
 section "Web embedding"
   depends D2
   depends D30
+  depends D38
+  conclude browser_fallback(webgl2)
   conclude common_frame_path(browser)
   conclude frame_driver(browser, stage)
   conclude browser_input(page_or_runtime)
@@ -658,12 +669,12 @@ Web applications embed the twin with the `<digital-twin>` element (`packages/web
 
 | Direction | Element API |
 |---|---|
-| Scene and look | attributes `scene` (scene file URL), `view`, `hdr`, `exposure`, `wasm` (module URL override) |
+| Scene and look | attributes `scene` (scene file URL), `view`, `hdr`, `exposure`, `wasm` (module URL override), `backend` (`auto`, `webgpu`, `webgl`) |
 | Data in, from the app | `load(document)`, `write({path: value}, time?)` |
 | Data in, from a runtime | attribute `runtime` (stream URL); the runtime sends the document and signals |
 | Commands | `select(partId)`, `focusPart(partId)`, `goTo(view)`, `emit(type, data)` |
 | Events out | `twin-event` DOM events and `on(pattern, handler)` (`*`, `dt.part.*`, or one type): part clicks (with family and `n`) and hovers, panel buttons, keys, camera moves, app events |
-| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `connected()` |
+| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `connected()`, `activeBackend()` |
 
 Calls made before the viewer is ready run in order once it is. With a runtime the twin also sends its events to the runtime. The element renders a frame only when input, data, animation or a pending pick needs one.
 
@@ -671,7 +682,7 @@ Calls made before the viewer is ready run in order once it is. With a runtime th
 
 | | Native | Browser |
 |---|---|---|
-| GPU API | Vulkan, Metal, DX12 through wgpu | WebGPU, no WebGL2 fallback |
+| GPU API | Vulkan, Metal, DX12 through wgpu | WebGPU, or WebGL2 where it is missing (D38) |
 | Threads | Window thread, async I/O runtime, worker pool for decode | One wasm32 thread plus Web Workers for decode |
 | Memory | Host RAM | 4 GiB wasm32 limit, pools sized below it |
 | Asset access | Files and HTTP | HTTP range requests |

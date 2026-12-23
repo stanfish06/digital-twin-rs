@@ -50,7 +50,7 @@ make viewer-shots
 make snapshot-check
 ```
 
-`make doctor` 还会探测 Chromium 和 Vulkan，而 macOS shell 不提供这两项工具；其中的 `dt-browser` 以 Metal 打开已安装的 Google Chrome，或 `DT_CHROMIUM` 指定的可执行文件。在此平台使用上面的版本检查命令。`make embed-dev` 构建并启动 Web 示例；用支持 WebGPU 的浏览器打开 http://127.0.0.1:5173。`make styles-check-web` 等自动化浏览器截图通过 `dt-browser` 运行；`make embed-test` 针对 Linux Chromium/Vulkan 配置。
+`make doctor` 还会探测 Chromium 和 Vulkan，而 macOS shell 不提供这两项工具；其中的 `dt-browser` 以 Metal 打开已安装的 Google Chrome，或 `DT_CHROMIUM` 指定的可执行文件。在此平台使用上面的版本检查命令。`make embed-dev` 构建并启动 Web 示例；用支持 WebGPU 的浏览器打开 http://127.0.0.1:5173。`make styles-check-web` 等自动化浏览器截图通过 `dt-browser` 运行；`make embed-test` 使用已安装的 Google Chrome。
 
 ### Windows
 
@@ -207,7 +207,7 @@ make particles-check      # 四个视角的计时帧，输出到 shots/particles
 
 ## 点云
 
-`documents/scan.json` 将一个激光扫描的房间和一个激光雷达体育场放入工厂（D38）。`make scan-viewer` 首次运行时下载并转换它们（77 MB）。
+`documents/scan.json` 将一个激光扫描的房间和一个激光雷达体育场放入工厂（D45）。`make scan-viewer` 首次运行时下载并转换它们（77 MB）。
 
 ```sh
 make scan-viewer                          # 运行 runtime 和原生查看器，显示两个扫描
@@ -251,7 +251,7 @@ make web-embed     # 构建 wasm 模块、包和示例场景
 make embed-dev     # 示例应用 http://127.0.0.1:5173
 ```
 
-Linux 上通过 dt-browser 打开，macOS 使用支持 WebGPU 的浏览器。页面包括 `/`（页面提供数据的原生 HTML）、`/react.html`（React）、`/runtime.html?runtime=ws://...`（由运行时提供数据）。
+Linux 上通过 dt-browser 打开，macOS 使用支持 WebGPU 的浏览器。页面包括 `/`（页面提供数据的原生 HTML）、`/react.html`（React）、`/runtime.html?runtime=ws://...`（由运行时提供数据）。在任一页面添加 `?backend=webgl` 或 `?backend=webgpu` 可强制使用一种图形 API；查看器的对应命令为 `make viewer-web ARGS="--backend webgl"`。`make webgl-check` 逐像素比较各命名视角的 WebGPU 与 WebGL2 图像。
 
 ## 检查
 

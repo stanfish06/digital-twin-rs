@@ -118,7 +118,8 @@ impl SplatManager {
             let gone = self.specs.iter().filter(|a| specs.iter().all(|b| a.id != b.id));
             news.extend(gone.map(|s| (s.id.clone(), 0)));
             self.specs = specs;
-            self.files.want(self.specs.iter().map(|s| s.source.as_str()));
+            self.files
+                .want(self.specs.iter().map(|s| s.source.as_str()), renderer.tier());
             self.stale = true;
         }
         let arrived = self.files.poll(|name, splats| {

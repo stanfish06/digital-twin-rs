@@ -366,8 +366,8 @@ fn fs_depth(@builtin(position) frag: vec4<f32>) -> @builtin(frag_depth) f32 {
 @group(0) @binding(1) var<uniform> pick_at: vec4<u32>;
 @group(0) @binding(2) var<storage, read> projected: array<Projected>;
 @group(0) @binding(3) var<storage, read_write> under: Under;
-// The buffer of pick.wgsl.
-@group(0) @binding(4) var<storage, read_write> out: array<u32, 8>;
+// As pick.wgsl returns it: kind 3, depth bits, splat number; all 0 where splats hide nothing.
+@group(0) @binding(4) var<storage, read_write> out: vec4<u32>;
 @group(0) @binding(5) var splat_color: texture_2d<f32>;
 @group(0) @binding(6) var splat_depth: texture_2d<f32>;
 @group(0) @binding(7) var scene_depth: texture_depth_2d;
@@ -449,9 +449,9 @@ fn name_splat() {
     let alpha = textureLoad(splat_color, pixel, 0).a;
     let count = atomicExchange(&under.count, 0u);
     let best = atomicExchange(&under.best, 0u);
+    out = vec4<u32>(0u);
     if (alpha > 0.5 && count > 0u) {
-        out[0] = 3u;
-        out[4] = bitcast<u32>(view.near * alpha / max(textureLoad(splat_depth, pixel, 0).x, 1e-6));
-        out[5] = under.layers[best & (PLACES - 1u)].id;
+        let depth = view.near * alpha / max(textureLoad(splat_depth, pixel, 0).x, 1e-6);
+        out = vec4<u32>(3u, bitcast<u32>(depth), under.layers[best & (PLACES - 1u)].id, 0u);
     }
 }

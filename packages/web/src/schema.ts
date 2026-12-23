@@ -13,6 +13,11 @@ export type TwinEvent = typeof TwinEvent.Type;
 
 export const decodeEvents = Schema.decodeUnknownSync(Schema.Array(TwinEvent));
 
+/** Graphics API a viewer draws with. */
+export const Backend = Schema.Literals(["webgpu", "webgl"]);
+export type Backend = typeof Backend.Type;
+export const decodeBackend = Schema.decodeUnknownSync(Backend);
+
 const Vec3 = Schema.Tuple([Schema.Number, Schema.Number, Schema.Number]);
 
 export const Camera = Schema.Struct({ eye: Vec3, target: Vec3, fov_y_deg: Schema.Number });

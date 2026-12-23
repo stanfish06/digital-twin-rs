@@ -50,7 +50,7 @@ make viewer-shots
 make snapshot-check
 ```
 
-`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply; its `dt-browser` opens the installed Google Chrome on Metal, or the executable in `DT_CHROMIUM`. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. Scripted browser shots such as `make styles-check-web` run through `dt-browser`; `make embed-test` is configured for Linux Chromium/Vulkan.
+`make doctor` also probes Chromium and Vulkan, which the macOS shell does not supply; its `dt-browser` opens the installed Google Chrome on Metal, or the executable in `DT_CHROMIUM`. Use the version commands above on this host. `make embed-dev` builds and serves the web example; open http://127.0.0.1:5173 in a WebGPU-capable browser. Scripted browser shots such as `make styles-check-web` run through `dt-browser`; `make embed-test` uses the installed Google Chrome.
 
 ### Windows
 
@@ -207,7 +207,7 @@ make particles-check      # four views with timed frames to shots/particles-nati
 
 ## Point clouds
 
-`documents/scan.json` places a laser-scanned room and a lidar stadium in the factory (D38). `make scan-viewer` downloads and converts them on the first run (77 MB).
+`documents/scan.json` places a laser-scanned room and a lidar stadium in the factory (D45). `make scan-viewer` downloads and converts them on the first run (77 MB).
 
 ```sh
 make scan-viewer                          # runtime and native viewer with the two scans
@@ -249,9 +249,10 @@ The formats are `.ply` as trainers write it, `.spz`, and `.glb` with `KHR_gaussi
 ```sh
 make web-embed     # build the wasm module, the packages and the example's scene
 make embed-dev     # example app on http://127.0.0.1:5173; open with dt-browser on Linux or a WebGPU-capable browser on macOS
+make webgl-check   # every named view with WebGPU and with WebGL2, compared pixel by pixel
 ```
 
-Pages: `/` (plain HTML fed by the page), `/react.html` (React), `/runtime.html?runtime=ws://...` (fed by a runtime).
+Pages: `/` (plain HTML fed by the page), `/react.html` (React), `/runtime.html?runtime=ws://...` (fed by a runtime). `?backend=webgl` or `?backend=webgpu` forces one graphics API on any of them; `make viewer-web ARGS="--backend webgl"` does the same for the viewer.
 
 ## Checks
 

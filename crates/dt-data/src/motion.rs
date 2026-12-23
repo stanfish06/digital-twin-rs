@@ -158,8 +158,9 @@ enum Source {
     Signal { id: SignalId, integrate: bool },
 }
 
+/// A resolved `Drive`.
 #[derive(Clone, Debug)]
-struct Value {
+pub(crate) struct Value {
     source: Source,
     scale: f64,
     offset: f64,
@@ -168,7 +169,15 @@ struct Value {
 }
 
 impl Value {
-    fn eval(&mut self, t: f64, dt: f64, smooth: f64, store: &Store) -> Option<f64> {
+    /// The signal it reads.
+    pub(crate) fn signal(&self) -> Option<SignalId> {
+        match self.source {
+            Source::Signal { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn eval(&mut self, t: f64, dt: f64, smooth: f64, store: &Store) -> Option<f64> {
         match self.source {
             Source::Const => Some(self.offset),
             Source::Rate(r) => Some(self.offset + self.scale * r * t),
@@ -260,7 +269,8 @@ fn expand(template: &str, parts: &[MotionPart], i: usize) -> String {
         .replace("{n}", &p.n.to_string())
 }
 
-fn value(d: &Drive, parts: &[MotionPart], i: usize, catalog: &mut Catalog) -> Result<Value, String> {
+/// Resolves an amount for part `i`, filling its signal template.
+pub(crate) fn value(d: &Drive, parts: &[MotionPart], i: usize, catalog: &mut Catalog) -> Result<Value, String> {
     let spec = match d {
         Drive::Const(c) => {
             return Ok(Value {
@@ -484,13 +494,7 @@ fn step_signals(s: &Step) -> Vec<SignalId> {
         Step::Place { position, heading } => position.iter().chain([heading]).flatten().collect(),
         Step::Pose(ids) => return ids.to_vec(),
     };
-    values
-        .into_iter()
-        .filter_map(|v| match v.source {
-            Source::Signal { id, .. } => Some(id),
-            _ => None,
-        })
-        .collect()
+    values.into_iter().filter_map(Value::signal).collect()
 }
 
 fn apply(x: Affine3A, s: &mut Step, t: f64, dt: f64, smooth: f64, store: &Store) -> Affine3A {

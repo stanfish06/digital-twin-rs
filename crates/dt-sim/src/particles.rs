@@ -1,5 +1,6 @@
-//! GPU compute particle advection solver with curl turbulence, thermal buoyancy, obstacle SDF
-//! deflection and async GPU probe readback.
+//! Particle advection solver with curl turbulence, thermal buoyancy, obstacle SDF deflection and
+//! probes. It runs in compute shaders with async probe readback; on a device without compute
+//! (WebGL2) the same step runs on the CPU over fewer particles.
 
 use crate::field::{FieldDesc, FieldKind, ParamDesc, ProbeDesc, Provenance};
 use crate::obstacle::{ObstacleBox, ObstacleSdf};
@@ -18,6 +19,8 @@ pub const PROBE_WGSL: &str = include_str!("shaders/probe.wgsl");
 pub const MAX_EMITTERS: usize = 32;
 /// Maximum probes per solver instance.
 pub const MAX_PROBES: usize = 32;
+/// Most particles a solver keeps on a device without compute, where the CPU steps them.
+pub const MAX_CPU_PARTICLES: u32 = 16_384;
 
 /// 48-byte per-particle GPU record shared with `dt-renderer`'s particle display pass.
 #[repr(C)]
@@ -171,18 +174,9 @@ enum ProbeReadState {
     Mapping(f64),
 }
 
-/// WebGPU compute particle advection solver implementing `Solver`.
-pub struct ParticleSolver {
-    config: ParticleConfig,
-    sdf: ObstacleSdf,
-    params: WindParams,
-    emitters: Vec<Emitter>,
-    step_seed: u32,
-    steps_run: u64,
-    sim_time: f64,
-
+/// Compute pipelines and buffers of a solver stepped on the GPU.
+struct GpuExec {
     params_buf: wgpu::Buffer,
-    particles_buf: wgpu::Buffer,
     emitters_buf: wgpu::Buffer,
     advect_pipe: wgpu::ComputePipeline,
     advect_bg: wgpu::BindGroup,
@@ -193,61 +187,52 @@ pub struct ParticleSolver {
     probe_read: wgpu::Buffer,
     probe_state: ProbeReadState,
     probe_slot: Arc<Mutex<Option<bool>>>,
+}
+
+/// Particles of a solver stepped on the CPU.
+struct CpuExec {
+    particles: Vec<ParticleRecord>,
+    emitters: Vec<EmitterGpu>,
+    /// Particles changed since the last upload.
+    stale: bool,
+    /// Warm-up steps left and their dt.
+    warmup: (u32, f32),
+    /// Probes were sampled and not taken yet.
+    probes_ready: bool,
+}
+
+enum Exec {
+    Gpu(Box<GpuExec>),
+    Cpu(CpuExec),
+}
+
+/// Particle advection solver implementing `Solver`.
+pub struct ParticleSolver {
+    config: ParticleConfig,
+    sdf: ObstacleSdf,
+    params: WindParams,
+    emitters: Vec<Emitter>,
+    step_seed: u32,
+    steps_run: u64,
+    sim_time: f64,
+    particles_buf: wgpu::Buffer,
+    exec: Exec,
     latest_probes: Vec<ProbeSample>,
 }
 
-impl ParticleSolver {
-    pub fn new(device: &wgpu::Device, mut config: ParticleConfig, obstacles: &[ObstacleBox]) -> Self {
-        config.count = config.count.max(64);
-        if config.emitters.is_empty() {
-            let center = (config.domain_min + config.domain_max) * 0.5;
-            config.emitters.push(Emitter {
-                origin: Vec3::new(config.domain_min.x + 1.0, center.y, center.z),
-                extent: Vec3::new(0.5, (config.domain_max.y - config.domain_min.y) * 0.4, 1.5),
-                ..Default::default()
-            });
-        }
-        if config.emitters.len() > MAX_EMITTERS {
-            config.emitters.truncate(MAX_EMITTERS);
-        }
-        if config.probes.len() > MAX_PROBES {
-            config.probes.truncate(MAX_PROBES);
-        }
-
-        let sdf = ObstacleSdf::bake(config.domain_min, config.domain_max, config.grid, obstacles);
-        let emitter_gpu = pack_emitters(&config.emitters);
-
-        // Stagger initial ages across [0, 1) and interleave emitter assignment quasirandomly
-        // so both alpha-blending order and prefix samples represent every emitter evenly.
-        let mut init = Vec::with_capacity(config.count as usize);
-        for i in 0..config.count {
-            let unit_seed = (((i as f64) + 0.5) * 0.618_033_988_749_894_9).fract() as f32;
-            let em_idx = pick_emitter_idx(&emitter_gpu, unit_seed);
-            let em = &emitter_gpu[em_idx];
-            let s0 = i.wrapping_mul(11) ^ 0x9e37_79b9;
-            let r = Vec3::new(rand01(s0), rand01(s0 + 1), rand01(s0 + 2)) * 2.0 - Vec3::ONE;
-            let j = Vec3::new(rand01(s0 + 3), rand01(s0 + 4), rand01(s0 + 5)) * 2.0 - Vec3::ONE;
-            let pos = Vec3::from_slice(&em.origin_weight[..3]) + r * Vec3::from_slice(&em.extent_speed[..3]);
-            let vel = Vec3::from_slice(&em.dir_temp[..3]) * em.extent_speed[3] + j * em.props[3];
-            let life = (em.props[0] * (0.75 + 0.5 * rand01(s0 + 6))).max(0.5);
-            let age = rand01(s0 + 7);
-            init.push(ParticleRecord {
-                pos_age: [pos.x, pos.y, pos.z, age],
-                vel_scalar: [vel.x, vel.y, vel.z, em.dir_temp[3]],
-                info: [unit_seed, em_idx as f32, life, em.props[2].max(0.2)],
-            });
-        }
-
-        let params_gpu = build_params_gpu(&config, &config.params, &sdf, 1.0 / 60.0, 0.0, 0);
+impl GpuExec {
+    fn new(
+        device: &wgpu::Device,
+        config: &ParticleConfig,
+        sdf: &ObstacleSdf,
+        emitter_gpu: &[EmitterGpu],
+        particles_buf: &wgpu::Buffer,
+    ) -> Self {
+        let params_gpu = build_params_gpu(config, &config.params, sdf, 1.0 / 60.0, 0.0, 0);
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sim params"),
             contents: bytemuck::bytes_of(&params_gpu),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let particles_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sim particles"),
-            contents: bytemuck::cast_slice(&init),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         });
         let sdf_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sim obstacle sdf"),
@@ -256,7 +241,7 @@ impl ParticleSolver {
         });
         let emitters_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sim emitters"),
-            contents: bytemuck::cast_slice(&emitter_gpu),
+            contents: bytemuck::cast_slice(emitter_gpu),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -388,6 +373,111 @@ impl ParticleSolver {
             ],
         });
 
+        Self {
+            params_buf,
+            emitters_buf,
+            advect_pipe,
+            advect_bg,
+            probe_pipe,
+            probe_bg,
+            probe_out,
+            probe_read,
+            probe_state: ProbeReadState::Idle,
+            probe_slot: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn advect(&self, encoder: &mut wgpu::CommandEncoder, label: &str, count: u32) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.advect_pipe);
+        pass.set_bind_group(0, &self.advect_bg, &[]);
+        pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+    }
+}
+
+impl ParticleSolver {
+    pub fn new(device: &wgpu::Device, mut config: ParticleConfig, obstacles: &[ObstacleBox]) -> Self {
+        config.count = config.count.max(64);
+        let on_cpu = device.limits().max_compute_workgroups_per_dimension == 0;
+        if on_cpu && config.count > MAX_CPU_PARTICLES {
+            log::warn!(
+                "sim '{}': {} particles instead of {}, the device has no compute shaders",
+                config.name,
+                MAX_CPU_PARTICLES,
+                config.count
+            );
+            config.count = MAX_CPU_PARTICLES;
+        }
+        if config.emitters.is_empty() {
+            let center = (config.domain_min + config.domain_max) * 0.5;
+            config.emitters.push(Emitter {
+                origin: Vec3::new(config.domain_min.x + 1.0, center.y, center.z),
+                extent: Vec3::new(0.5, (config.domain_max.y - config.domain_min.y) * 0.4, 1.5),
+                ..Default::default()
+            });
+        }
+        if config.emitters.len() > MAX_EMITTERS {
+            config.emitters.truncate(MAX_EMITTERS);
+        }
+        if config.probes.len() > MAX_PROBES {
+            config.probes.truncate(MAX_PROBES);
+        }
+
+        let sdf = ObstacleSdf::bake(config.domain_min, config.domain_max, config.grid, obstacles);
+        let emitter_gpu = pack_emitters(&config.emitters);
+
+        // Stagger initial ages across [0, 1) and interleave emitter assignment quasirandomly
+        // so both alpha-blending order and prefix samples represent every emitter evenly.
+        let mut init = Vec::with_capacity(config.count as usize);
+        for i in 0..config.count {
+            let unit_seed = (((i as f64) + 0.5) * 0.618_033_988_749_894_9).fract() as f32;
+            let em_idx = pick_emitter_idx(&emitter_gpu, unit_seed);
+            let em = &emitter_gpu[em_idx];
+            let s0 = i.wrapping_mul(11) ^ 0x9e37_79b9;
+            let r = Vec3::new(rand01(s0), rand01(s0 + 1), rand01(s0 + 2)) * 2.0 - Vec3::ONE;
+            let j = Vec3::new(rand01(s0 + 3), rand01(s0 + 4), rand01(s0 + 5)) * 2.0 - Vec3::ONE;
+            let pos = Vec3::from_slice(&em.origin_weight[..3]) + r * Vec3::from_slice(&em.extent_speed[..3]);
+            let vel = Vec3::from_slice(&em.dir_temp[..3]) * em.extent_speed[3] + j * em.props[3];
+            let life = (em.props[0] * (0.75 + 0.5 * rand01(s0 + 6))).max(0.5);
+            let age = rand01(s0 + 7);
+            init.push(ParticleRecord {
+                pos_age: [pos.x, pos.y, pos.z, age],
+                vel_scalar: [vel.x, vel.y, vel.z, em.dir_temp[3]],
+                info: [unit_seed, em_idx as f32, life, em.props[2].max(0.2)],
+            });
+        }
+
+        // The display pass reads the particles as a vertex buffer.
+        let mut usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        if !on_cpu {
+            usage |= wgpu::BufferUsages::STORAGE;
+        }
+        let particles_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sim particles"),
+            contents: bytemuck::cast_slice(&init),
+            usage,
+        });
+        let exec = if on_cpu {
+            Exec::Cpu(CpuExec {
+                particles: init,
+                emitters: emitter_gpu,
+                stale: false,
+                warmup: (0, 0.0),
+                probes_ready: false,
+            })
+        } else {
+            Exec::Gpu(Box::new(GpuExec::new(
+                device,
+                &config,
+                &sdf,
+                &emitter_gpu,
+                &particles_buf,
+            )))
+        };
+
         let params = config.params;
         let emitters = config.emitters.clone();
         let latest_probes = evaluate_probes_cpu(&config, &params, &emitters, &sdf, 0.0);
@@ -400,17 +490,8 @@ impl ParticleSolver {
             step_seed: 1,
             steps_run: 0,
             sim_time: 0.0,
-            params_buf,
             particles_buf,
-            emitters_buf,
-            advect_pipe,
-            advect_bg,
-            probe_pipe,
-            probe_bg,
-            probe_out,
-            probe_read,
-            probe_state: ProbeReadState::Idle,
-            probe_slot: Arc::new(Mutex::new(None)),
+            exec,
             latest_probes,
         }
     }
@@ -442,7 +523,10 @@ impl ParticleSolver {
         self.emitters.clear();
         self.emitters.extend(emitters.iter().take(MAX_EMITTERS).cloned());
         let packed = pack_emitters(&self.emitters);
-        queue.write_buffer(&self.emitters_buf, 0, bytemuck::cast_slice(&packed));
+        match &mut self.exec {
+            Exec::Gpu(g) => queue.write_buffer(&g.emitters_buf, 0, bytemuck::cast_slice(&packed)),
+            Exec::Cpu(c) => c.emitters = packed,
+        }
     }
 
     pub fn latest_probes(&self) -> &[ProbeSample] {
@@ -464,27 +548,57 @@ impl ParticleSolver {
     }
 
     /// Pre-advects the particle buffer for `steps` substeps of `dt` seconds without advancing
-    /// `sim_time` or `steps_run`, bringing emitters to steady-state flow before frame 0.
+    /// `sim_time` or `steps_run`, bringing emitters to steady-state flow before frame 0. On the
+    /// CPU the steps are left for `warm_step`, so the caller can spread them over frames.
     pub fn warmup(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, steps: u32, dt: f32) {
         if steps == 0 {
             return;
         }
         let gpu = build_params_gpu(&self.config, &self.params, &self.sdf, dt, 0.0, self.step_seed);
-        queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&gpu));
+        let g = match &mut self.exec {
+            Exec::Gpu(g) => g,
+            Exec::Cpu(c) => {
+                c.warmup = (steps, dt);
+                return;
+            }
+        };
+        queue.write_buffer(&g.params_buf, 0, bytemuck::bytes_of(&gpu));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("sim warmup"),
         });
-        let groups = self.config.count.div_ceil(64);
         for _ in 0..steps {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sim warmup pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.advect_pipe);
-            pass.set_bind_group(0, &self.advect_bg, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            g.advect(&mut encoder, "sim warmup pass", self.config.count);
         }
         queue.submit([encoder.finish()]);
+    }
+
+    /// Whether CPU warm-up steps are left; until they have run the particles sit at their emitters.
+    pub fn warming(&self) -> bool {
+        matches!(&self.exec, Exec::Cpu(c) if c.warmup.0 > 0)
+    }
+
+    /// Runs one of the warm-up steps left by `warmup` on the CPU.
+    pub fn warm_step(&mut self) {
+        let Exec::Cpu(c) = &mut self.exec else { return };
+        let (left, dt) = c.warmup;
+        if left == 0 {
+            return;
+        }
+        c.warmup.0 = left - 1;
+        // Each step has its own seed, so particles respawned in different steps do not coincide.
+        let seed = self.step_seed.wrapping_sub(left);
+        let p = build_params_gpu(&self.config, &self.params, &self.sdf, dt, 0.0, seed);
+        advect_cpu(&mut c.particles, &p, &c.emitters, &self.sdf);
+        c.stale = true;
+    }
+
+    /// Sends particles stepped on the CPU to `buffer`; call once per frame after stepping.
+    pub fn upload(&mut self, queue: &wgpu::Queue) {
+        if let Exec::Cpu(c) = &mut self.exec
+            && std::mem::take(&mut c.stale)
+        {
+            queue.write_buffer(&self.particles_buf, 0, bytemuck::cast_slice(&c.particles));
+        }
     }
 
     /// Evaluates the probe points analytically on CPU (used for initial values and tests).
@@ -492,9 +606,21 @@ impl ParticleSolver {
         evaluate_probes_cpu(&self.config, &self.params, &self.emitters, &self.sdf, self.sim_time)
     }
 
-    /// Records GPU probe sampling and staging copy if no readback is currently mapped.
+    /// Samples the probes: records GPU sampling and a staging copy if no readback is in flight, or
+    /// evaluates them at once on the CPU.
     pub fn encode_probes(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if self.config.probes.is_empty() || !matches!(self.probe_state, ProbeReadState::Idle) {
+        if self.config.probes.is_empty() {
+            return;
+        }
+        let g = match &mut self.exec {
+            Exec::Gpu(g) => g,
+            Exec::Cpu(c) => {
+                c.probes_ready = true;
+                self.latest_probes = self.sample_probes_cpu();
+                return;
+            }
+        };
+        if !matches!(g.probe_state, ProbeReadState::Idle) {
             return;
         }
         {
@@ -502,40 +628,45 @@ impl ParticleSolver {
                 label: Some("sim probes"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.probe_pipe);
-            pass.set_bind_group(0, &self.probe_bg, &[]);
+            pass.set_pipeline(&g.probe_pipe);
+            pass.set_bind_group(0, &g.probe_bg, &[]);
             pass.dispatch_workgroups((self.config.probes.len() as u32).div_ceil(64), 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&self.probe_out, 0, &self.probe_read, 0, self.probe_read.size());
-        self.probe_state = ProbeReadState::Requested(self.sim_time);
+        encoder.copy_buffer_to_buffer(&g.probe_out, 0, &g.probe_read, 0, g.probe_read.size());
+        g.probe_state = ProbeReadState::Requested(self.sim_time);
     }
 
     /// Starts async map on the probe staging buffer after submitting the command encoder.
     pub fn after_submit(&mut self) {
-        let ProbeReadState::Requested(t) = self.probe_state else {
+        let Exec::Gpu(g) = &mut self.exec else { return };
+        let ProbeReadState::Requested(t) = g.probe_state else {
             return;
         };
-        let slot = self.probe_slot.clone();
+        let slot = g.probe_slot.clone();
         *slot.lock().expect("probe slot") = None;
-        self.probe_read.map_async(wgpu::MapMode::Read, .., move |r| {
+        g.probe_read.map_async(wgpu::MapMode::Read, .., move |r| {
             *slot.lock().expect("probe slot") = Some(r.is_ok());
         });
-        self.probe_state = ProbeReadState::Mapping(t);
+        g.probe_state = ProbeReadState::Mapping(t);
     }
 
-    /// Harvests completed GPU probe readback, if ready, updating `latest_probes`.
+    /// The probe samples of the last `encode_probes` once they are ready, updating `latest_probes`.
     pub fn take_probes(&mut self) -> Option<&[ProbeSample]> {
-        let ProbeReadState::Mapping(t) = self.probe_state else {
+        let g = match &mut self.exec {
+            Exec::Gpu(g) => g,
+            Exec::Cpu(c) => return std::mem::take(&mut c.probes_ready).then_some(self.latest_probes.as_slice()),
+        };
+        let ProbeReadState::Mapping(t) = g.probe_state else {
             return None;
         };
-        let ok = (*self.probe_slot.lock().expect("probe slot"))?;
-        self.probe_state = ProbeReadState::Idle;
+        let ok = (*g.probe_slot.lock().expect("probe slot"))?;
+        g.probe_state = ProbeReadState::Idle;
         if !ok {
             return None;
         }
         let n = self.config.probes.len();
         {
-            let data = self.probe_read.get_mapped_range(..).ok()?;
+            let data = g.probe_read.get_mapped_range(..).ok()?;
             let raw: &[[f32; 4]] = bytemuck::cast_slice(&data[..n * 16]);
             self.latest_probes.clear();
             for (desc, &v) in self.config.probes.iter().zip(raw) {
@@ -548,7 +679,7 @@ impl ParticleSolver {
                 ));
             }
         }
-        self.probe_read.unmap();
+        g.probe_read.unmap();
         Some(&self.latest_probes)
     }
 
@@ -642,15 +773,16 @@ impl Solver for ParticleSolver {
             ctx.sim_time as f32,
             self.step_seed,
         );
-        ctx.queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&gpu));
-
-        let mut pass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("sim advect"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.advect_pipe);
-        pass.set_bind_group(0, &self.advect_bg, &[]);
-        pass.dispatch_workgroups(self.config.count.div_ceil(64), 1, 1);
+        match &mut self.exec {
+            Exec::Gpu(g) => {
+                ctx.queue.write_buffer(&g.params_buf, 0, bytemuck::bytes_of(&gpu));
+                g.advect(ctx.encoder, "sim advect", self.config.count);
+            }
+            Exec::Cpu(c) => {
+                advect_cpu(&mut c.particles, &gpu, &c.emitters, &self.sdf);
+                c.stale = true;
+            }
+        }
     }
 
     fn checkpoint(&self) -> Vec<u8> {
@@ -687,6 +819,95 @@ pub fn evaluate_flow_cpu(pos: Vec3, domain_min: Vec3, params: &WindParams, sdf: 
         }
     }
     flow
+}
+
+/// `advect.wgsl` on the CPU: moves every particle by one step, statement for statement.
+fn advect_cpu(particles: &mut [ParticleRecord], params: &AdvectParamsGpu, emitters: &[EmitterGpu], sdf: &ObstacleSdf) {
+    let xyz = |v: &[f32; 4]| Vec3::new(v[0], v[1], v[2]);
+    let (lo, dt) = (xyz(&params.domain_min_dt), params.domain_min_dt[3]);
+    let (hi, sim_time) = (xyz(&params.domain_max_time), params.domain_max_time[3]);
+    let (mean_wind, turbulence) = (xyz(&params.wind_turb), params.wind_turb[3]);
+    let [gravity, drag, buoyancy, ambient] = params.phys;
+    let [curl_scale, deflect_radius, noise_scroll, cooling] = params.field;
+    let deflect_r = deflect_radius.max(0.05);
+    let drag = (drag * dt).clamp(0.0, 1.0);
+    let cooled = (-dt * cooling).exp();
+    let scroll = Vec3::new(0.0, 0.0, -sim_time * noise_scroll);
+
+    for (idx, p) in particles.iter_mut().enumerate() {
+        let mut pos = xyz(&p.pos_age);
+        let mut age = p.pos_age[3];
+        let mut vel = xyz(&p.vel_scalar);
+        let mut temp = p.vel_scalar[3];
+        let unit_seed = p.info[0];
+        let mut emit_idx = p.info[1] as usize;
+        let mut life = p.info[2].max(0.25);
+        let mut size_scale = p.info[3];
+
+        if age >= 1.0 || pos.cmplt(lo).any() || pos.cmpgt(hi).any() || size_scale <= 0.0 {
+            emit_idx = pick_emitter_idx(emitters, unit_seed);
+            let em = &emitters[emit_idx];
+            let s0 = (idx as u32).wrapping_mul(7) ^ params.counts[1].wrapping_mul(19937) ^ 0x517c_c1b7;
+            let rand = |k: u32| rand01(s0.wrapping_add(k));
+            let r = Vec3::new(rand(0), rand(1), rand(2)) * 2.0 - Vec3::ONE;
+            let j = Vec3::new(rand(3), rand(4), rand(5)) * 2.0 - Vec3::ONE;
+            pos = xyz(&em.origin_weight) + r * xyz(&em.extent_speed);
+            vel = xyz(&em.dir_temp) * em.extent_speed[3] + j * em.props[3];
+            temp = em.dir_temp[3];
+            life = (em.props[0] * (0.75 + 0.5 * rand(6))).max(0.5);
+            size_scale = em.props[2].max(0.2);
+            age = 0.0;
+        }
+
+        let em = &emitters[emit_idx.min(emitters.len() - 1)];
+        let boundary = smoothstep(0.0, 0.85, (pos.z - lo.z).max(0.0));
+        let mut flow = mean_wind * (0.35 + 0.65 * boundary);
+        if turbulence != 0.0 {
+            flow += curl_noise_cpu(pos * curl_scale + scroll) * turbulence;
+        }
+
+        // Obstacle deflection of the flow before stepping, with a small slip boost.
+        let (n0, d0) = sdf.sample(pos);
+        let blend = 1.0 - smoothstep(0.0, deflect_r, d0);
+        let vn = flow.dot(n0);
+        if d0 < deflect_r && vn < 0.0 {
+            flow -= n0 * (vn * blend);
+            flow += n0 * (vn.abs() * 0.18 * blend * blend);
+        }
+
+        let thermal = (temp - ambient).max(0.0) * buoyancy * em.props[1];
+        vel += (flow - vel) * drag + Vec3::new(0.0, 0.0, thermal - gravity) * dt;
+        let vn = vel.dot(n0);
+        if d0 < deflect_r && vn < 0.0 {
+            vel -= n0 * (vn * blend);
+        }
+        pos += vel * dt;
+
+        // Projection out of solid geometry after the step.
+        const MARGIN: f32 = 0.05;
+        let (n1, d1) = sdf.sample(pos);
+        if d1 < MARGIN {
+            pos += n1 * (MARGIN - d1);
+            let vn = vel.dot(n1);
+            if vn < 0.0 {
+                vel -= n1 * (vn * 1.1);
+            }
+        }
+        if pos.z < lo.z + 0.05 {
+            pos.z = lo.z + 0.05;
+            if vel.z < 0.0 {
+                vel.z *= -0.2;
+            }
+        }
+
+        temp = ambient + (temp - ambient) * cooled;
+        age += dt / life;
+        *p = ParticleRecord {
+            pos_age: [pos.x, pos.y, pos.z, age],
+            vel_scalar: [vel.x, vel.y, vel.z, temp],
+            info: [unit_seed, emit_idx as f32, life, size_scale],
+        };
+    }
 }
 
 fn evaluate_probes_cpu(
@@ -1022,6 +1243,62 @@ mod tests {
         assert!(
             v_near.x < v_far.x * 0.4,
             "expected upwind velocity to deflect strongly near wall: near={v_near:?}, far={v_far:?}"
+        );
+    }
+
+    #[test]
+    fn cpu_advection_keeps_particles_out_of_obstacles_and_in_reach_of_the_domain() {
+        let (lo, hi) = (Vec3::ZERO, Vec3::splat(10.0));
+        let (box_lo, box_hi) = (Vec3::new(4.0, 2.0, 0.0), Vec3::new(6.0, 8.0, 4.0));
+        let sdf = ObstacleSdf::bake(lo, hi, [40, 40, 40], &[ObstacleBox::new(box_lo, box_hi)]);
+        let wind = WindParams {
+            wind_speed: 3.0,
+            wind_dir_deg: 0.0,
+            ..Default::default()
+        };
+        let emitters = vec![Emitter {
+            origin: Vec3::new(1.0, 5.0, 2.0),
+            extent: Vec3::new(0.5, 2.0, 1.0),
+            ..Default::default()
+        }];
+        let config = ParticleConfig {
+            name: "wind".into(),
+            unit: "m/s".into(),
+            provenance: Provenance::Procedural,
+            domain_min: lo,
+            domain_max: hi,
+            grid: [40; 3],
+            count: 500,
+            params: wind,
+            emitters: emitters.clone(),
+            probes: vec![],
+        };
+        let emitters = pack_emitters(&emitters);
+        let mut particles = vec![ParticleRecord::default(); 500];
+        let dt = 1.0 / 60.0;
+        let mut downwind = 0.0f32;
+        for step in 0..600u32 {
+            let params = build_params_gpu(&config, &wind, &sdf, dt, step as f32 * dt, step);
+            advect_cpu(&mut particles, &params, &emitters, &sdf);
+            for p in &particles {
+                let pos = Vec3::from_slice(&p.pos_age);
+                let vel = Vec3::from_slice(&p.vel_scalar);
+                assert!(pos.is_finite() && vel.is_finite(), "step {step}: {p:?}");
+                // A particle that leaves is respawned by the next step, so one step is its reach.
+                let reach = vel.length() * dt + 0.1;
+                assert!(
+                    pos.cmpge(lo - reach).all() && pos.cmple(hi + reach).all(),
+                    "step {step}: {p:?}"
+                );
+                // The field is sampled on 0.25 m voxels: allow one voxel of penetration.
+                let inside = pos.cmpgt(box_lo + 0.25).all() && pos.cmplt(box_hi - 0.25).all();
+                assert!(!inside, "step {step}: particle inside the obstacle: {p:?}");
+                downwind = downwind.max(pos.x);
+            }
+        }
+        assert!(
+            downwind > 6.0,
+            "no particle passed the obstacle, furthest x = {downwind}"
         );
     }
 

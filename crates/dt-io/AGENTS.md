@@ -1,6 +1,6 @@
 # crates/dt-io
 
-Asset readers. Point clouds: LAS, LAZ, E57 and PLY fitted with one oriented Gaussian disk per point, and the packed `.dtscan` file. Trained Gaussian splats: PLY, SPZ and GLB. Read `docs/architecture.md` (Point clouds and splats) and records D9 and D38 in `docs/design.md`.
+Asset readers. Point clouds: LAS, LAZ, E57 and PLY fitted with one oriented Gaussian disk per point, and the packed `.dtscan` file. Trained Gaussian splats: PLY, SPZ and GLB. Read `docs/architecture.md` (Point clouds and splats) and records D9 and D45 in `docs/design.md`.
 
 ## Layout
 

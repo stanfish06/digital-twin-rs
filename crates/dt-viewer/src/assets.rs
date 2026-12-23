@@ -7,7 +7,9 @@
 use crate::scan::ScanManager;
 use crate::splat::SplatManager;
 use crate::twin::Twin;
-use dt_renderer::{Pick, Renderer};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+use dt_renderer::{Pick, Renderer, Tier};
 use dt_sim::ObstacleBox;
 use glam::Vec3;
 use std::collections::HashMap;
@@ -65,15 +67,21 @@ impl<R: Asset, T> Library<R, T> {
     }
 
     /// Requests the files that are not here yet and drops those not in `names`. A file that failed
-    /// gets another try: it may be there now.
-    pub fn want<'a>(&mut self, names: impl Iterator<Item = &'a str> + Clone) {
+    /// gets another try: it may be there now. `Tier::WebGl2` draws no such files, so there every
+    /// one fails without a request.
+    pub fn want<'a>(&mut self, names: impl Iterator<Item = &'a str> + Clone, tier: Tier) {
         self.files
             .retain(|name, f| !matches!(f, File::Failed(_)) && names.clone().any(|n| n == name));
         for name in names {
             if !self.files.contains_key(name) {
                 self.requests += 1;
                 self.files.insert(name.to_owned(), File::Loading(self.requests));
-                self.request(name, self.requests);
+                if tier == Tier::Core {
+                    self.request(name, self.requests);
+                } else {
+                    let e = "scans and splats are not drawn with WebGL2".into();
+                    let _ = self.inbox.0.send((name.to_owned(), self.requests, Err(e)));
+                }
             }
         }
     }
@@ -138,10 +146,10 @@ impl<R: Asset, T> Library<R, T> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             AssetFolder::Dir(dir) => {
-                let path = dir.join(&name);
+                let dir = dir.clone();
                 std::thread::spawn(move || {
                     // A reader that panics on a damaged file must not leave it loading forever.
-                    let result = std::panic::catch_unwind(|| R::open(&path))
+                    let result = std::panic::catch_unwind(|| R::open(&find(&dir, &name)?))
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("the reader failed on this file")))
                         .map_err(|e| format!("{e:#}"));
                     let _ = tx.send((name, request, result));
@@ -175,6 +183,17 @@ fn check_name(name: &str) -> Result<(), String> {
     } else {
         Err(format!("{name:?} is not a plain path below the scan folder"))
     }
+}
+
+/// The file `name` in `dir`. Links are followed, but not out of `dir`.
+#[cfg(not(target_arch = "wasm32"))]
+fn find(dir: &std::path::Path, name: &str) -> anyhow::Result<std::path::PathBuf> {
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("scan folder {}", dir.display()))?;
+    let path = dir.join(name).canonicalize()?;
+    anyhow::ensure!(path.starts_with(&dir), "it is a link that leads out of the scan folder");
+    Ok(path)
 }
 
 /// The entries to use: ids name signals and events, so a second entry with the same one is dropped.
@@ -270,6 +289,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_lead_out_of_the_folder() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("dt-viewer-{}-links", std::process::id()));
+        let scans = root.join("scans");
+        std::fs::create_dir_all(scans.join("site")).unwrap();
+        std::fs::write(root.join("secret.ply"), "").unwrap();
+        std::fs::write(scans.join("site/a.ply"), "").unwrap();
+        symlink(root.join("secret.ply"), scans.join("file.ply")).unwrap();
+        symlink(&root, scans.join("up")).unwrap();
+        symlink(scans.join("site"), scans.join("latest")).unwrap();
+        // The folder itself may be a link.
+        symlink(&scans, root.join("link")).unwrap();
+        let found = ["site/a.ply", "latest/a.ply", "file.ply", "up/secret.ply", "missing.ply"]
+            .map(|name| find(&root.join("link"), name).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [true, true, false, false, false]);
+    }
+
     #[test]
     fn the_first_entry_of_an_id_counts() {
         let entries = [("a", 1), ("b", 2), ("a", 3)];
@@ -286,12 +325,12 @@ mod tests {
             }
         }
         let mut files: Library<Never, u8> = Library::new(AssetFolder::None);
-        files.want(["a"].into_iter());
-        files.want([].into_iter());
-        files.want(["a"].into_iter());
+        files.want(["a"].into_iter(), Tier::Core);
+        files.want([].into_iter(), Tier::Core);
+        files.want(["a"].into_iter(), Tier::Core);
         // The answer to the first request is in the inbox too, and only one of them counts.
         assert_eq!(files.poll(|_, _| 0), ["a"]);
-        files.want(["a"].into_iter());
+        files.want(["a"].into_iter(), Tier::Core);
         assert!(files.is_loading("a"));
     }
 }
