@@ -54,8 +54,12 @@ mod imp {
             let (tx, out_rx) = channel::<Out>();
             let (in_tx, rx) = channel::<Incoming>();
             let url = url.to_owned();
+            // A twin with many live layers starts with more than the 16 MB that a frame has by default.
+            let config = tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(None)
+                .max_frame_size(None);
             std::thread::spawn(move || {
-                let (mut ws, _) = match tungstenite::connect(&url) {
+                let (mut ws, _) = match tungstenite::client::connect_with_config(&url, Some(config), 3) {
                     Ok(c) => c,
                     Err(e) => {
                         let _ = in_tx.send(Incoming::Closed(format!("connect {url}: {e}")));

@@ -1,0 +1,256 @@
+{
+  "panels": [
+    {
+      "id": "site",
+      "place": {
+        "hud": "top-right"
+      },
+      "title": "Second site",
+      "body": {
+        "column": [
+          {
+            "map": "site/arenberg.glb",
+            "width": 620,
+            "height": 430,
+            "at": [
+              2000,
+              0,
+              0
+            ],
+            "fly": false,
+            "from": {
+              "yaw": -110,
+              "pitch": 48
+            },
+            "places": [
+              {
+                "name": "Building 1",
+                "area": {
+                  "at": [
+                    2013.9,
+                    -125.8
+                  ],
+                  "size": [
+                    38,
+                    37
+                  ],
+                  "yaw": 33
+                },
+                "signal": "site/0/power",
+                "colors": {
+                  "scale": {
+                    "min": 0,
+                    "max": 100,
+                    "colors": [
+                      "#440154",
+                      "#3B528B",
+                      "#21918C",
+                      "#5EC962",
+                      "#FDE725"
+                    ]
+                  }
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/building",
+                      "value": 1
+                    }
+                  },
+                  {
+                    "open": "building"
+                  }
+                ]
+              },
+              {
+                "name": "Building 2",
+                "area": {
+                  "at": [
+                    2062.4,
+                    -82.2
+                  ],
+                  "size": [
+                    58,
+                    17
+                  ],
+                  "yaw": 32
+                },
+                "signal": "site/1/power",
+                "colors": {
+                  "scale": {
+                    "min": 0,
+                    "max": 100,
+                    "colors": [
+                      "#440154",
+                      "#3B528B",
+                      "#21918C",
+                      "#5EC962",
+                      "#FDE725"
+                    ]
+                  }
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/building",
+                      "value": 2
+                    }
+                  },
+                  {
+                    "open": "building"
+                  }
+                ]
+              },
+              {
+                "name": "Building 3",
+                "area": {
+                  "at": [
+                    2026.4,
+                    4.3
+                  ],
+                  "size": [
+                    43,
+                    19
+                  ],
+                  "yaw": -57
+                },
+                "signal": "site/2/power",
+                "colors": {
+                  "scale": {
+                    "min": 0,
+                    "max": 100,
+                    "colors": [
+                      "#440154",
+                      "#3B528B",
+                      "#21918C",
+                      "#5EC962",
+                      "#FDE725"
+                    ]
+                  }
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/building",
+                      "value": 3
+                    }
+                  },
+                  {
+                    "open": "building"
+                  }
+                ]
+              },
+              {
+                "name": "Building 4",
+                "area": {
+                  "at": [
+                    2051.9,
+                    -41.8
+                  ],
+                  "size": [
+                    58,
+                    20
+                  ],
+                  "yaw": -57
+                },
+                "signal": "site/3/power",
+                "colors": {
+                  "scale": {
+                    "min": 0,
+                    "max": 100,
+                    "colors": [
+                      "#440154",
+                      "#3B528B",
+                      "#21918C",
+                      "#5EC962",
+                      "#FDE725"
+                    ]
+                  }
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/building",
+                      "value": 4
+                    }
+                  },
+                  {
+                    "open": "building"
+                  }
+                ]
+              },
+              {
+                "name": "Building 5",
+                "area": {
+                  "at": [
+                    1952.3,
+                    112.8
+                  ],
+                  "size": [
+                    32,
+                    20
+                  ],
+                  "yaw": 35
+                },
+                "signal": "site/4/power",
+                "colors": {
+                  "scale": {
+                    "min": 0,
+                    "max": 100,
+                    "colors": [
+                      "#440154",
+                      "#3B528B",
+                      "#21918C",
+                      "#5EC962",
+                      "#FDE725"
+                    ]
+                  }
+                },
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/site/building",
+                      "value": 5
+                    }
+                  },
+                  {
+                    "open": "building"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "building",
+      "place": {
+        "hud": "bottom-right"
+      },
+      "open": false,
+      "title": "Selected building",
+      "body": {
+        "column": [
+          {
+            "label": "Building",
+            "signal": "local/site/building",
+            "digits": 0
+          },
+          {
+            "row": [
+              {
+                "button": "Close",
+                "do": [
+                  {
+                    "close": "building"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

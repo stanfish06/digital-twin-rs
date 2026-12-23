@@ -1,0 +1,172 @@
+{
+  "scans": [
+    {
+      "id": "hall",
+      "source": "hall/hall.dtscan",
+      "at": [
+        180,
+        0,
+        0
+      ],
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "visible": {
+        "signal": "local/scan/hidden",
+        "scale": -1,
+        "offset": 1
+      },
+      "obstacle": true
+    }
+  ],
+  "sim": [
+    {
+      "id": "airflow",
+      "kind": "particle_advection",
+      "provenance": "solver",
+      "unit": "m/s",
+      "count": 24576,
+      "dt": 0.0166667,
+      "max_substeps": 4,
+      "domain_min": [
+        214,
+        40,
+        0.05
+      ],
+      "domain_max": [
+        236,
+        52,
+        4.05
+      ],
+      "sdf_dims": [
+        110,
+        60,
+        20
+      ],
+      "params": {
+        "wind_x": 1.2,
+        "wind_y": 0,
+        "turbulence": 0.35,
+        "gravity": 0,
+        "drag": 2.3,
+        "buoyancy": 0,
+        "ambient_temp": 20,
+        "curl_freq": 0.4,
+        "deflect_radius": 0.35,
+        "noise_speed": 0.2
+      },
+      "emitters": [
+        {
+          "origin": [
+            214.6,
+            46,
+            1.6
+          ],
+          "extent": [
+            0.4,
+            5,
+            1.4
+          ],
+          "direction": [
+            1,
+            0,
+            0
+          ],
+          "speed": 1.2,
+          "spread": 0.1,
+          "temperature": 20,
+          "lifetime": 18
+        }
+      ],
+      "probes": [
+        {
+          "name": "inlet",
+          "at": [
+            216,
+            46,
+            1.5
+          ]
+        }
+      ],
+      "style": {
+        "radius": 0.004,
+        "stretch": 0.1,
+        "max_streak": 0.25,
+        "opacity": 0.3,
+        "intensity": 0.7,
+        "color_by": "speed",
+        "value_min": 0,
+        "value_max": 2,
+        "stops": [
+          [
+            "#18BCE8",
+            0
+          ],
+          [
+            "#3AE0C0",
+            0.6
+          ],
+          [
+            "#F5B030",
+            1
+          ]
+        ]
+      }
+    }
+  ],
+  "panels": [
+    {
+      "id": "scan",
+      "place": {
+        "hud": "top-left"
+      },
+      "title": "Hall scan",
+      "body": {
+        "column": [
+          {
+            "label": "Points",
+            "signal": "scan/hall/points",
+            "digits": 0
+          },
+          {
+            "label": "Picked point",
+            "signal": "scan/hall/pick/point",
+            "digits": 0
+          },
+          {
+            "label": "X",
+            "signal": "scan/hall/pick/x",
+            "unit": "m",
+            "digits": 3
+          },
+          {
+            "label": "Y",
+            "signal": "scan/hall/pick/y",
+            "unit": "m",
+            "digits": 3
+          },
+          {
+            "label": "Z",
+            "signal": "scan/hall/pick/z",
+            "unit": "m",
+            "digits": 3
+          },
+          {
+            "row": [
+              {
+                "button": "Show or hide",
+                "do": [
+                  {
+                    "toggle": "local/scan/hidden"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

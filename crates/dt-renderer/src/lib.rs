@@ -10,6 +10,7 @@
 mod cull;
 mod env;
 mod gpu;
+mod map;
 mod material;
 mod renderer;
 mod scan;
@@ -20,13 +21,18 @@ mod splat;
 mod table;
 
 pub use env::EnvImage;
+pub use map::{
+    MAX_MAP_AREAS, MapAreaTint, MapBuffers, MapImage, MapMaterial, MapModel, MapPass, MapTarget, MapVertex, MapView,
+};
 pub use material::{Material, Pattern};
 pub use renderer::{
     Backdrop, Camera, Glass, GlassBend, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, OverlayDither, OverlaySurface,
     ParticleCloud, ParticleColorBy, Path, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SELECTED,
     ScanHit, Settings, SplatHit,
 };
-pub use scan::{SCAN_CHUNK_DISKS, ScanBuffers, ScanChunk, ScanColorBy, ScanDraw, ScanStats};
+pub use scan::{
+    SCAN_CHUNK_DISKS, ScanChunk, ScanColorBy, ScanDraw, ScanKey, ScanNode, ScanPoolFull, ScanStats, ScanTree,
+};
 pub use scene::{GpuCluster, GpuInstance, GpuLod, GpuMesh, InstanceInput, MeshInput, RenderScene};
 #[cfg(not(target_arch = "wasm32"))]
 pub use scene::{PrepOptions, build};

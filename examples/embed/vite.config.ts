@@ -20,6 +20,7 @@ export default defineConfig({
         vanilla: resolve(import.meta.dirname, "index.html"),
         react: resolve(import.meta.dirname, "react.html"),
         runtime: resolve(import.meta.dirname, "runtime.html"),
+        site: resolve(import.meta.dirname, "site.html"),
       },
     },
   },
