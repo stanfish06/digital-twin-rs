@@ -64,22 +64,39 @@
             };
           };
 
-          # Chromium with WebGPU on the Vulkan backend. Chrome enables WebGPU on Linux by default
-          # only for Intel Gen12+ and NVIDIA, so AMD needs the blocklist override.
+          # The browser for the automated checks, with WebGPU. On Linux: nix Chromium on the Vulkan
+          # backend; Chrome enables WebGPU there by default only for Intel Gen12+ and NVIDIA, so AMD
+          # needs the blocklist override. On macOS: the installed Google Chrome on Metal, or the
+          # executable in $DT_CHROMIUM (nixpkgs has no Chromium for macOS).
           # Profile directory: $DT_BROWSER_PROFILE, default target/browser-profile in the repo.
-          dt-browser = pkgs.writeShellScriptBin "dt-browser" ''
-            profile="''${DT_BROWSER_PROFILE:-$PWD/target/browser-profile}"
-            mkdir -p "$profile"
-            exec ${pkgs.chromium}/bin/chromium \
-              --user-data-dir="$profile" \
-              --no-first-run --no-default-browser-check \
-              --enable-unsafe-webgpu \
-              --ignore-gpu-blocklist \
-              --enable-features=Vulkan \
-              --use-angle=vulkan \
-              --ozone-platform-hint=auto \
-              "$@"
-          '';
+          dt-browser = pkgs.writeShellScriptBin "dt-browser" (
+            ''
+              profile="''${DT_BROWSER_PROFILE:-$PWD/target/browser-profile}"
+              mkdir -p "$profile"
+            ''
+            + (
+              if linux then
+                ''
+                  exec ${pkgs.chromium}/bin/chromium \
+                    --user-data-dir="$profile" \
+                    --no-first-run --no-default-browser-check \
+                    --enable-unsafe-webgpu \
+                    --ignore-gpu-blocklist \
+                    --enable-features=Vulkan \
+                    --use-angle=vulkan \
+                    --ozone-platform-hint=auto \
+                    "$@"
+                ''
+              else
+                ''
+                  exec "''${DT_CHROMIUM:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}" \
+                    --user-data-dir="$profile" \
+                    --no-first-run --no-default-browser-check \
+                    --enable-unsafe-webgpu \
+                    "$@"
+                ''
+            )
+          );
         in
         {
           default = pkgs.mkShell (
@@ -92,12 +109,12 @@
                 pkgs.deno
                 pkgs.lefthook
                 wasm-bindgen-cli
+                dt-browser
               ]
               ++ lib.optionals linux [
                 pkgs.vulkan-tools
                 pkgs.vulkan-validation-layers
                 pkgs.chromium
-                dt-browser
               ];
 
               # pkg-config metadata for crates that link at build time (Bevy's wayland-sys).

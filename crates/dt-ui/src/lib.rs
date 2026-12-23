@@ -9,10 +9,16 @@
 //! docked to the screen. The app draws the textures with `dt_renderer::Renderer::encode_overlays`.
 //! This crate does not depend on the renderer or the data layer.
 
+pub mod device;
+pub mod dither;
+pub mod material;
 pub mod shape;
 pub mod surface;
 mod widgets;
 
+pub use device::{Device, Finish};
+pub use dither::{Dither, Tones};
+pub use material::Material;
 pub use shape::{ArchEdge, Shape};
 pub use surface::{Surface, SurfaceMode, SurfacePlacement};
 
@@ -78,6 +84,47 @@ pub struct Look {
     pub glass: Option<Glass>,
     /// Outer panel silhouette; `Shape::Rect` draws a rounded rectangle with `radius`.
     pub shape: Shape,
+    /// Ordered dither of fills, background, backdrop and opening.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dither: Option<Dither>,
+    /// Material Design 3 widgets in these color roles instead of the instrument widgets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material: Option<Material>,
+    /// A physical instrument: plate, dials, screens, lamps and keys. Its plate has the color of a
+    /// solid `background`; Material takes precedence, and dithered fills and `ramp` do not show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<Device>,
+    /// Colors that fills without a color of their own run through over the widget's scale, so the
+    /// color at a value tells its level. Material, device and dithered fills do not use it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ramp: Vec<[u8; 4]>,
+}
+
+impl Look {
+    /// Whether buttons look different under the pointer; instrument buttons do not.
+    fn has_hover(&self) -> bool {
+        self.material.is_some()
+            || self.device.is_some()
+            || self.dither.is_some_and(|d| d.fills)
+            || !self.ramp.is_empty()
+    }
+
+    /// The tones of a dithered backdrop: none under glass, or where the background hides it.
+    fn scene_tones(&self) -> Option<Tones> {
+        let hidden = match &self.background {
+            Background::None => false,
+            Background::Solid(c) => c[3] == 255,
+            Background::Gradient(cs) => !cs.is_empty() && cs.iter().all(|c| c[3] == 255),
+        };
+        self.dither
+            .and_then(|d| d.scene)
+            .filter(|_| self.glass.is_none() && !hidden)
+    }
+
+    /// Whether the renderer needs the panel's silhouette for what it draws under the content.
+    fn has_backdrop(&self) -> bool {
+        self.glass.is_some() || self.scene_tones().is_some() || (self.blur > 0.0 && self.background != Background::None)
+    }
 }
 
 /// Liquid glass of a panel (the renderer draws it). Lengths are logical pixels; colours sRGB.
@@ -139,6 +186,10 @@ impl Default for Look {
             mono: false,
             glass: None,
             shape: Shape::Rect,
+            dither: None,
+            material: None,
+            device: None,
+            ramp: Vec::new(),
         }
     }
 }
@@ -261,6 +312,16 @@ pub struct VectorLayer {
     pub stroke_width: f32,
 }
 
+/// Emphasis of a Material button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonVariant {
+    Filled,
+    Tonal,
+    Outlined,
+    Text,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kind {
@@ -355,6 +416,16 @@ pub enum Kind {
         label: String,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         active: bool,
+        /// Material looks only; `None` is filled when active and tonal otherwise.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        variant: Option<ButtonVariant>,
+        path: Vec<usize>,
+    },
+    /// Joined buttons of equal width, one selected. Option `i` comes back in `Hit::button` as
+    /// `path` followed by `i`.
+    Choice {
+        options: Vec<String>,
+        selected: Option<usize>,
         path: Vec<usize>,
     },
     Divider,
@@ -431,6 +502,19 @@ pub struct Drawn<'a> {
     /// Halo radius in target pixels and strength.
     pub glow: f32,
     pub glow_strength: f32,
+    pub dither: Option<DrawnDither>,
+}
+
+/// What the renderer dithers of a panel, in the cells its content uses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawnDither {
+    /// Cell side, and the box origin the cells are counted from, in texture pixels.
+    pub cell: f32,
+    pub origin: f32,
+    /// Tones of the scene in the backdrop's shape.
+    pub scene: Option<Tones>,
+    /// Share of the cells shown while the panel opens; 1 when open.
+    pub reveal: f32,
 }
 
 /// What a pointer position hits.
@@ -460,6 +544,15 @@ struct SdfKey {
     margin: f32,
     scale: f32,
     pad: f32,
+}
+
+/// A panel's box and texture rectangle moved to whole target pixels, so that each texel, and with
+/// it each dither cell, lands on its own pixels. `m` is the margin around the box, in whole pixels.
+fn on_pixels([x, y, w, h]: [f32; 4], m: f32) -> ([f32; 4], [f32; 4]) {
+    let (tx, ty) = ((x - m).round(), (y - m).round());
+    // The size `paint` gives the texture.
+    let size = [(w + 2.0 * m).ceil(), (h + 2.0 * m).ceil()];
+    ([tx + m, ty + m, w, h], [tx, ty, size[0], size[1]])
 }
 
 /// A critically damped spring towards `target`.
@@ -514,6 +607,8 @@ struct Panel {
     age: f32,
     /// Displayed numbers by node path.
     springs: HashMap<String, Spring>,
+    /// The button under the pointer, and whether the pointer is down on it.
+    hot: Option<(Vec<usize>, bool)>,
 }
 
 /// Shapes text with the embedded fonts.
@@ -676,6 +771,7 @@ impl Ui {
                     distance: 0.0,
                     age: 0.0,
                     springs: HashMap::new(),
+                    hot: None,
                 });
                 self.panels.len() - 1
             }
@@ -708,6 +804,20 @@ impl Ui {
 
     pub fn contains(&self, key: &str) -> bool {
         self.panels.iter().any(|p| p.key == key)
+    }
+
+    /// Tells the panels what the pointer is over, so buttons of looks with hover states repaint.
+    pub fn set_pointer(&mut self, hit: Option<&Hit>, down: bool) {
+        for p in &mut self.panels {
+            let hot = hit
+                .filter(|h| h.key == p.key)
+                .and_then(|h| h.button.clone())
+                .map(|b| (b, down));
+            if p.hot != hot {
+                p.hot = hot;
+                p.dirty |= p.content.look.has_hover();
+            }
+        }
     }
 
     /// Advances springs and fade-ins by `dt` seconds; returns whether anything still moves, so
@@ -760,7 +870,8 @@ impl Ui {
 
     fn paint_panel(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, i: usize) -> Result<(), String> {
         let p = &self.panels[i];
-        let look = p.content.look.clone();
+        let mut look = p.content.look.clone();
+        let hot = p.hot.clone();
         let mut body = Vec::with_capacity(p.content.body.len() + 1);
         if !p.content.title.is_empty() {
             body.push(Node::new(Kind::Text {
@@ -773,10 +884,15 @@ impl Ui {
         body.extend(p.content.body.iter().cloned());
         let values: HashMap<String, f64> = p.springs.iter().map(|(k, s)| (k.clone(), s.x)).collect();
         // A halo needs room around the box; one pixel keeps the anti-aliased edge.
-        let margin = if look.glow > 0.0 { look.glow.ceil() + 2.0 } else { 1.0 };
+        let mut margin = if look.glow > 0.0 { look.glow.ceil() + 2.0 } else { 1.0 };
+        if let Some(d) = &mut look.dither {
+            // Cells and the box origin fall on whole device pixels.
+            d.cell = dither::snapped_cell(d.cell, self.scale);
+            margin = (margin * self.scale).ceil() / self.scale;
+        }
         let mut scene = vello::Scene::new();
         let base = Affine::scale(self.scale as f64) * Affine::translate((margin as f64, margin as f64));
-        let out = widgets::paint(&mut self.fonts, &mut scene, base, &look, &body, title, &values);
+        let out = widgets::paint(&mut self.fonts, &mut scene, base, &look, &body, title, &values, hot);
         let (width, height) = out.size;
         let size = (
             ((width + 2.0 * margin) * self.scale).ceil().max(1.0) as u32,
@@ -811,8 +927,7 @@ impl Ui {
 
         // Bake a cached per-panel R16Float SDF when backdrop blur or liquid glass uses a custom
         // non-rectangular silhouette; 30 Hz value updates reuse it while size and shape stay fixed.
-        let needs_sdf =
-            !look.shape.is_rect() && (look.glass.is_some() || (look.blur > 0.0 && look.background != Background::None));
+        let needs_sdf = !look.shape.is_rect() && look.has_backdrop();
         if needs_sdf {
             let shadow_pad = look.glass.map_or(0.0, |g| {
                 if g.shadow > 0.0 {
@@ -918,8 +1033,11 @@ impl Ui {
                 _ => vh - off - h,
             };
             let m = p.margin * self.scale;
-            let rect = [x, y, w, h];
-            let texture = [x - m, y - m, w + 2.0 * m, h + 2.0 * m];
+            let mut rect = [x, y, w, h];
+            let mut texture = [x - m, y - m, w + 2.0 * m, h + 2.0 * m];
+            if surf.is_none() && p.content.look.dither.is_some() {
+                (rect, texture) = on_pixels(rect, m);
+            }
             let surface = surf.map(|s| surface::screen_placement(s, (vw, vh)));
             let avoid = surface
                 .as_ref()
@@ -982,6 +1100,10 @@ impl Ui {
                     pl.rect[2] + 2.0 * m,
                     pl.rect[3] + 2.0 * m,
                 ];
+                // Panels shrunk by distance are resampled anyway.
+                if surf.is_none() && p.content.look.dither.is_some() && (pl.rect[2] - w).abs() < 1e-3 {
+                    (pl.rect, pl.texture) = on_pixels(pl.rect, m);
+                }
                 pl
             });
         }
@@ -1012,12 +1134,14 @@ impl Ui {
                 let k = placed.rect[2] / p.size.0.max(1e-3);
                 let px = self.scale * p.margin;
                 let radius = look.shape.effective_radius(p.size.0, p.size.1, look.radius) * self.scale;
-                let opacity = if look.fade > 0.0 {
+                let shown = if look.fade > 0.0 {
                     let t = (p.age / look.fade).clamp(0.0, 1.0);
                     t * t * (3.0 - 2.0 * t)
                 } else {
                     1.0
                 };
+                let dissolves = look.dither.is_some_and(|d| d.reveal);
+                let opacity = if dissolves { 1.0 } else { shown };
                 Drawn {
                     view: &p.texture.as_ref().expect("filtered in order").view,
                     placed,
@@ -1029,7 +1153,7 @@ impl Ui {
                             blur: g.frost * k,
                             glass: Some(g.scaled(k)),
                         }),
-                        None => (look.blur > 0.0 && look.background != Background::None).then_some(Backdrop {
+                        None => look.has_backdrop().then_some(Backdrop {
                             shape: [px, px, px + p.size.0 * self.scale, px + p.size.1 * self.scale],
                             radius,
                             blur: look.blur * k,
@@ -1039,6 +1163,12 @@ impl Ui {
                     sdf: p.sdf.as_ref().map(|s| (&s.view, s.bounds)),
                     glow: look.glow * k,
                     glow_strength: look.glow_strength,
+                    dither: look.dither.map(|d| DrawnDither {
+                        cell: dither::snapped_cell(d.cell, self.scale) * self.scale,
+                        origin: px,
+                        scene: look.scene_tones(),
+                        reveal: if dissolves { shown } else { 1.0 },
+                    }),
                 }
             })
             .collect()
@@ -1332,7 +1462,7 @@ mod tests {
         let values = HashMap::new();
         let mut paint = |body: &[Node]| {
             let mut scene = vello::Scene::new();
-            widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, body, 0, &values)
+            widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, body, 0, &values, None)
         };
         let one = paint(&[field("A", 1.0)]);
         let three = paint(&[field("A", 1.0), field("B", 2.0), field("C", 3.0)]);
@@ -1368,6 +1498,7 @@ mod tests {
                 Node::new(Kind::Button {
                     label: "Ack".into(),
                     active: true,
+                    variant: None,
                     path: vec![0, 1],
                 }),
             ],
@@ -1428,7 +1559,7 @@ mod tests {
         let values = HashMap::new();
         let mut paint = |body: &[Node]| {
             let mut scene = vello::Scene::new();
-            widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, body, 0, &values)
+            widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, body, 0, &values, None)
         };
         let flat = paint(&[Node::new(Kind::Timeline {
             now: Some(60.0),
@@ -1449,6 +1580,7 @@ mod tests {
             Node::new(Kind::Button {
                 label: label.into(),
                 active: false,
+                variant: None,
                 path,
             })
         };
@@ -1489,5 +1621,116 @@ mod tests {
             ],
         })]);
         assert!(stacked.size.0 >= 200.0 && stacked.size.1 < 90.0);
+    }
+
+    #[test]
+    fn every_look_lays_out_a_choice_as_equal_joined_buttons() {
+        let mut fonts = Fonts::new();
+        let values = HashMap::new();
+        let body = [Node::new(Kind::Choice {
+            options: vec!["Auto".into(), "Hold".into(), "Maintenance".into()],
+            selected: Some(1),
+            path: vec![4],
+        })];
+        let dither = Dither {
+            cell: 2.0,
+            fills: true,
+            background: true,
+            scene: None,
+            reveal: true,
+        };
+        let dithered = Look {
+            dither: Some(dither),
+            ..Look::default()
+        };
+        let material = Look {
+            material: Some(Material::from_seed([77, 190, 238, 255], true)),
+            ..Look::default()
+        };
+        let ramp = Look {
+            ramp: vec![[31, 163, 154, 255], [242, 230, 90, 255]],
+            ..Look::default()
+        };
+        let device = Look {
+            device: Some(Device {
+                finish: Finish::Brushed,
+                screws: true,
+            }),
+            ..Look::default()
+        };
+        for (look, gap, height) in [
+            (Look::default(), 6.0, 28.0),
+            (dithered, 6.0, 28.0),
+            (ramp, 6.0, 28.0),
+            (device, 4.0, 34.0),
+            (material, 2.0, 40.0),
+        ] {
+            let mut scene = vello::Scene::new();
+            let hot = Some((vec![4, 2], true));
+            let out = widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, &body, 0, &values, hot);
+            let paths: Vec<_> = out.buttons.iter().map(|b| b.0.clone()).collect();
+            assert_eq!(paths, [vec![4, 0], vec![4, 1], vec![4, 2]]);
+            let r: Vec<[f32; 4]> = out.buttons.iter().map(|b| b.1).collect();
+            assert!((r[0][2] - r[0][0] - (r[2][2] - r[2][0])).abs() < 0.01);
+            assert!((r[1][0] - r[0][2] - gap).abs() < 0.01);
+            assert_eq!(r[0][3] - r[0][1], height);
+            assert!(r[2][2] <= out.size.0 - look.padding + 0.01);
+            // `has_hover` decides on repaints, so it has to agree with what the painters draw, for a
+            // selected and another option.
+            for option in [1, 2] {
+                let mut drawn = |hot| {
+                    let mut scene = vello::Scene::new();
+                    widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, &body, 0, &values, hot);
+                    let e = scene.encoding();
+                    (
+                        e.draw_tags.len(),
+                        e.draw_data.clone(),
+                        e.path_data.clone(),
+                        format!("{:?}", e.resources.color_stops),
+                    )
+                };
+                let [idle, over, down] =
+                    [None, Some((vec![4, option], false)), Some((vec![4, option], true))].map(&mut drawn);
+                assert_eq!(idle != over, look.has_hover(), "option {option} of {look:?}");
+                assert_eq!(idle != down, look.has_hover(), "option {option} of {look:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dithered_panels_are_drawn_texel_on_pixel() {
+        // Centered in an odd width, and at a scale that leaves a fractional size.
+        for (rect, m) in [([612.5, 16.0, 376.0, 297.0], 1.0), ([100.3, 7.75, 470.6, 371.25], 2.0)] {
+            let (moved, texture) = on_pixels(rect, m);
+            assert!(texture.iter().all(|v| v.fract() == 0.0), "{texture:?}");
+            assert!((moved[0] - rect[0]).abs() <= 0.5 && (moved[1] - rect[1]).abs() <= 0.5);
+            assert_eq!([moved[0] - texture[0], moved[1] - texture[1]], [m, m]);
+            assert_eq!([moved[2], moved[3]], [rect[2], rect[3]]);
+        }
+    }
+
+    #[test]
+    fn a_dithered_backdrop_needs_a_translucent_panel_without_glass() {
+        let tones = Tones {
+            dark: [0, 0, 0, 255],
+            light: [90, 90, 90, 255],
+            levels: 3,
+        };
+        let mut look = Look {
+            background: Background::Gradient(vec![[0, 0, 0, 255], [0, 0, 0, 100]]),
+            dither: Some(Dither {
+                cell: 2.0,
+                fills: true,
+                background: true,
+                scene: Some(tones),
+                reveal: true,
+            }),
+            ..Look::default()
+        };
+        assert_eq!(look.scene_tones(), Some(tones));
+        look.background = Background::Solid([0, 0, 0, 255]);
+        assert!(look.scene_tones().is_none() && !look.has_backdrop());
+        look.background = Background::None;
+        assert!(look.has_backdrop());
     }
 }

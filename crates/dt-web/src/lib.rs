@@ -8,7 +8,7 @@ mod web;
 
 use anyhow::{Context, Result};
 use dt_renderer::RenderScene;
-use dt_viewer::{Button, Sky, Stage, Twin, parse_meta};
+use dt_viewer::{Backend, Button, Sky, Stage, Twin, parse_meta};
 use serde::Deserialize;
 
 /// Options of `Viewer::create`, from JSON. Every field is optional.
@@ -29,6 +29,8 @@ pub struct Options {
     pub env_yaw: Option<f32>,
     pub exposure: Option<f32>,
     pub cosmic_background: Option<bool>,
+    /// `auto` (default), `webgpu` or `webgl`.
+    pub backend: Backend,
 }
 
 impl Options {
@@ -107,6 +109,11 @@ mod tests {
         let o = Options::parse(r#"{"view":"aisle","exposure":0.8}"#).unwrap();
         assert_eq!(o.view.as_deref(), Some("aisle"));
         assert_eq!(o.sky().exposure, 0.8);
+        assert_eq!(o.backend, Backend::Auto);
+        assert_eq!(
+            Options::parse(r#"{"backend":"webgl"}"#).unwrap().backend,
+            Backend::WebGl
+        );
         assert!(Options::parse(r#"{"exposre":1}"#).is_err());
     }
 

@@ -35,10 +35,11 @@ flowchart LR
 | --- | --- |
 | `make viewer-shots` | 每个命名视角在 `shots/native` 中生成一个 PNG |
 | `make viewer-web-shots` | 每个命名视角在 `shots/web` 中生成一个 PNG，页面无 GPU 验证错误 |
+| `make webgl-check` | 在原生和 Chromium 中，每个命名视角的 WebGL2 图像与 WebGPU 图像相差超过 8/255 的像素不超过 0.05%；图像位于 `shots/webgl` |
 
 通过 `ARGS` 传入查看器参数。原生示例为 `ARGS="--hdr assets/env/empty_warehouse_01.hdr"`，浏览器示例为 `ARGS="--hdr empty_warehouse_01.hdr"`。`--debug N` 可查看反照率、法线、粗糙度、AO 和阴影视图。`make env-assets` 下载测试 HDRI。`make viewer` 与 `make viewer-web` 打开交互式查看器。
 
-`make test` 使用的 naga 接受某些 Chromium 编译器拒绝的 WGSL，因此着色器修改还需使用 `make viewer-web-shots` 验证。
+`make test` 使用的 naga 接受某些 Chromium 编译器拒绝的 WGSL，因此着色器修改还需使用 `make viewer-web-shots` 验证。修改 WebGL2 同样运行的着色器或通道（D38）时，使用 `make webgl-check` 验证：`make test` 只证明着色器可以转换为 GLSL ES 3.0，而原生 WebGL2 运行无法暴露仅由 GL 驱动产生的错误，例如不完整的深度纹理。
 
 ## 实时数据检查
 
@@ -61,6 +62,12 @@ flowchart LR
 | `make live-check-web` | Chromium 生成同样的结果，位于 `shots/live-web` |
 | `make hud-check` | `shots/hud-native/closeup.png` 显示直播信息栏（两组仪表对、T+ 时钟、事件时间轴）、发射轨迹图表以及含带状刻度和条形图的飞行器面板；check-hud 输出控件数量、帧时间与绘制时间 |
 | `make hud-check-web` | Chromium 生成同样的结果，位于 `shots/hud-web` |
+
+扫描（D45）与遍历全部扫描点的搜索结果对照检查。`make scan-check`（Chromium 为 `scan-check-web`）首次运行时下载两个公开扫描（77 MB：E57 格式的激光扫描房间和 LAZ 格式的激光雷达体育场，均为 CC BY 4.0），进行转换，提供 `documents/scan.json`，点击房间并将三个视图渲染到 `shots/scan-native`。使用 `--probe 20` 时，查看器在每个视图读取 20 x 20 像素网格，分别包含和不包含扫描，并在 CPU 上找出每个像素中最近的扫描点。`scripts/check-scan.ts` 的通过条件为：在含有扫描的像素中，最多 5% 显示了零件与扫描中较远的一个；房间像素与文件颜色之差的中位数不超过 16（满值 255）；`dt.scan.click` 中的坐标与 `scan-convert --point` 从 E57 文件读取的该点相差不超过 1 mm，其场景位置与根据文档算出的放置位置相差不超过 1 mm；扫描填充了气流网格单元，且位于障碍物内的采样粒子少于 2%；绘制的圆盘不超过 300 万个；帧时间 p95 不超过 33 ms。`make scan-viewer` 以交互方式打开同一场景。
+
+泼溅（D9）与对全部泼溅的 CPU 渲染结果对照检查。`make splat-check`（Chromium 为 `splat-check-web`）首次运行时下载一个公开的海螺模型（4 MB，CC0），提供 `documents/splat.json`，点击海螺并将四个视图渲染到 `shots/splat-native`：远景、近景、紧贴其侧面，以及被地面截断的第二个海螺。使用 `--probe 24` 时，查看器在关闭 FXAA 的情况下于每个视图读取 24 x 24 像素网格，分别包含和不包含泼溅，并在 CPU 上将全部泼溅混合到这些像素。`scripts/check-splat.ts` 的通过条件为：在含有泼溅的像素中，最多 3% 违反规则，即颜色与 CPU 渲染相差不超过 6（满值 255）；仅当泼溅覆盖超过一半时像素才归其所有；深度误差不超过 2 cm 加 1%；所返回的泼溅的贡献至少为最强者的十分之一。此外，至少 80% 的拾取返回贡献最强的泼溅；每个视图至少 8 个像素含有泼溅；总计至少 20 个像素含有被场景遮挡的泼溅；被点击泼溅的场景位置与根据文档算出的放置位置相差不超过 1 mm；位于障碍物内的采样粒子少于 2%；帧时间 p95 不超过 33 ms。`cargo test -p dt-io` 检查三种文件格式得到相同的泼溅。`make splat-viewer` 以交互方式打开同一场景。
+
+面板外观（D36）有像素检查。`make styles-check-web`（原生为 `styles-check`）用工厂信号提供 `documents/styles.json`，点击一台电机，并将 closeup 和 aisle 渲染到 `shots/styles-web`。`scripts/check-styles.ts` 的通过条件为：两个 Material 表面都是单一不透明颜色，在两个视图中相同，标题对比度不低于 4.5；抖动面板的内边距由完整单元组成，并随其后的场景变化；渐变面板含有渐变；拉丝仪器面板带水平纹理，喷漆面板带纹理，两者标题与面板每种颜色的对比度不低于 4.5；帧时间 p95 不超过 33 ms，UI 绘制时间 p95 不超过 16 ms。悬停、按下和打开动画通过 `make styles-viewer-web` 手动检查。
 
 运动（D31）具有独立的脚本检查。`make motion-check`（Chromium 中为 motion-check-web）提供含运动定义的 `factory.json`，以 30 Hz 运行 signal-gen（机器人关节、门状态、传送带速度），间隔约一秒渲染 aisle 和 closeup 视图。`dt-viewer --shots` 写入 `<shot>-motion.json`，包含每个运动部件的静止和当前变换以及运动读取的信号值。`scripts/check-motion.ts` 的通过条件为各随动部件保持相对于父级的静止偏移，至少 90% 的机器人关节、底座和门与对应信号的角度误差不超过 10 度，且至少 90% 的滚轮和机器人连杆在两次截图之间发生移动。
 
@@ -104,16 +111,18 @@ flowchart LR
 
 ## 嵌入检查
 
-`make embed-test` 构建元素（`make web-embed`），对 `examples/embed` 执行类型检查，使用 `factory.json` 启动运行时与信号生成器，然后在 Nix Chromium（有界面、Vulkan 上的 WebGPU）中运行 Playwright 测试。`make embed-dev` 在 http://127.0.0.1:5173 提供手动检查示例；使用 `dt-browser` 打开。
+`make embed-test` 构建元素（`make web-embed`），对 `examples/embed` 执行类型检查，使用 `factory.json` 启动运行时与信号生成器，然后运行 Playwright 测试：Linux 上使用 Nix Chromium（有界面、Vulkan 上的 WebGPU），macOS 上使用已安装的 Google Chrome，也可通过 `DT_CHROMIUM` 指定其他可执行文件。`make embed-dev` 在 http://127.0.0.1:5173 提供手动检查示例；使用 `dt-browser` 打开，添加 `?backend=webgl` 可强制使用 WebGL2。测试在三个页面上运行：使用 WebGPU 的原生 HTML 页面和 React 页面，以及通过主机名 `twin.test` 打开的原生页面。后者不是安全上下文，浏览器不提供 WebGPU，元素因此回退到 WebGL2，并略去面板断言（D38）。
 
 | 测试 | 通过条件 |
 | --- | --- |
-| 渲染（原生页面和 React） | line HUD 的 Speed 仪表显示页面写入的值，`shots/embed/<page>.png` 显示带面板的场景 |
+| 渲染 | `activeBackend()` 返回预期的 API，line HUD 的 Speed 仪表显示页面写入的值，`shots/embed/<page>.png` 显示带面板的场景 |
 | 页面写入 | 移动速度滑块、取消 Running 勾选，仪表值先变为 95 再变为 0 |
 | 点击 | 点击场景后，页面日志中出现带部件 ID 的 `dt.part.click` 事件 |
 | 应用选择 | 对电机 3 执行 `select` 和 `focusPart`，返回 `source: app` 的点击事件，并打开标题为 "Motor 3" 且包含温度的 `motor-info` 面板（`shots/embed/<page>-selected.png`） |
 | 运动 | 将 `plant/robot/0/yaw` 从 0 写入 90，使机器人 0 的第一段连杆绕底座转动 90 度（`partSphere`），在 `shots/embed/<page>-robot-0.png` 和 `-robot-90.png` 中展示 |
 | 无卡顿 | 从页面加载到环绕、缩放和移动滑块的过程中，无持续达到 500 ms 的长任务 |
+| 回退 | `requestAdapter` 返回 null 或 `requestDevice` 失败时元素使用 WebGL2 绘制；没有 WebGPU 时设置 `backend="webgpu"`，`ready` 以具体原因拒绝 |
+| 切换后端 | 将 `backend` 属性由 WebGL2 改为 WebGPU 再改回，孪生每次重启后点击仍能返回零件 |
 | 运行时 | 运行时页面成功连接，运行时的 line 面板显示信号值，点击事件到达页面（`shots/embed/runtime.png`） |
 
 ## 基准测试

@@ -4,7 +4,7 @@
 //! table for the split-sum approximation with multiple-scattering compensation. Diffuse
 //! irradiance is projected onto 9 spherical-harmonic coefficients on the CPU.
 
-use crate::gpu::{bind_group_entries, compute_pipeline, shader, wgsl_section};
+use crate::gpu::{bind_group_entries, fullscreen_pipeline, shader, target, wgsl_section};
 use anyhow::{Context, bail, ensure};
 use glam::Vec3;
 use std::f32::consts::PI;
@@ -307,7 +307,9 @@ struct BakeParams {
     yaw: f32,
     src_size: u32,
     samples: u32,
-    _pad: [u32; 2],
+    /// Cube face being drawn.
+    face: u32,
+    _pad: u32,
 }
 
 fn cube(device: &wgpu::Device, label: &str, size: u32, mips: u32) -> wgpu::Texture {
@@ -322,16 +324,29 @@ fn cube(device: &wgpu::Device, label: &str, size: u32, mips: u32) -> wgpu::Textu
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
 }
 
-fn mip_view(t: &wgpu::Texture, mip: u32, dim: wgpu::TextureViewDimension) -> wgpu::TextureView {
+/// One face of one mip, to render into.
+fn face_view(t: &wgpu::Texture, mip: u32, face: u32) -> wgpu::TextureView {
     t.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(dim),
+        dimension: Some(wgpu::TextureViewDimension::D2),
         base_mip_level: mip,
         mip_level_count: Some(1),
+        base_array_layer: face,
+        array_layer_count: Some(1),
+        ..Default::default()
+    })
+}
+
+/// `mips` mips from `mip` (all the rest for None) as a cube, to sample.
+fn cube_view(t: &wgpu::Texture, mip: u32, mips: Option<u32>) -> wgpu::TextureView {
+    t.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        base_mip_level: mip,
+        mip_level_count: mips,
         ..Default::default()
     })
 }
@@ -362,20 +377,14 @@ impl EnvGpu {
         let sky_mips = SKY_SIZE.ilog2() + 1;
         let sky = cube(device, "env sky", SKY_SIZE, sky_mips);
         let spec = cube(device, "env specular", SPEC_SIZE, SPEC_MIPS);
-        let dfg = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("dfg"),
-            size: wgpu::Extent3d {
-                width: DFG_SIZE,
-                height: DFG_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let dfg = target(
+            device,
+            "dfg",
+            (DFG_SIZE, DFG_SIZE),
+            1,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("env bake"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -384,21 +393,15 @@ impl EnvGpu {
             ..Default::default()
         });
 
-        let entry = |name: &str| {
+        let pipe = |name: &str| {
             let module = shader(device, name, &[&wgsl_section(ENV_WGSL, name)]);
-            compute_pipeline(device, &module, name)
+            let entry = format!("fs_{name}");
+            fullscreen_pipeline(device, &module, None, &entry, wgpu::TextureFormat::Rgba16Float, None)
         };
-        let to_cube = entry("to_cube");
-        let downsample = entry("downsample");
-        let prefilter = entry("prefilter");
-        let dfg_pipe = entry("integrate_dfg");
-        let params = |p: BakeParams| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bake params"),
-                contents: bytemuck::bytes_of(&p),
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
-        };
+        let to_cube = pipe("to_cube");
+        let downsample = pipe("downsample");
+        let prefilter = pipe("prefilter");
+        let dfg_pipe = pipe("integrate_dfg");
         let base = BakeParams {
             size: SKY_SIZE,
             mip: 0,
@@ -406,102 +409,98 @@ impl EnvGpu {
             yaw: img.yaw,
             src_size: SKY_SIZE,
             samples: 0,
-            _pad: [0; 2],
+            face: 0,
+            _pad: 0,
         };
         let mut enc = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            let groups = |size: u32| size.div_ceil(8);
-            // Equirect to cube mip 0.
-            let p = params(base);
-            let dst = mip_view(&sky, 0, wgpu::TextureViewDimension::D2Array);
-            let eq_view = equirect.create_view(&Default::default());
-            let bg = bind_group_entries(
-                device,
-                &to_cube.get_bind_group_layout(0),
-                &[
-                    p.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&eq_view),
-                    wgpu::BindingResource::TextureView(&dst),
-                ],
-            );
-            pass.set_pipeline(&to_cube);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups(SKY_SIZE), groups(SKY_SIZE), 6);
-            // Mip chain by 2x2 box filter.
-            for mip in 1..sky_mips {
-                let size = SKY_SIZE >> mip;
-                let p = params(BakeParams { size, mip, ..base });
-                let src = mip_view(&sky, mip - 1, wgpu::TextureViewDimension::D2Array);
-                let dst = mip_view(&sky, mip, wgpu::TextureViewDimension::D2Array);
-                let bg = bind_group_entries(
-                    device,
-                    &downsample.get_bind_group_layout(0),
-                    &[
-                        p.as_entire_binding(),
-                        wgpu::BindingResource::TextureView(&src),
-                        wgpu::BindingResource::TextureView(&dst),
-                    ],
-                );
-                pass.set_pipeline(&downsample);
+        // One full-screen draw into `dst`; `inputs` bind after the parameters.
+        let mut draw =
+            |pipe: &wgpu::RenderPipeline, p: BakeParams, inputs: &[wgpu::BindingResource], dst: &wgpu::TextureView| {
+                let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bake params"),
+                    contents: bytemuck::bytes_of(&p),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let mut resources = vec![params.as_entire_binding()];
+                resources.extend_from_slice(inputs);
+                let bg = bind_group_entries(device, &pipe.get_bind_group_layout(0), &resources);
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("env bake"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(groups(size), groups(size), 6);
+                pass.draw(0..3, 0..1);
+            };
+        use wgpu::BindingResource::{Sampler, TextureView};
+        // Equirect to cube mip 0.
+        let eq_view = equirect.create_view(&Default::default());
+        for face in 0..6 {
+            let p = BakeParams { face, ..base };
+            draw(&to_cube, p, &[TextureView(&eq_view)], &face_view(&sky, 0, face));
+        }
+        // Mip chain by 2x2 box filter.
+        for mip in 1..sky_mips {
+            let src = cube_view(&sky, mip - 1, Some(1));
+            for face in 0..6 {
+                let p = BakeParams {
+                    size: SKY_SIZE >> mip,
+                    mip,
+                    face,
+                    ..base
+                };
+                draw(
+                    &downsample,
+                    p,
+                    &[TextureView(&src), Sampler(&sampler)],
+                    &face_view(&sky, mip, face),
+                );
             }
-            // GGX prefilter, one roughness per mip.
-            let sky_cube = sky.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::Cube),
-                ..Default::default()
-            });
-            for mip in 0..SPEC_MIPS {
-                let size = SPEC_SIZE >> mip;
-                let p = params(BakeParams {
-                    size,
+        }
+        // GGX prefilter, one roughness per mip.
+        let sky_view = cube_view(&sky, 0, None);
+        for mip in 0..SPEC_MIPS {
+            for face in 0..6 {
+                let p = BakeParams {
+                    size: SPEC_SIZE >> mip,
                     mip,
                     roughness: mip as f32 / (SPEC_MIPS - 1) as f32,
                     samples: if mip == 0 { 1 } else { 256 },
+                    face,
                     ..base
-                });
-                let dst = mip_view(&spec, mip, wgpu::TextureViewDimension::D2Array);
-                let bg = bind_group_entries(
-                    device,
-                    &prefilter.get_bind_group_layout(0),
-                    &[
-                        p.as_entire_binding(),
-                        wgpu::BindingResource::TextureView(&sky_cube),
-                        wgpu::BindingResource::Sampler(&sampler),
-                        wgpu::BindingResource::TextureView(&dst),
-                    ],
+                };
+                draw(
+                    &prefilter,
+                    p,
+                    &[TextureView(&sky_view), Sampler(&sampler)],
+                    &face_view(&spec, mip, face),
                 );
-                pass.set_pipeline(&prefilter);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(groups(size), groups(size), 6);
             }
-            let p = params(BakeParams {
-                size: DFG_SIZE,
-                samples: 512,
-                ..base
-            });
-            let dfg_view = dfg.create_view(&Default::default());
-            let bg = bind_group_entries(
-                device,
-                &dfg_pipe.get_bind_group_layout(0),
-                &[p.as_entire_binding(), wgpu::BindingResource::TextureView(&dfg_view)],
-            );
-            pass.set_pipeline(&dfg_pipe);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups(DFG_SIZE), groups(DFG_SIZE), 1);
         }
-        queue.submit([enc.finish()]);
-        let cube_view = |t: &wgpu::Texture| {
-            t.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::Cube),
-                ..Default::default()
-            })
+        let dfg_view = dfg.create_view(&Default::default());
+        let p = BakeParams {
+            size: DFG_SIZE,
+            samples: 512,
+            ..base
         };
+        draw(&dfg_pipe, p, &[], &dfg_view);
+        queue.submit([enc.finish()]);
         Self {
-            sky_view: cube_view(&sky),
-            spec_view: cube_view(&spec),
-            dfg_view: dfg.create_view(&Default::default()),
+            sky_view,
+            spec_view: cube_view(&spec, 0, None),
+            dfg_view,
             sh,
         }
     }

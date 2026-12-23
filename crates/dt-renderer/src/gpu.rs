@@ -12,23 +12,58 @@ pub fn shader(device: &wgpu::Device, label: &str, parts: &[&str]) -> wgpu::Shade
 /// Shared prelude (text before the first "//@") plus the section "//@ name". Files with
 /// sections bind different resources at the same slots, which one WGSL module may not do.
 pub fn wgsl_section(src: &str, name: &str) -> String {
-    let mut parts = src.split("\n//@ ");
-    let prelude = parts.next().unwrap_or_default();
-    let body = parts
-        .find(|p| p.split_whitespace().next() == Some(name))
-        .unwrap_or_else(|| panic!("no WGSL section {name}"));
-    let body = body.split_once('\n').map_or("", |(_, rest)| rest);
-    format!("{prelude}\n{body}")
+    wgsl_sections(src, &[name])
 }
 
-/// Compute pipeline with the layout derived from the shader.
-pub fn compute_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, entry: &str) -> wgpu::ComputePipeline {
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: None,
-        module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
+/// The shared prelude once, then each named section.
+pub fn wgsl_sections(src: &str, names: &[&str]) -> String {
+    let mut parts = src.split("\n//@ ");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    let sections: Vec<&str> = parts.collect();
+    for name in names {
+        let body = sections
+            .iter()
+            .find(|p| p.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("no WGSL section {name}"));
+        out.push('\n');
+        out.push_str(body.split_once('\n').map_or("", |(_, rest)| rest));
+    }
+    out
+}
+
+/// Pipeline that draws a full-screen triangle (`vs_fullscreen`) with fragment entry `fs`; without
+/// a layout it is derived from the shader.
+pub fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: Option<&wgpu::PipelineLayout>,
+    fs: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout,
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
         cache: None,
     })
 }
@@ -135,18 +170,6 @@ pub fn texture(
             sample_type,
             view_dimension: dim,
             multisampled: false,
-        },
-    )
-}
-
-pub fn storage_texture(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
-    entry(
-        binding,
-        wgpu::ShaderStages::COMPUTE,
-        wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format,
-            view_dimension: wgpu::TextureViewDimension::D2,
         },
     )
 }

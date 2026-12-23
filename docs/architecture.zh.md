@@ -4,7 +4,7 @@
 
 本框架用于渲染三维数字孪生。场景包含 CAD 模型生成的网格、点云和高斯泼溅，并在其上绘制屏幕空间和世界空间 UI（标签、面板、仪表盘）。声明式绑定将外部系统的实时信号映射到场景与 UI 属性。UI 事件回传给这些系统。仿真模块计算风、水及刚体运动。
 
-各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D34。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、嵌入、模型遍历和截图。转换器与 CAD、点云、泼溅加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
+各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D38 及 D45。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、训练得到的泼溅、嵌入、模型遍历和截图。转换器与 CAD 加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
 
 ## 范围
 
@@ -18,7 +18,7 @@
 
 **已决定。**
 
-- 目标平台为原生桌面（Vulkan、Metal、DX12）及浏览器（wasm32 + WebGPU）。
+- 目标平台为原生桌面（Vulkan、Metal、DX12）及浏览器（wasm32 + WebGPU，以 WebGL2 作为回退）。
 - 框架以库 crate 及由场景文件驱动的运行时程序交付。
 - 首批 CAD 来源为 STEP、IGES、IFC 及三角网格格式（glTF、USD、FBX、OBJ）。
 - 首个孪生场景为工厂或生产线，包含数千至约 100 万零件、实时 PLC 与传感器信号，采用局部坐标。
@@ -33,7 +33,7 @@
 - 信号规模为 1 万至 100 万条，频率 1 Hz 至 1 kHz。
 - “简单物理”指用于可视化和假设情景探索的信号驱动场，暂不用于须认证的分析。
 
-**首版范围之外。** WebGL2、地理空间参考系统和地形、场景编辑器、浏览器内 CAD 导入、三维自由液面、XR、服务端像素流。
+**首版范围之外。** 地理空间参考系统和地形、场景编辑器、浏览器内 CAD 导入、三维自由液面、XR、服务端像素流。
 
 ## 进程
 
@@ -43,7 +43,7 @@
 |---|---|---|
 | `dt-convert` | 原生 CLI | 将源资产转换为资产包及 COPC 文件。只有该进程链接 CAD 内核。 |
 | `dt-runtime` | 原生 | 提供文档、信号与事件，可选工厂零件模型、刚体接触和离屏渲染。协议适配器尚在规划中。 |
-| `dt-web` | wasm32 + WebGPU | 在 Web 应用的浏览器画布中渲染，作为 `dt-runtime` 服务端的客户端或由应用直接提供数据（Web 嵌入）。 |
+| `dt-web` | wasm32 + WebGPU 或 WebGL2 | 在 Web 应用的浏览器画布中渲染，作为 `dt-runtime` 服务端的客户端或由应用直接提供数据（Web 嵌入）。 |
 
 ```mermaid
 flowchart LR
@@ -66,21 +66,21 @@ flowchart LR
 
 ## 工作区
 
-所有 Rust crate 位于同一个 Cargo 工作区。下表及依赖图描述目标模块划分，其中 `dt-core`、`dt-io`、`dt-adapters` 和 `dt-app` 为规划内容。
+所有 Rust crate 位于同一个 Cargo 工作区。下表及依赖图描述目标模块划分，其中 `dt-core`、`dt-adapters` 和 `dt-app` 为规划内容，`dt-io` 目前只包含点云读取器。
 
 | Crate | 职责 | 能否构建为 wasm32 |
 |---|---|---|
 | `dt-core` | 场景模型、标识符、f64 变换、场景文件类型、能力级别 | 是 |
 | `dt-renderer` | 用于网格、点、泼溅、场和标签的 wgpu 渲染器，支持拾取及轮廓线 | 是 |
 | `dt-ui` | 保留式 UI 树、布局、文本塑形、字形图集、控件、图表及二维绘制 | 是 |
-| `dt-io` | 资产包读写、glTF 加载器、COPC 流式加载、泼溅和场读取器、文件与 HTTP Range 获取 | 读取器是，构建器仅原生 |
+| `dt-io` | 点云读取器、圆盘拟合和打包扫描（D45）、泼溅读取器（D9）。规划：资产包读写、glTF 加载器、COPC 流式加载、场读取器、文件与 HTTP Range 获取 | 读取器是，构建器仅原生 |
 | `dt-data` | 信号目录和存储、派生信号、绑定、事件总线 | 是 |
 | `dt-sim` | 场、求解器调度器、计算求解器、刚体 | 是 |
 | `dt-api` | 传输类型、API 客户端及 `server` feature 下的 API 服务端 | 客户端是，服务端否 |
 | `dt-adapters` | MQTT 和 Sparkplug B、OPC UA、Modbus | 否 |
 | `dt-app` | 应用构建器、帧循环、窗口及输入集成 | 是 |
 
-当前工作区中，`dt-scenegen` 生成工厂场景及其零件实例和组元数据。`dt-viewer` 通过原生和浏览器共用的 `Stage` 集成 `dt-data`、`dt-renderer`、`dt-ui`、`dt-sim` 与 API 客户端。`dt-runtime` 也使用其场景准备及渲染器来生成截图。
+当前工作区中，`dt-scenegen` 生成工厂场景及其零件实例和组元数据。`dt-viewer` 通过原生和浏览器共用的 `Stage` 集成 `dt-data`、`dt-io`、`dt-renderer`、`dt-ui`、`dt-sim` 与 API 客户端。`dt-runtime` 也使用其场景准备及渲染器来生成截图。
 
 ```mermaid
 flowchart BT
@@ -154,7 +154,7 @@ flowchart TD
 
 `dt-renderer` 是基于 wgpu 的 GPU 驱动渲染器。场景数据位于 GPU 存储缓冲区，由计算通道决定绘制内容。
 
-**能力级别。** `Core` 只使用 WebGPU 核心功能和默认限制，可运行于所有目标平台。`Native` 在适配器提供所需功能时开启快速路径（间接绘制计数、64 位原子操作、网格着色器）。两个级别共享一条代码路径，快速路径替换其中的单个通道。
+**能力级别。** `Core` 只使用 WebGPU 核心功能和默认限制，可运行于所有具备这些能力的目标平台。`WebGl2` 是没有存储缓冲区和计算着色器的浏览器所用的回退级别（D38）：场景数据表为整数纹理，由 CPU 执行剔除，暂不绘制 UI 面板。`Native` 为规划内容，在适配器提供所需功能时开启快速路径（间接绘制计数、64 位原子操作、网格着色器）。各级别共用光栅化和着色的着色器，快速路径替换其中的单个通道。
 
 **GPU 场景。** 存储缓冲区保存实例（变换、网格、材质、逐实例状态）、簇（包围范围、偏移、LOD 误差）、量化顶点、索引和材质。资产包构建器将每个网格切分为至多 128 个三角形的簇，并构建一条简化网格 LOD 链。
 
@@ -168,14 +168,14 @@ flowchart LR
   VIS --> HIZ["供下次剔除使用的 Hi-Z 金字塔"]
   CULL --> SHD["级联阴影：逐级剔除并绘制深度"]
   SHD --> SHADE
-  VIS --> PTS["点云写入 ID 与深度"]
-  PTS --> SHADE["不透明着色、边线、环境光遮蔽"]
-  SHADE --> PAN["世界空间面板"]
+  VIS --> SHADE["不透明着色、边线、环境光遮蔽"]
+  SHADE --> PTS["扫描：ID 与深度，然后是颜色"]
+  PTS --> SPL["泼溅：投影、排序、混合、合成"]
+  SPL --> PAN["世界空间面板"]
   PAN --> FLD["场：水面、粒子、切片、体积"]
   FLD --> OIT["幽灵化零件及剖面封盖"]
   OIT --> TONE["色调映射"]
-  TONE --> SPL["泼溅：排序、混合、合成"]
-  SPL --> OVL["选中轮廓和标签"]
+  TONE --> OVL["选中轮廓和标签"]
   OVL --> SUI["屏幕空间 UI"]
 ```
 
@@ -241,9 +241,12 @@ GPU 内存采用多个固定大小的内存池，实行最近最少使用（LRU�
 
 ## 点云与高斯泼溅
 
-- **点。** 运行时采用 COPC 流式加载：按字节范围获取八叉树节点，由工作线程解码，每帧根据投影点间距选择节点直至达到点数预算。节点以实例化四边形绘制并写入 ID 和深度，随后应用 Eye-Dome Lighting 光照。计算光栅化是 `Native` 级别的快速路径。
-- **泼溅。** 读取器接受 PLY、SPZ 和带 `KHR_gaussian_splatting` 的 glTF，并重新组织为统一的分块 GPU 布局。计算通道对泼溅执行投影、剔除和裁切，GPU 基数排序后，以实例化四边形从远至近混合，对不透明物体的深度进行深度测试且禁用深度写入。泼溅颜色为显示参考空间，因此泼溅先混合至独立目标，再于色调映射后合成。泼溅与幽灵化零件间的顺序为近似结果。
-- **拾取。** 点云拾取返回点索引及原始 f64 坐标。泼溅采用按需运行的独立通道，对 alpha 超过阈值的片元写入泼溅 ID 及深度。
+- **点（D45）。** `dt-io` 读取 LAS、LAZ、E57 和 PLY，并为每个点拟合一个有向高斯圆盘。`scan-convert` 将结果写为打包的 `.dtscan` 文件，浏览器只加载此格式；原生查看器也可在加载时转换。`Renderer::set_scans` 接收圆盘及其放置方式。CPU 每帧剔除数据块并决定每块绘制多少圆盘；一个通道写入深度和圆盘 ID，一个通道累加该深度附近的加权颜色，最后将均值写入 HDR。
+- **查看器中的扫描。** `ScanManager` 跟随文档的 `scans`：在后台加载文件，写入 `scan/<id>/loaded` 和 `scan/<id>/points`，并向 `SimManager` 提供扫描所填充的网格单元。
+- **流式加载（D8，规划）。** 运行时采用 COPC 流式加载：按字节范围获取八叉树节点，由工作线程解码，每帧根据投影点间距选择节点直至达到点数预算。计算光栅化是 `Native` 级别的快速路径。
+- **泼溅（D9）。** `dt-io` 在原生平台和浏览器中将 PLY、SPZ 和 glTF `KHR_gaussian_splatting` 读入统一的分块 GPU 布局。`Renderer::set_splats` 接收缓冲区及其放置方式。CPU 每帧剔除数据块，计算通道投影其中的泼溅，GPU 基数排序对所有放置实例统一排序，再以索引四边形从远至近混合，并被零件和扫描的深度遮挡。结果合成到 HDR，泼溅覆盖像素大部分时写入其平均深度。
+- **查看器中的泼溅。** `SplatManager` 跟随文档的 `splats`，方式与 `ScanManager` 处理扫描相同，并写入 `splat/<id>/loaded` 和 `splat/<id>/count`。二者均由 `Assets` 持有。
+- **拾取。** 点云拾取返回该点在源文件中的索引及其 f64 源坐标。泼溅覆盖像素大部分时，一个只在拾取时运行的通道列出该像素上的泼溅，并返回贡献光线最多的一个。
 
 ## UI
 
@@ -264,7 +267,7 @@ flowchart TD
 ```
 
 - **布局与绘制。** 绑定值发生变化而节点大小不变时，只重绘该节点，无需重新布局。绘制器通过 vello 将矩形、路径、字形序列和图像绘制到任意纹理视图，因此同一棵树既可用于屏幕，也可用于世界空间面板。只有面板子树有变动时才重绘其纹理。
-- **当前已实现。** 面板的 `body` 为由行、列、网格、堆叠、抛物线弧及控件（数值显示、仪表、刻度带、条形图、图表、平面或抛物线时间轴、矢量图、状态、字段、按钮、文字、分隔线）组成的树，在文档的 `panels` 中声明，并附带 `theme`、各面板的 `style`（含 `shape`：矩形、胶囊形、切角、抛物线拱、多边形或 SVG 路径）及可选的三维曲面或透视 `surface`（`bend`、`curve_y`、`pitch`、`yaw` 或 `world_size`）。`dt_data::Resolver` 根据存储及历史信号解析内容（D25、D26、D32）。`dt-ui` 使用 taffy 布局节点树，使用 parley 对文本塑形（Geist、Geist Mono），使用 vello 将每个已变更面板绘制到自己的纹理（对于非矩形模糊或玻璃形状另缓存一份 `R16Float` 轮廓有符号距离场），将世界空间面板放置在锚点旁（或布置为三维世界空间曲面），将 HUD 面板停靠在九个位置之一（D24、D32）。弹簧动画、淡入、辉光、背景模糊和渐变由样式决定（D28），`style.glass` 将背景变为液态玻璃（D29）。渲染器在 `encode_overlays` 中绘制面板。文档的 `scene` 增加由渲染器绘制的路径、轨迹和标记（D27）。
+- **当前已实现。** 面板的 `body` 为由行、列、网格、堆叠、抛物线弧及控件（数值显示、仪表、刻度带、条形图、图表、平面或抛物线时间轴、矢量图、状态、字段、按钮、选项组、文字、分隔线）组成的树，在文档的 `panels` 中声明，并附带 `theme`、各面板的 `style`（含 `shape`：矩形、胶囊形、切角、抛物线拱、多边形或 SVG 路径）及可选的三维曲面或透视 `surface`（`bend`、`curve_y`、`pitch`、`yaw` 或 `world_size`）。`dt_data::Resolver` 根据存储及历史信号解析内容（D25、D26、D32）。`dt-ui` 使用 taffy 布局节点树，使用 parley 对文本塑形（Geist、Geist Mono），使用 vello 将每个已变更面板绘制到自己的纹理（对于非矩形模糊或玻璃形状另缓存一份 `R16Float` 轮廓有符号距离场），将世界空间面板放置在锚点旁（或布置为三维世界空间曲面），将 HUD 面板停靠在九个位置之一（D24、D32）。弹簧动画、淡入、辉光、背景模糊和渐变由样式决定（D28），`style.glass` 将背景变为液态玻璃（D29）。`style.preset` 指定一种外观（`material`、`dither`、`gradient`、`device`）并提供默认值，`dither` 和 `ramp` 也可单独设置，`documents/styles.json` 对比各种外观（D36）。渲染器在 `encode_overlays` 中绘制面板。文档的 `scene` 增加由渲染器绘制的路径、轨迹和标记（D27）。
 - **控件。** 容器（flex、grid）、滚动、文字、数值显示、仪表、条形图、时间序列图、表格、图像、按钮、切换开关、滑块、选择器。图表将历史数据缩减为每列像素的最小值和最大值。
 - **标签。** 标签由渲染器通道绘制，从覆盖率图集中以设备像素大小实例化字形四边形，锚定至节点，支持深度测试或始终置顶。屏幕空间网格根据优先级丢弃重叠标签。
 - **输入。** 命中检测顺序为屏幕 UI、世界空间面板（将指针映射到面板坐标），最后为场景拾取。点击面板按钮发出 `dt.ui.button`。
@@ -339,6 +342,8 @@ flowchart LR
 | 事件 | 数据 |
 | --- | --- |
 | `dt.part.click` | `part_id`（空白区域为 null）、`instance`、`position`、`pixel` |
+| `dt.scan.click` | `scan`、`source`、`point`（源文件中的索引）、`source_position`、`position`、`normal`，以及扫描包含时的 `rgb`、`intensity`、`class` |
+| `dt.splat.click` | `splats`、`source`、`splat`（源文件中的索引）、`source_position`、`position`（其中心）、`hit`（点击位置）、`opacity`、`rgb` |
 | `dt.part.hover` | `part_id`，悬停零件变化时发送 |
 | `dt.camera.move` | `eye`、`target`，每秒最多 10 次 |
 | `dt.ui.button` | `panel`、`node`（面板主体中的索引路径）、`label`、`part_id`、`instance` |
@@ -513,12 +518,12 @@ Web 应用通过 `<digital-twin>` 元素（`packages/web`）或 `<DigitalTwin>` 
 
 | 用途 | 元素 API |
 |---|---|
-| 场景及外观 | 属性 `scene`（场景文件 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL） |
+| 场景及外观 | 属性 `scene`（场景文件 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL）、`backend`（`auto`、`webgpu`、`webgl`） |
 | 应用数据输入 | `load(document)`、`write({path: value}, time?)` |
 | 运行时数据输入 | 属性 `runtime`（流 URL），由运行时发送文档及信号 |
 | 指令 | `select(partId)`、`focusPart(partId)`、`goTo(view)`、`emit(type, data)` |
 | 事件输出 | `twin-event` DOM 事件与 `on(pattern, handler)`（`*`、`dt.part.*` 或单个类型）：零件点击（含类别及 `n`）、悬停、面板按钮、按键、相机运动、应用事件 |
-| 查询 | `panels()`、`partId(family, n)`、`parts()`、`camera()`、`views()`、`connected()` |
+| 查询 | `panels()`、`partId(family, n)`、`parts()`、`camera()`、`views()`、`connected()`、`activeBackend()` |
 
 在查看器准备就绪前发出的调用会在其就绪后按顺序执行。连接运行时后，孪生体也将其事件发给运行时。仅当输入、数据、动画或待处理的拾取需要时，元素才渲染一帧。
 
@@ -526,7 +531,7 @@ Web 应用通过 `<digital-twin>` 元素（`packages/web`）或 `<DigitalTwin>` 
 
 | | 原生 | 浏览器 |
 |---|---|---|
-| GPU API | 通过 wgpu 使用 Vulkan、Metal、DX12 | WebGPU，无 WebGL2 回退 |
+| GPU API | 通过 wgpu 使用 Vulkan、Metal、DX12 | WebGPU，缺少时使用 WebGL2（D38） |
 | 线程 | 窗口线程、异步 I/O 运行时、解码工作线程池 | 单个 wasm32 线程及用于解码的 Web Workers |
 | 内存 | 主机 RAM | wasm32 限制为 4 GiB，各内存池大小不超过该限制 |
 | 资产访问 | 文件及 HTTP | HTTP Range 请求 |

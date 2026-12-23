@@ -38,7 +38,7 @@ use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::pipeline::{ActiveHooks, ContactModificationContext, PairFilterContext, PhysicsHooks, PhysicsWorld};
 use rapier3d::prelude::{
     FixedJointBuilder, ImpulseJointHandle, JointAxis, PrismaticJointBuilder, RigidBodyBuilder, RigidBodyHandle,
-    RigidBodyType,
+    RigidBodyPosition, RigidBodyType,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -58,7 +58,8 @@ const SAME_POSE: f32 = 1e-6;
 const SAME_FORCE: f32 = 0.01;
 const SAME_FORCE_REL: f32 = 1e-3;
 /// A forced body that nothing carries stays awake while its forces and gravity leave more than
-/// this acceleration, m/s^2: the solver would put a slow swing to sleep off its balance.
+/// this acceleration, m/s^2 or rad/s^2: the solver would put a slow swing or turn to sleep off its
+/// balance.
 const BALANCED: f32 = 0.01;
 /// Springs on one body whose `RigidWorld::spring_load` adds up to more than this are refused. The
 /// forces are held constant over a step, and springs on two bodies diverge above 2.
@@ -152,8 +153,9 @@ pub struct Contact {
     pub normal: Vec3,
     /// Penetration in meters at the deepest point; negative is a gap.
     pub depth: f32,
-    /// Speed at which the bodies approached along the normal at that point at the start of the
-    /// step, m/s.
+    /// Speed at which the bodies approached along the normal at that point, m/s, in the step they
+    /// met or, later, in the last step: dynamic bodies at their velocity at the start of the step,
+    /// kinematic ones at the step's.
     pub speed: f32,
     /// Normal force in N the solver applied to keep the bodies apart, averaged over the step; an
     /// impact is spread over it. 0 for pairs without a dynamic body, which are not solved.
@@ -385,6 +387,9 @@ fn solved_impulse(pair: &rapier3d::geometry::ContactPair) -> f32 {
         .sum()
 }
 
+/// A body's center of mass, then its (linear, angular) velocities in this step and in the one before.
+type Before = (Vec3, [(Vec3, Vec3); 2]);
+
 fn vec3(v: Vector) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
@@ -481,7 +486,8 @@ impl RigidWorld {
         id
     }
 
-    /// `a` and `b` never touch (a part and the part it is mounted on).
+    /// `a` and `b` never touch (a part and the part it is mounted on). If they touch now, that
+    /// ends within `END_STEPS` steps.
     pub fn ignore_pair(&mut self, a: BodyId, b: BodyId) {
         self.hooks.pairs.insert((a.0.min(b.0), a.0.max(b.0)));
     }
@@ -542,10 +548,11 @@ impl RigidWorld {
             if next.rotation.dot(rb.position().rotation) < 0.0 {
                 next.rotation = -next.rotation;
             }
-            // An unchanged pose is no move: rapier would otherwise update the body's colliders.
-            let now = rb.position();
-            if (next.translation - now.translation).length() <= SAME_POSE
-                && turn(next.rotation, now.rotation) <= SAME_POSE
+            // An unchanged target is no move: rapier would otherwise update the body's colliders.
+            // The target is the current pose unless one was set since the last step.
+            let target = rb.next_position();
+            if (next.translation - target.translation).length() <= SAME_POSE
+                && turn(next.rotation, target.rotation) <= SAME_POSE
             {
                 return;
             }
@@ -680,9 +687,10 @@ impl RigidWorld {
     /// of momentum less weight, applied forces and the normal forces of its contacts. Friction on
     /// what the body still touches counts as carried. The joint itself keeps only the impulse of the
     /// solver's last substep. `before` has the velocities at the start of the step.
-    fn load_holds(&mut self, before: &HashMap<u32, (Vec3, Vec3, Vec3)>) {
+    fn load_holds(&mut self, before: &HashMap<u32, Before>) {
         for (&i, h) in &mut self.holds {
-            let Some((v, ..)) = before.get(&i) else {
+            // Held bodies are dynamic, so the last velocity is the one the step started from.
+            let Some((_, [_, (v, _)])) = before.get(&i) else {
                 continue;
             };
             let rb = &self.world.bodies[self.bodies[i as usize].handle];
@@ -932,9 +940,12 @@ impl RigidWorld {
             rb.reset_torques(false);
             rb.add_force(vector(f), false);
             rb.add_torque(vector(t), false);
-            let hangs = f != Vec3::ZERO && !held.contains(&i) && !self.holds.contains_key(&i);
-            let pull = f * rb.mass_properties().local_mprops.inv_mass + vec3(self.world.gravity) * rb.gravity_scale();
-            if changed || (hangs && pull.length() > BALANCED) {
+            let hangs = (f != Vec3::ZERO || t != Vec3::ZERO) && !held.contains(&i) && !self.holds.contains_key(&i);
+            let m = &rb.mass_properties().local_mprops;
+            let pull = f * m.inv_mass + vec3(self.world.gravity) * rb.gravity_scale();
+            // At most the angular acceleration, by the axis that turns most easily.
+            let spin = t.length() * vec3(m.inv_principal_inertia).max_element();
+            if changed || (hangs && pull.length().max(spin) > BALANCED) {
                 rb.wake_up(true);
                 self.stirred.push(i);
             }
@@ -1057,15 +1068,6 @@ impl RigidWorld {
         true
     }
 
-    /// Makes the next `moved` report a dynamic body wherever it is, as one whose last pose is not known
-    /// to whoever reads them.
-    pub fn report(&mut self, id: BodyId) {
-        if self.kind(id) == BodyKind::Dynamic {
-            self.bodies[id.0 as usize].reported.translation = Vector::splat(f32::INFINITY);
-            self.dirty.insert(id.0);
-        }
-    }
-
     pub fn is_out(&self, id: BodyId) -> bool {
         self.bodies[id.0 as usize].out
     }
@@ -1138,13 +1140,28 @@ impl RigidWorld {
         let mut moving: BTreeSet<u32> = stirred.iter().chain(&self.settling).copied().collect();
         self.settling = stirred;
         moving.extend(awake(&self.world));
-        // Velocities before the step, for approach speeds: (linear, angular, center of mass).
-        // Bodies not moving are at rest.
-        let before: HashMap<u32, (Vec3, Vec3, Vec3)> = moving
+        // Velocities for approach speeds: center of mass, then (linear, angular) in this step and
+        // in the one before. A dynamic body's are both the one before the step, which the solver
+        // changes; a kinematic body's takes it to the pose set for this step, which rapier works
+        // out only while stepping. Bodies not moving are at rest.
+        let dt = self.dt();
+        let before: HashMap<u32, Before> = moving
             .iter()
             .map(|&i| {
-                let rb = &self.world.bodies[self.bodies[i as usize].handle];
-                (i, (vec3(rb.linvel()), vec3(rb.angvel()), vec3(rb.center_of_mass())))
+                let b = &self.bodies[i as usize];
+                let rb = &self.world.bodies[b.handle];
+                let last = (vec3(rb.linvel()), vec3(rb.angvel()));
+                let now = if b.kind == BodyKind::Kinematic {
+                    let path = RigidBodyPosition {
+                        position: *rb.position(),
+                        next_position: *rb.next_position(),
+                    };
+                    let vel = path.interpolate_velocity(1.0 / dt, rb.local_center_of_mass());
+                    (vec3(vel.linvel), vec3(vel.angvel))
+                } else {
+                    last
+                };
+                (i, (vec3(rb.center_of_mass()), [now, last]))
             })
             .collect();
         // With nothing awake and nothing stirred rapier's step changes nothing; skip it.
@@ -1196,11 +1213,18 @@ impl RigidWorld {
                     } else {
                         (vec3(c.point2), vec3(c.normal2))
                     };
-                    let at = |b: BodyId| {
+                    let at = |b: BodyId, k: usize| {
                         before
                             .get(&b.0)
-                            .map_or(Vec3::ZERO, |&(v, w, com)| v + w.cross(point - com))
+                            .map_or(Vec3::ZERO, |(com, v)| v[k].0 + v[k].1.cross(point - com))
                     };
+                    let approach = |k| (at(key.0, k) - at(key.1, k)).dot(normal);
+                    // Rapier finds a pair that came close in one long move only a step later. A new
+                    // pair that touched before this step met in the last one, at its speed.
+                    let mut speed = approach(0);
+                    if !self.touching.contains_key(&key) && c.dist + speed * dt <= BEGIN_DIST {
+                        speed = approach(1);
+                    }
                     now.insert(
                         key,
                         Contact {
@@ -1209,7 +1233,7 @@ impl RigidWorld {
                             point,
                             normal,
                             depth: -c.dist,
-                            speed: (at(key.0) - at(key.1)).dot(normal),
+                            speed,
                             force: impulse / self.world.integration_parameters.dt,
                         },
                     );
@@ -1217,9 +1241,10 @@ impl RigidWorld {
             }
         }
         // A pair of two bodies that did not move keeps its state: touching in the last step
-        // means touching now, apart stays apart.
+        // means touching now, apart stays apart. A pair ignored since then runs out and ends.
         for (&(a, b), t) in &mut self.touching {
-            if t.last + 1 == steps && !moving.contains(&a.0) && !moving.contains(&b.0) {
+            if t.last + 1 == steps && !moving.contains(&a.0) && !moving.contains(&b.0) && !self.hooks.ignored(a.0, b.0)
+            {
                 t.last = steps;
             }
         }
@@ -1455,7 +1480,7 @@ mod tests {
         let c = c.unwrap();
         assert!(c.normal.dot(-Vec3::X) > 0.99, "{c:?}");
         assert!((c.depth - 0.01).abs() < 1e-4, "{c:?}");
-        // The arm moved at 1.2 m/s in the step before.
+        // The arm moves at 1.2 m/s.
         assert!((c.speed - 1.2).abs() < 0.05, "{c:?}");
         // Deep overlap is measured exactly: half way through, the arm is 0.25 m deep.
         let mut w2 = RigidWorld::new(RigidConfig::default());
@@ -1592,6 +1617,91 @@ mod tests {
         let c = cube(&mut w, 0.1);
         let k = w.add_body(body(BodyKind::Kinematic, c, Vec3::new(0.5, 0.5, 0.09)));
         assert_eq!(begins(&w.step()), [(plate.0, k.0)]);
+    }
+
+    #[test]
+    fn a_pair_ignored_while_it_touches_ends_and_stays_apart() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        let s = cube(&mut w, 0.25);
+        let wall = w.add_body(body(BodyKind::Static, s, Vec3::new(0.0, 0.0, 1.0)));
+        let arm = w.add_body(body(BodyKind::Kinematic, s, Vec3::new(0.4, 0.0, 1.0)));
+        assert_eq!(begins(&w.step()), [(wall.0, arm.0)]);
+        // Neither body moves any more.
+        for _ in 0..5 {
+            assert!(w.step().is_empty());
+        }
+        w.ignore_pair(arm, wall);
+        let events: Vec<_> = (0..10).flat_map(|_| w.step()).collect();
+        assert_eq!(ends(&events), [(wall.0, arm.0)], "{events:?}");
+        assert_eq!((events.len(), w.touching().count()), (1, 0));
+    }
+
+    #[test]
+    fn the_last_pose_set_before_a_step_wins_even_when_it_is_the_current_one() {
+        let mut w = RigidWorld::new(RigidConfig::default());
+        let s = cube(&mut w, 0.25);
+        let arm = w.add_body(body(BodyKind::Kinematic, s, Vec3::ZERO));
+        w.step();
+        w.set_kinematic_pose(arm, &Affine3A::from_translation(Vec3::X));
+        w.set_kinematic_pose(arm, &Affine3A::IDENTITY);
+        w.step();
+        assert!(w.pose(arm).translation.length() < 1e-6, "{:?}", w.pose(arm));
+    }
+
+    #[test]
+    fn a_kinematic_contact_reports_the_speed_of_the_step_it_began_in() {
+        // From `x` by `first`, then by `second`, into a cube at the origin (contact at -0.5).
+        let speed = |x: f32, first: f32, second: f32| {
+            let mut w = RigidWorld::new(RigidConfig::default());
+            let s = cube(&mut w, 0.25);
+            w.add_body(body(BodyKind::Static, s, Vec3::ZERO));
+            let arm = w.add_body(body(BodyKind::Kinematic, s, Vec3::X * x));
+            w.step();
+            // Held after the second move: rapier may find the pair only in the step after.
+            for x in [x + first, x + first + second, x + first + second] {
+                w.set_kinematic_pose(arm, &Affine3A::from_translation(Vec3::X * x));
+                if let [ContactEvent::Begin(c)] = w.step()[..] {
+                    return c.speed * w.dt();
+                }
+            }
+            panic!("no contact");
+        };
+        for (x, first, second, moved) in [
+            // Near the cube, on its first move and after a slower one.
+            (-0.51, 0.05, 0.0, 0.05),
+            (-0.53, 0.02, 0.05, 0.05),
+            // From too far away for rapier to find the pair in the step they meet.
+            (-0.6, 0.12, 0.0, 0.12),
+            (-0.6, 0.02, 0.1, 0.1),
+        ] {
+            let got = speed(x, first, second);
+            assert!((got - moved).abs() < 1e-3, "from {x} by {first}, {second}: {got}");
+        }
+        // A turning arm: 0.1 rad in one step at 1 m from its axis, with q and -q as its pose.
+        for sign in [1.0, -1.0] {
+            let mut w = RigidWorld::new(RigidConfig::default());
+            let s = w.add_hull(&[
+                Vec3::new(0.0, -0.05, -0.05),
+                Vec3::new(0.0, 0.05, -0.05),
+                Vec3::new(0.0, 0.0, 0.05),
+                Vec3::new(1.0, -0.05, -0.05),
+                Vec3::new(1.0, 0.05, -0.05),
+                Vec3::new(1.0, 0.0, 0.05),
+            ]);
+            let post = cube(&mut w, 0.05);
+            let arm = w.add_body(body(BodyKind::Kinematic, s, Vec3::ZERO));
+            w.add_body(body(BodyKind::Static, post, Vec3::new(0.95, 0.15, 0.0)));
+            w.step();
+            let q = Quat::from_rotation_z(0.1) * sign;
+            w.set_kinematic_pose(arm, &Affine3A::from_quat(q));
+            // Too far for rapier to find the pair before the step after.
+            let events = [w.step(), w.step()].concat();
+            let [ContactEvent::Begin(c)] = events[..] else {
+                panic!("sign {sign}: {events:?}")
+            };
+            let moved = c.speed * w.dt();
+            assert!((0.08..0.11).contains(&moved), "sign {sign}: {moved} m in the step");
+        }
     }
 
     #[test]
@@ -1801,6 +1911,27 @@ mod tests {
             assert!(!w.is_sleeping(c), "asleep at step {n}, x {}", w.pose(c).translation.x);
         }
         assert!(touched > 100, "touching in {touched} of 1200 steps");
+    }
+
+    #[test]
+    fn a_body_that_two_opposite_pushes_turn_slowly_stays_awake() {
+        let mut w = free();
+        let s = cube(&mut w, 0.25);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::ZERO));
+        let side = |sign: f32| Force::Push {
+            force: Vec3::X * 0.26 * sign,
+            local: true,
+            at: Some(Vec3::Y * -0.25 * sign),
+        };
+        // 0.13 N m on 2.604 kg m^2: 0.05 rad/s^2, still under the solver's sleep threshold when
+        // it would put a body at rest to sleep.
+        for n in 0..300 {
+            w.apply_forces(&[(c, side(1.0)), (c, side(-1.0))]);
+            w.step();
+            assert!(!w.is_sleeping(c), "asleep at step {n}");
+        }
+        let spin = vec3(w.body(c).angvel()).z;
+        assert!((spin - 0.25).abs() < 0.01, "{spin} rad/s after 5 s");
     }
 
     #[test]

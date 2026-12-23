@@ -1,6 +1,7 @@
 // Environment bake: equirect -> cube, cube mip chain, GGX prefilter, DFG lookup table.
 // Text before the first "//@" is shared; each "//@ name" section becomes its own module with
-// entry point `name`, since the sections bind different resources at the same slots.
+// entry point `fs_name`, since the sections bind different resources at the same slots. Each draw
+// renders one cube face of one mip (or the DFG table) with a full-screen triangle.
 // World is Z up. Cube faces follow the WebGPU convention (+X, -X, +Y, -Y, +Z, -Z).
 
 const PI: f32 = 3.14159265;
@@ -12,7 +13,8 @@ struct Params {
     yaw: f32,
     src_size: u32,
     samples: u32,
-    pad0: u32,
+    // Cube face being drawn.
+    face: u32,
     pad1: u32,
 }
 
@@ -61,9 +63,14 @@ fn basis(n: vec3<f32>) -> mat3x3<f32> {
 
 @group(0) @binding(0) var<uniform> params: Params;
 
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
 //@ to_cube
 @group(0) @binding(1) var equirect: texture_2d<f32>;
-@group(0) @binding(2) var cube_out: texture_storage_2d_array<rgba16float, write>;
 
 fn equirect_load(px: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
     let x = ((px.x % dims.x) + dims.x) % dims.x;
@@ -87,11 +94,9 @@ fn equirect_sample(d: vec3<f32>) -> vec3<f32> {
     return mix(mix(a, b, f.x), mix(c, e, f.x), f.y);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn to_cube(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.size || id.y >= params.size) {
-        return;
-    }
+@fragment
+fn fs_to_cube(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let id = vec2<u32>(frag.xy);
     // Undo the yaw: the texel seen in world direction d comes from image direction R(-yaw) d.
     let c = cos(params.yaw);
     let s = sin(params.yaw);
@@ -102,7 +107,7 @@ fn to_cube(@builtin(global_invocation_id) id: vec3<u32>) {
         let u = 2.0 * (f32(id.x) + 0.5 + o.x) / f32(params.size) - 1.0;
         let v = 2.0 * (f32(id.y) + 0.5 + o.y) / f32(params.size) - 1.0;
         var q: vec3<f32>;
-        switch id.z {
+        switch params.face {
             case 0u: { q = vec3<f32>(1.0, -v, -u); }
             case 1u: { q = vec3<f32>(-1.0, -v, u); }
             case 2u: { q = vec3<f32>(u, 1.0, v); }
@@ -113,41 +118,34 @@ fn to_cube(@builtin(global_invocation_id) id: vec3<u32>) {
         q = normalize(q);
         acc += equirect_sample(vec3<f32>(c * q.x + s * q.y, -s * q.x + c * q.y, q.z));
     }
-    textureStore(cube_out, vec2<u32>(id.xy), id.z, vec4<f32>(acc * 0.25, 1.0));
+    return vec4<f32>(acc * 0.25, 1.0);
 }
 
 //@ downsample
-@group(0) @binding(1) var cube_prev: texture_2d_array<f32>;
-@group(0) @binding(2) var cube_out: texture_storage_2d_array<rgba16float, write>;
+// The previous mip as a cube: GL cannot view a cube map as a 2D array.
+@group(0) @binding(1) var cube_prev: texture_cube<f32>;
+@group(0) @binding(2) var cube_sampler: sampler;
 
-@compute @workgroup_size(8, 8, 1)
-fn downsample(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.size || id.y >= params.size) {
-        return;
-    }
-    let p = vec2<i32>(id.xy) * 2;
-    let f = i32(id.z);
-    let c = textureLoad(cube_prev, p, f, 0) + textureLoad(cube_prev, p + vec2<i32>(1, 0), f, 0)
-        + textureLoad(cube_prev, p + vec2<i32>(0, 1), f, 0) + textureLoad(cube_prev, p + vec2<i32>(1, 1), f, 0);
-    textureStore(cube_out, vec2<u32>(id.xy), id.z, c * 0.25);
+// 2x2 box filter: the center of a texel is the shared corner of four texels one mip up, where
+// the bilinear weights are all 1/4.
+@fragment
+fn fs_downsample(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let id = vec2<u32>(frag.xy);
+    return textureSampleLevel(cube_prev, cube_sampler, face_dir(params.face, id.x, id.y, params.size), 0.0);
 }
 
 //@ prefilter
 
 @group(0) @binding(1) var sky: texture_cube<f32>;
 @group(0) @binding(2) var sky_sampler: sampler;
-@group(0) @binding(3) var spec_out: texture_storage_2d_array<rgba16float, write>;
 
-@compute @workgroup_size(8, 8, 1)
-fn prefilter(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.size || id.y >= params.size) {
-        return;
-    }
-    let n = face_dir(id.z, id.x, id.y, params.size);
+@fragment
+fn fs_prefilter(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let id = vec2<u32>(frag.xy);
+    let n = face_dir(params.face, id.x, id.y, params.size);
     if (params.samples <= 1u) {
         let lod = log2(f32(params.src_size) / f32(params.size));
-        textureStore(spec_out, vec2<u32>(id.xy), id.z, vec4<f32>(textureSampleLevel(sky, sky_sampler, n, lod).rgb, 1.0));
-        return;
+        return vec4<f32>(textureSampleLevel(sky, sky_sampler, n, lod).rgb, 1.0);
     }
     let a = params.roughness * params.roughness;
     let tbn = basis(n);
@@ -169,12 +167,10 @@ fn prefilter(@builtin(global_invocation_id) id: vec3<u32>) {
             weight += nol;
         }
     }
-    textureStore(spec_out, vec2<u32>(id.xy), id.z, vec4<f32>(acc / max(weight, 1e-6), 1.0));
+    return vec4<f32>(acc / max(weight, 1e-6), 1.0);
 }
 
 //@ integrate_dfg
-
-@group(0) @binding(1) var dfg_out: texture_storage_2d<rgba16float, write>;
 
 fn v_smith_ggx_correlated(nov: f32, nol: f32, a: f32) -> f32 {
     let a2 = a * a;
@@ -185,11 +181,9 @@ fn v_smith_ggx_correlated(nov: f32, nol: f32, a: f32) -> f32 {
 
 // x: NoV, y: perceptual roughness. Output r = sum (1 - Fc) G_vis, g = sum Fc G_vis, so the
 // single-scattering specular is F0 * r + g and its albedo is r + g.
-@compute @workgroup_size(8, 8, 1)
-fn integrate_dfg(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.size || id.y >= params.size) {
-        return;
-    }
+@fragment
+fn fs_integrate_dfg(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let id = vec2<u32>(frag.xy);
     let nov = max((f32(id.x) + 0.5) / f32(params.size), 1e-3);
     let r = (f32(id.y) + 0.5) / f32(params.size);
     let a = r * r;
@@ -208,5 +202,5 @@ fn integrate_dfg(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     acc /= f32(params.samples);
-    textureStore(dfg_out, vec2<u32>(id.xy), vec4<f32>(acc, 0.0, 1.0));
+    return vec4<f32>(acc, 0.0, 1.0);
 }

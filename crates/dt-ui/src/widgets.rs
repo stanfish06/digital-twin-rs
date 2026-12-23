@@ -1,17 +1,112 @@
 //! Layout (taffy) and painting (vello) of a panel's node tree.
 
+use crate::device::{self, Device};
+use crate::dither::{self, Dither};
 use crate::shape::{self, Shape};
 use crate::{
-    Align, Background, Boxed, Fonts, Format, Justify, Kind, Look, Node, Size, Text, Value, VectorLayer, color,
-    draw_text,
+    Align, Background, Boxed, ButtonVariant, Fonts, Format, Justify, Kind, Look, Material, Node, Size, Text, Value,
+    VectorLayer, color, draw_text,
 };
 use std::collections::HashMap;
 use taffy::prelude::*;
-use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Line, Point, Rect, RoundedRect, Stroke};
+use vello::kurbo::{Affine, Arc, BezPath, Cap, Circle, Line, Point, Rect, RoundedRect, RoundedRectRadii, Stroke};
 use vello::peniko::{Fill, Gradient};
 
-const ROW_H: f32 = 22.0;
-const LABEL_PX: f32 = 11.0;
+/// Text sizes and heights of a widget family, in logical pixels.
+struct Metrics {
+    title: f32,
+    label: f32,
+    body: f32,
+    row: f32,
+    button: f32,
+    /// Horizontal padding of a button.
+    button_pad: f32,
+    /// Gap between the buttons of a choice.
+    choice_gap: f32,
+    /// A bar with its label.
+    bar: f32,
+    /// `Size` small to huge, for texts and for values.
+    text: [f32; 4],
+    value: [f32; 4],
+    /// Large texts and values are semibold.
+    strong: bool,
+}
+
+const INSTRUMENT: Metrics = Metrics {
+    title: 14.0,
+    label: 11.0,
+    body: 13.0,
+    row: 22.0,
+    button: 28.0,
+    button_pad: 12.0,
+    choice_gap: 6.0,
+    bar: 26.0,
+    text: [11.0, 13.0, 18.0, 30.0],
+    value: [16.0, 22.0, 30.0, 44.0],
+    strong: true,
+};
+
+/// The Material 3 type scale (title medium, label medium, body medium; headline and display sizes
+/// at regular weight) and the 40 px small button.
+const MATERIAL: Metrics = Metrics {
+    title: 16.0,
+    label: 12.0,
+    body: 14.0,
+    row: 24.0,
+    button: 40.0,
+    button_pad: 16.0,
+    choice_gap: 2.0,
+    bar: 28.0,
+    text: [12.0, 14.0, 22.0, 28.0],
+    value: [16.0, 24.0, 32.0, 45.0],
+    strong: false,
+};
+
+/// Room for displays, lamps and keys.
+const DEVICE: Metrics = Metrics {
+    row: 28.0,
+    button: 34.0,
+    button_pad: 14.0,
+    choice_gap: 4.0,
+    bar: 33.0,
+    ..INSTRUMENT
+};
+/// Padding of a display around its digits, and the digits' height in a row.
+const DISPLAY_PAD: f32 = 6.0;
+const ROW_DIGITS: f32 = 13.0;
+/// Inset of what a screen or a tape shows from its frame.
+const SCREEN_PAD: f32 = 7.0;
+
+/// The physical look, where Material does not take its place.
+fn as_device(look: &Look) -> Option<Device> {
+    look.device.filter(|_| look.material.is_none())
+}
+
+fn metrics(look: &Look) -> &'static Metrics {
+    if as_device(look).is_some() {
+        &DEVICE
+    } else if look.material.is_some() {
+        &MATERIAL
+    } else {
+        &INSTRUMENT
+    }
+}
+
+/// Material 3 progress indicators: gap between indicator and track, and the stop dot's diameter.
+const INDICATOR_GAP: f32 = 4.0;
+const STOP_DOT: f32 = 4.0;
+/// Material 3 state layers over a control's container.
+const HOVER_LAYER: f32 = 0.08;
+const PRESSED_LAYER: f32 = 0.10;
+
+/// Coverage of a dithered gauge or bar at its start and at the value, and of the empty rest.
+const RAMP: (f32, f32) = (0.35, 1.0);
+const REST: f32 = 0.16;
+/// Coverage of a dithered chart area under the line; it falls to 0 at the axis.
+const AREA: f32 = 0.7;
+/// Stroke width of a gauge and corner radius of a button in a look with a color ramp.
+const RAMP_RING: f64 = 8.0;
+const RAMP_BUTTON: f64 = 8.0;
 
 pub(crate) struct Out {
     /// Logical size of the panel box.
@@ -22,22 +117,19 @@ pub(crate) struct Out {
     pub path: BezPath,
 }
 
-fn text_px(s: Size) -> f32 {
-    match s {
-        Size::Small => 11.0,
-        Size::Medium => 13.0,
-        Size::Large => 18.0,
-        Size::Huge => 30.0,
-    }
+/// Black or white, whichever reads better on `c`.
+fn ink_on(c: [u8; 4]) -> [u8; 4] {
+    let luma = 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+    if luma > 140.0 { [14, 16, 16, 255] } else { [255; 4] }
 }
 
-fn value_px(s: Size) -> f32 {
-    match s {
-        Size::Small => 16.0,
-        Size::Medium => 22.0,
-        Size::Large => 30.0,
-        Size::Huge => 44.0,
-    }
+/// `cs` as evenly spaced gradient stops.
+fn stops(cs: &[[u8; 4]]) -> Vec<(f32, vello::peniko::Color)> {
+    let last = (cs.len() - 1).max(1) as f32;
+    cs.iter()
+        .enumerate()
+        .map(|(i, c)| (i as f32 / last, color(*c)))
+        .collect()
 }
 
 fn alpha(c: [u8; 4], a: f32) -> [u8; 4] {
@@ -64,6 +156,14 @@ pub(crate) fn format_number(v: f64, target: f64, f: &Format) -> String {
 }
 
 const MISSING: &str = "\u{2013}";
+
+/// Where `v` lies on a scale from `min` to `max`, 0 to 1; 0 on an empty scale.
+fn share(v: f64, min: f64, max: f64) -> f64 {
+    if max == min {
+        return 0.0;
+    }
+    ((v - min) / (max - min)).clamp(0.0, 1.0)
+}
 
 /// A node's displayed number: the spring's value at `key`, else the target.
 fn shown(values: &HashMap<String, f64>, key: &str, v: Option<f64>) -> Option<f64> {
@@ -189,53 +289,107 @@ impl<'a> Builder<'a, '_> {
         self.fonts.text(s, px, bold, mono)
     }
 
+    /// Size of a device's display showing `s` in digits of height `h`, for a number in a device look.
+    fn display(&self, v: &Value, s: &str, h: f32) -> Option<(f32, f32)> {
+        display(self.look, v, s, h)
+    }
+
     /// Intrinsic size of a widget, and whether it stretches across its parent.
     fn measure(&mut self, n: &Node, key: &str, title: bool) -> (f32, f32, bool) {
         let mono = self.look.mono;
+        let m = metrics(self.look);
         match &n.kind {
             Kind::Text { text, size, .. } => {
                 let (px, bold) = if title {
-                    (14.0, true)
+                    (m.title, true)
                 } else {
-                    (text_px(*size), matches!(size, Size::Large | Size::Huge))
+                    (
+                        m.text[*size as usize],
+                        m.strong && matches!(size, Size::Large | Size::Huge),
+                    )
                 };
                 let t = self.text(text, px, bold, false);
                 (t.width(), t.height(), false)
             }
+            Kind::Field { label, value, .. } if as_device(self.look).is_some() => {
+                let l = self.text(label, m.body, false, false).width();
+                let (s, unit) = split_unit(value, self.values, key);
+                let v = match self.display(value, &s, ROW_DIGITS) {
+                    Some(d) => d.0,
+                    None => self.text(&s, m.body, false, mono).width() + 2.0 * DISPLAY_PAD,
+                };
+                let u = self.text(&unit, m.body, false, false).width();
+                (l + 24.0 + v + if unit.is_empty() { 0.0 } else { u + 6.0 }, m.row, true)
+            }
             Kind::Field { label, value, .. } => {
-                let l = self.text(label, 13.0, false, false).width();
+                let l = self.text(label, m.body, false, false).width();
                 let v = self
-                    .text(&value_text(self.values, key, value), 13.0, false, mono)
+                    .text(&value_text(self.values, key, value), m.body, false, mono)
                     .width();
-                (l + 24.0 + v, ROW_H, true)
+                (l + 24.0 + v, m.row, true)
             }
             Kind::Readout { label, value, size, .. } => {
-                let l = self.text(label, LABEL_PX, false, false);
+                let l = self.text(label, m.label, false, false);
                 let (s, unit) = split_unit(value, self.values, key);
-                let v = self.text(&s, value_px(*size), true, mono);
-                let u = self.text(&unit, 13.0, false, false).width();
+                let px = m.value[*size as usize];
+                let (vw, vh) = match self.display(value, &s, px * DIGIT_SHARE) {
+                    Some(d) => d,
+                    None => {
+                        let v = self.text(&s, px, m.strong, mono);
+                        (v.width(), v.height())
+                    }
+                };
+                let u = self.text(&unit, m.body, false, false).width();
                 let lh = if label.is_empty() { 0.0 } else { l.height() + 2.0 };
                 (
-                    l.width().max(v.width() + if unit.is_empty() { 0.0 } else { u + 4.0 }),
-                    lh + v.height(),
+                    l.width().max(vw + if unit.is_empty() { 0.0 } else { u + 4.0 }),
+                    lh + vh,
                     false,
                 )
             }
             Kind::Gauge { .. } => {
                 let w = n.boxed.width.unwrap_or(128.0);
-                (w, w * 0.75 + 18.0, false)
+                // A device has a full round dial with the label below.
+                let h = if as_device(self.look).is_some() {
+                    w + 18.0
+                } else {
+                    w * 0.75 + 18.0
+                };
+                (w, h, false)
             }
-            Kind::Tape { .. } => (72.0, 184.0, false),
-            Kind::Bar { .. } => (150.0, 26.0, true),
+            Kind::Tape { .. } => {
+                let pad = as_device(self.look).map_or(0.0, |_| 2.0 * SCREEN_PAD);
+                (72.0 + pad, 184.0 + pad, false)
+            }
+            Kind::Bar { .. } => (150.0, m.bar, true),
             Kind::Chart { .. } => (160.0, 112.0, true),
-            Kind::Timeline { curve, .. } => (240.0, 48.0 + curve.abs(), true),
+            Kind::Timeline { curve, .. } => {
+                let pad = as_device(self.look).map_or(0.0, |_| 2.0 * SCREEN_PAD);
+                (240.0 + pad, 48.0 + curve.abs() + pad, true)
+            }
             Kind::Vector { .. } => (n.boxed.width.unwrap_or(120.0), n.boxed.height.unwrap_or(40.0), false),
             Kind::Status { label, state, .. } => {
-                let l = self.text(label, 13.0, false, false).width();
-                let s = self.text(state, 13.0, true, false).width();
-                (14.0 + l + 24.0 + s, ROW_H, true)
+                let l = self.text(label, m.body, false, false).width();
+                let s = self.text(state, m.body, true, false).width();
+                (14.0 + l + 24.0 + s, m.row, true)
             }
-            Kind::Button { label, .. } => (self.text(label, 13.0, true, false).width() + 24.0, 28.0, true),
+            Kind::Button { label, .. } => (
+                self.text(label, m.body, true, false).width() + 2.0 * m.button_pad,
+                m.button,
+                true,
+            ),
+            Kind::Choice { options, .. } => {
+                let widest = options
+                    .iter()
+                    .map(|o| self.text(o, m.body, true, false).width())
+                    .fold(0.0, f32::max);
+                let n = options.len() as f32;
+                (
+                    n * (widest + 2.0 * m.button_pad) + (n - 1.0).max(0.0) * m.choice_gap,
+                    m.button,
+                    true,
+                )
+            }
             Kind::Divider => (0.0, 1.0, true),
             Kind::Row { .. } | Kind::Column { .. } | Kind::Grid { .. } | Kind::Stack { .. } | Kind::Arc { .. } => {
                 unreachable!("containers are not measured")
@@ -367,6 +521,18 @@ fn pin_stack_cell(s: &mut Style) {
     };
 }
 
+/// Height of the digits of a display relative to the text size they stand for.
+const DIGIT_SHARE: f32 = 0.85;
+
+/// Size of the display for a value written `s` in digits of height `h`; none when the look is no
+/// device or `s` is not made of digits.
+fn display(look: &Look, v: &Value, s: &str, h: f32) -> Option<(f32, f32)> {
+    as_device(look)?;
+    let Value::Number { .. } = v else { return None };
+    let w = device::digits_width(s, h)?;
+    Some((w + 2.0 * DISPLAY_PAD + 0.1 * h, h + 2.0 * DISPLAY_PAD - 2.0))
+}
+
 /// A readout's number and unit apart, so the unit can be drawn smaller.
 fn split_unit(v: &Value, values: &HashMap<String, f64>, key: &str) -> (String, String) {
     match v {
@@ -385,7 +551,8 @@ fn split_unit(v: &Value, values: &HashMap<String, f64>, key: &str) -> (String, S
 }
 
 /// Lays out `body` (the first `titles` nodes are the title) as a padded column and paints it
-/// into `scene` under `base`.
+/// into `scene` under `base`. `hot` is the button under the pointer and whether it is pressed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
     fonts: &mut Fonts,
     scene: &mut vello::Scene,
@@ -394,6 +561,7 @@ pub(crate) fn paint(
     body: &[Node],
     titles: usize,
     values: &HashMap<String, f64>,
+    hot: Option<(Vec<usize>, bool)>,
 ) -> Out {
     let mut b = Builder {
         fonts,
@@ -449,15 +617,20 @@ pub(crate) fn paint(
         &look.background
     };
     match background {
+        Background::Solid(c) if as_device(look).is_some() => {
+            let d = as_device(look).expect("checked");
+            let screws = d.screws && matches!(look.shape, Shape::Rect) && look.padding >= 18.0;
+            device::plate(scene, base, &path, (w, h), *c, d, screws);
+        }
         Background::None => {}
         Background::Solid(c) => scene.fill(Fill::NonZero, base, color(*c), None, &path),
+        Background::Gradient(cs) if !cs.is_empty() && look.dither.is_some_and(|d| d.background) => {
+            let cell = look.dither.map_or(1.0, |d| d.cell);
+            let (brush, at) = dither::brush([0.0, 0.0, w, h], cell, |_, y, t| dither::step(cs, y / h, t));
+            scene.fill(Fill::NonZero, base, &brush, Some(at), &path);
+        }
         Background::Gradient(cs) if !cs.is_empty() => {
-            let stops: Vec<(f32, vello::peniko::Color)> = cs
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i as f32 / (cs.len() - 1).max(1) as f32, color(*c)))
-                .collect();
-            let g = Gradient::new_linear((0.0, 0.0), (0.0, h as f64)).with_stops(stops.as_slice());
+            let g = Gradient::new_linear((0.0, 0.0), (0.0, h as f64)).with_stops(stops(cs).as_slice());
             scene.fill(Fill::NonZero, base, &g, None, &path);
         }
         Background::Gradient(_) => {}
@@ -469,13 +642,22 @@ pub(crate) fn paint(
         scene.push_clip_layer(Fill::NonZero, base, &path);
     }
 
+    // Inks for what a device shows on its dark screens.
+    let screen = Look {
+        device: None,
+        text: [226, 236, 232, 255],
+        label: [146, 160, 155, 255],
+        ..look.clone()
+    };
     let mut p = Painter {
         fonts: b.fonts,
         scene,
         base,
         look,
+        screen: &screen,
         values,
         buttons: Vec::new(),
+        hot,
     };
     for leaf in &b.leaves {
         let (x, y) = at[&leaf.id];
@@ -550,21 +732,49 @@ fn absolute(
     }
 }
 
+/// Height of the polyline `pts` (x ascending) at `x`, held flat past its ends.
+fn height_at(pts: &[Point], x: f32) -> f32 {
+    let x = x as f64;
+    let i = pts.partition_point(|p| p.x < x);
+    let (Some(a), Some(b)) = (pts.get(i.saturating_sub(1)), pts.get(i).or(pts.last())) else {
+        return 0.0;
+    };
+    let t = if b.x > a.x {
+        ((x - a.x) / (b.x - a.x)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (a.y + (b.y - a.y) * t) as f32
+}
+
 struct Painter<'a, 'f> {
     fonts: &'f mut Fonts,
     scene: &'f mut vello::Scene,
     base: Affine,
     look: &'a Look,
+    /// `look` for widgets on a device's screen.
+    screen: &'a Look,
     values: &'a HashMap<String, f64>,
     buttons: Vec<(Vec<usize>, [f32; 4])>,
+    hot: Option<(Vec<usize>, bool)>,
 }
 
-impl Painter<'_, '_> {
+impl<'a> Painter<'a, '_> {
     fn text(&mut self, s: &str, px: f32, bold: bool, mono: bool) -> Text {
         self.fonts.text(s, px, bold, mono)
     }
 
     fn draw(&mut self, t: &Text, x: f32, y: f32, c: [u8; 4]) {
+        // Letters are engraved in a device's plate: the lower edge of the cut catches light.
+        if as_device(self.look).is_some() && (c == self.look.text || c == self.look.label) {
+            let dark = c[1] < 128;
+            let (dy, edge) = if dark {
+                (1.0, [255, 255, 255, 120])
+            } else {
+                (-1.0, [0, 0, 0, 150])
+            };
+            draw_text(self.scene, self.base, t, x, y + dy, edge);
+        }
         draw_text(self.scene, self.base, t, x, y, c);
     }
 
@@ -582,6 +792,74 @@ impl Painter<'_, '_> {
         );
     }
 
+    /// The dither of fills, when the look has one. A device keeps its own.
+    fn fill_dither(&self) -> Option<Dither> {
+        let device = as_device(self.look).is_some();
+        self.look.dither.filter(|d| d.fills && !device)
+    }
+
+    /// The look's color ramp, where Material, device or dithered fills do not take its place.
+    fn ramp(&self) -> Option<&'a [[u8; 4]]> {
+        let look = self.look;
+        let own = look.material.is_some() || look.device.is_some() || self.fill_dither().is_some();
+        (!look.ramp.is_empty() && !own).then_some(&look.ramp[..])
+    }
+
+    /// Colors of a value's fill in a ramp look, and the share of the scale they span: the ramp over
+    /// the whole scale, or the document's own color deepening up to the value at `f`.
+    fn ramp_fill(&self, ramp: &[[u8; 4]], c: Option<[u8; 4]>, f: f32) -> (Vec<[u8; 4]>, f32) {
+        match c {
+            Some(c) => (vec![alpha(c, RAMP.0), c], f.max(1e-3)),
+            None => (ramp.to_vec(), 1.0),
+        }
+    }
+
+    /// A color from the document (threshold, series, text) for this look, or `default`.
+    fn ink(&self, c: Option<[u8; 4]>, default: [u8; 4]) -> [u8; 4] {
+        match (c, self.look.material) {
+            (Some(c), Some(m)) => m.tone(c),
+            (Some(c), None) => c,
+            (None, _) => default,
+        }
+    }
+
+    /// A device's display of width `w` and height `h` with `s` in digits of height `dh`.
+    fn show_digits(&mut self, s: &str, [x, y, w, h]: [f32; 4], dh: f32, c: [u8; 4]) {
+        device::recess(self.scene, self.base, [x, y, w, h], 3.0, device::SCREEN);
+        device::digits(self.scene, self.base, s, x + DISPLAY_PAD, y + (h - dh) / 2.0, dh, c);
+        device::glare(self.scene, self.base, [x, y, w, h], 3.0);
+    }
+
+    /// Text `t` in color `c` with its top left at (x, y), on a dark strip where the look is a device.
+    fn draw_lit(&mut self, t: &Text, x: f32, y: f32, c: [u8; 4]) {
+        if as_device(self.look).is_some() {
+            let strip = [x - 4.0, y - 1.0, t.width() + 8.0, t.height() + 2.0];
+            device::recess(self.scene, self.base, strip, 2.0, device::SCREEN);
+            draw_text(self.scene, self.base, t, x, y, c);
+        } else {
+            self.draw(t, x, y, c);
+        }
+    }
+
+    /// Paints with the inks for a device's screen, on a screen filling `r`.
+    fn on_screen(&mut self, r: [f32; 4], paint: impl FnOnce(&mut Self, [f32; 4])) {
+        if as_device(self.look).is_none() {
+            return paint(self, r);
+        }
+        device::recess(self.scene, self.base, r, 5.0, device::SCREEN);
+        let plate = std::mem::replace(&mut self.look, self.screen);
+        let [x, y, w, h] = r;
+        let p = SCREEN_PAD;
+        paint(self, [x + p, y + p, w - 2.0 * p, h - 2.0 * p]);
+        self.look = plate;
+        device::glare(self.scene, self.base, r, 5.0);
+    }
+
+    /// Inside of outlined marks on the panel.
+    fn hollow(&self) -> [u8; 4] {
+        self.look.material.map_or([10, 12, 15, 255], |m| m.surface_container)
+    }
+
     fn clip(&mut self, r: [f32; 4]) {
         let rect = Rect::new(r[0] as f64, r[1] as f64, (r[0] + r[2]) as f64, (r[1] + r[3]) as f64);
         self.scene.push_clip_layer(Fill::NonZero, self.base, &rect);
@@ -590,35 +868,63 @@ impl Painter<'_, '_> {
     fn leaf(&mut self, leaf: &Leaf, r: [f32; 4]) {
         let [x, y, w, h] = r;
         let look = self.look;
+        let m = metrics(look);
         let mono = look.mono;
         let key = leaf.key.as_str();
         match &leaf.node.kind {
             Kind::Text { text, size, color: c } => {
                 let (px, bold) = if leaf.title {
-                    (14.0, true)
+                    (m.title, true)
                 } else {
-                    (text_px(*size), matches!(size, Size::Large | Size::Huge))
+                    (
+                        m.text[*size as usize],
+                        m.strong && matches!(size, Size::Large | Size::Huge),
+                    )
                 };
                 let t = self.text(text, px, bold, false);
-                let c = c.unwrap_or(if leaf.title {
+                let default = if leaf.title && look.material.is_none() && look.device.is_none() {
                     look.accent
                 } else if *size == Size::Small {
                     look.label
                 } else {
                     look.text
-                });
+                };
+                let c = self.ink(*c, default);
                 self.draw(&t, x, y + (h - t.height()) / 2.0, c);
             }
+            Kind::Field { label, value, color: c } if as_device(look).is_some() => {
+                let l = self.text(label, m.body, false, false);
+                self.draw(&l, x, y + (h - l.height()) / 2.0, look.label);
+                let (s, unit) = split_unit(value, self.values, key);
+                let mut right = x + w;
+                if !unit.is_empty() {
+                    let u = self.text(&unit, m.body, false, false);
+                    right -= u.width();
+                    self.draw(&u, right, y + (h - u.height()) / 2.0, look.label);
+                    right -= 6.0;
+                }
+                if let Some((dw, dh)) = display(look, value, &s, ROW_DIGITS) {
+                    let at = [right - dw, y + (h - dh) / 2.0, dw, dh];
+                    self.show_digits(&s, at, ROW_DIGITS, c.unwrap_or(look.accent));
+                } else {
+                    let v = self.text(&s, m.body, false, mono);
+                    let ty = y + (h - v.height()) / 2.0;
+                    match c {
+                        Some(c) => self.draw_lit(&v, right - v.width() - 4.0, ty, *c),
+                        None => self.draw(&v, right - v.width(), ty, look.text),
+                    }
+                }
+            }
             Kind::Field { label, value, color: c } => {
-                let l = self.text(label, 13.0, false, false);
-                let v = self.text(&value_text(self.values, key, value), 13.0, false, mono);
+                let l = self.text(label, m.body, false, false);
+                let v = self.text(&value_text(self.values, key, value), m.body, false, mono);
                 let ty = y + (h - l.height()) / 2.0;
                 self.draw(&l, x, ty, look.label);
                 self.draw(
                     &v,
                     x + w - v.width(),
                     y + (h - v.height()) / 2.0,
-                    c.unwrap_or(look.text),
+                    self.ink(*c, look.text),
                 );
             }
             Kind::Readout {
@@ -629,15 +935,22 @@ impl Painter<'_, '_> {
             } => {
                 let mut ty = y;
                 if !label.is_empty() {
-                    let l = self.text(label, LABEL_PX, false, false);
+                    let l = self.text(label, m.label, false, false);
                     self.draw(&l, x, y, look.label);
                     ty += l.height() + 2.0;
                 }
                 let (s, unit) = split_unit(value, self.values, key);
-                let v = self.text(&s, value_px(*size), true, mono);
-                self.draw(&v, x, ty, c.unwrap_or(look.text));
+                let px = m.value[*size as usize];
+                if let Some((dw, dh)) = display(look, value, &s, px * DIGIT_SHARE) {
+                    self.show_digits(&s, [x, ty, dw, dh], px * DIGIT_SHARE, c.unwrap_or(look.accent));
+                    let u = self.text(&unit, m.body, false, false);
+                    self.draw(&u, x + dw + 5.0, ty + dh - u.height() - 2.0, look.label);
+                    return;
+                }
+                let v = self.text(&s, px, m.strong, mono);
+                self.draw(&v, x, ty, self.ink(*c, look.text));
                 if !unit.is_empty() {
-                    let u = self.text(&unit, 13.0, false, false);
+                    let u = self.text(&unit, m.body, false, false);
                     // Bottom-align the unit with the number's baseline area.
                     self.draw(
                         &u,
@@ -654,14 +967,14 @@ impl Painter<'_, '_> {
                 max,
                 format,
                 color: c,
-            } => self.gauge(r, key, label, *value, *min, *max, format, c.unwrap_or(look.accent)),
+            } => self.gauge(r, key, label, *value, *min, *max, format, *c),
             Kind::Tape {
                 label,
                 value,
                 span,
                 step,
                 format,
-            } => self.tape(r, key, label, *value, *span, *step, format),
+            } => self.on_screen(r, |p, r| p.tape(r, key, label, *value, *span, *step, format)),
             Kind::Bar {
                 label,
                 value,
@@ -670,20 +983,14 @@ impl Painter<'_, '_> {
                 format,
                 color: c,
             } => {
-                let l = self.text(label, LABEL_PX, false, false);
+                let l = self.text(label, m.label, false, false);
                 self.draw(&l, x, y, look.label);
                 let shown = shown(self.values, key, *value);
                 let s = shown.map_or(MISSING.to_owned(), |v| format_number(v, value.unwrap_or(v), format));
-                let t = self.text(&s, LABEL_PX, false, mono);
+                let t = self.text(&s, m.label, false, mono);
                 self.draw(&t, x + w - t.width(), y, look.text);
-                let by = (y + h - 6.0) as f64;
-                let track = RoundedRect::new(x as f64, by, (x + w) as f64, by + 5.0, 2.5);
-                self.fill(&track, alpha(look.label, 0.2));
-                if let Some(v) = shown {
-                    let f = ((v - min) / (max - min)).clamp(0.0, 1.0) as f32;
-                    let fill = RoundedRect::new(x as f64, by, (x + w * f) as f64, by + 5.0, 2.5);
-                    self.fill(&fill, c.unwrap_or(look.accent));
-                }
+                let f = shown.map(|v| share(v, *min, *max) as f32);
+                self.bar(r, f, *c);
             }
             Kind::Chart {
                 label,
@@ -699,63 +1006,391 @@ impl Painter<'_, '_> {
                 events,
                 window,
                 curve,
-            } => self.timeline(r, *now, events, *window, *curve),
+            } => self.on_screen(r, |p, r| p.timeline(r, *now, events, *window, *curve)),
             Kind::Vector { layers, view_box } => self.vector(r, layers, *view_box),
             Kind::Status { label, state, color: c } => {
-                let c = c.unwrap_or(look.label);
-                self.fill(&Circle::new(((x + 4.0) as f64, (y + h / 2.0) as f64), 3.5), c);
-                let l = self.text(label, 13.0, false, false);
-                self.draw(&l, x + 14.0, y + (h - l.height()) / 2.0, look.text);
-                let s = self.text(state, 13.0, true, false);
-                self.draw(&s, x + w - s.width(), y + (h - s.height()) / 2.0, c);
+                let c = self.ink(*c, look.label);
+                // On a device only the lamp has the state's color.
+                let mut word = c;
+                let at = Point::new((x + 4.0) as f64, (y + h / 2.0) as f64);
+                if as_device(look).is_some() {
+                    device::lamp(self.scene, self.base, at + (1.0, 0.0), 4.5, c);
+                    word = look.text;
+                } else {
+                    self.fill(&Circle::new(at, 3.5), c);
+                }
+                let l = self.text(label, m.body, false, false);
+                let lead = if as_device(look).is_some() { 18.0 } else { 14.0 };
+                self.draw(&l, x + lead, y + (h - l.height()) / 2.0, look.text);
+                let s = self.text(state, m.body, true, false);
+                self.draw(&s, x + w - s.width(), y + (h - s.height()) / 2.0, word);
             }
-            Kind::Button { label, active, path } => {
-                let mut bevel = shape::build_path(
-                    &Shape::Chamfer {
-                        cut: 4.0,
-                        corners: Some([4.0, 0.0, 4.0, 0.0]),
-                    },
-                    w,
-                    h,
-                    0.0,
-                );
-                bevel.apply_affine(Affine::translate((x as f64, y as f64)));
-                let ink = if *active { look.accent } else { look.label };
-                self.fill(&bevel, alpha(ink, if *active { 0.18 } else { 0.08 }));
-                self.scene.stroke(
-                    &Stroke::new(0.8),
-                    self.base,
-                    color(alpha(ink, if *active { 0.65 } else { 0.28 })),
-                    None,
-                    &bevel,
-                );
-                let rail = Line::new(
-                    ((x + 4.0) as f64, (y + h - 1.0) as f64),
-                    ((x + w - 4.0) as f64, (y + h - 1.0) as f64),
-                );
-                self.scene.stroke(
-                    &Stroke::new(if *active { 2.0 } else { 0.75 }),
-                    self.base,
-                    color(if *active { look.accent } else { alpha(look.label, 0.35) }),
-                    None,
-                    &rail,
-                );
-                let t = self.text(label, 13.0, true, false);
-                self.draw(
-                    &t,
-                    x + (w - t.width()) / 2.0,
-                    y + (h - t.height()) / 2.0,
-                    if *active { look.text } else { alpha(look.text, 0.88) },
-                );
-                self.buttons.push((path.clone(), [x, y, x + w, y + h]));
+            Kind::Button {
+                label,
+                active,
+                variant,
+                path,
+            } => {
+                let variant = variant.unwrap_or(if *active {
+                    ButtonVariant::Filled
+                } else {
+                    ButtonVariant::Tonal
+                });
+                self.button(r, label, *active, variant, path.clone(), [h / 2.0; 4]);
+            }
+            Kind::Choice {
+                options,
+                selected,
+                path,
+            } => self.choice(r, options, *selected, path),
+            Kind::Divider if as_device(look).is_some() => {
+                device::groove(self.scene, self.base, x as f64, (x + w) as f64, y as f64 + 0.5);
             }
             Kind::Divider => {
                 let line = Line::new((x as f64, y as f64 + 0.5), ((x + w) as f64, y as f64 + 0.5));
-                self.scene
-                    .stroke(&Stroke::new(1.0), self.base, color(alpha(look.label, 0.3)), None, &line);
+                let c = look.material.map_or(alpha(look.label, 0.3), |m| m.outline_variant);
+                self.scene.stroke(&Stroke::new(1.0), self.base, color(c), None, &line);
             }
             Kind::Row { .. } | Kind::Column { .. } | Kind::Grid { .. } | Kind::Stack { .. } | Kind::Arc { .. } => {}
         }
+    }
+
+    /// Fills `shape` in `c`, with cells on where `coverage(x, y)` at the cell centre exceeds the
+    /// cell's threshold.
+    fn fill_cells(
+        &mut self,
+        shape: &impl vello::kurbo::Shape,
+        bounds: [f32; 4],
+        d: Dither,
+        c: [u8; 4],
+        coverage: impl Fn(f32, f32) -> f32,
+    ) {
+        let (brush, at) = dither::brush(bounds, d.cell, |x, y, t| if coverage(x, y) > t { c } else { [0; 4] });
+        self.scene.fill(Fill::NonZero, self.base, &brush, Some(at), shape);
+    }
+
+    /// A button in `r`: its face, label and hit rectangle. `corners` are the Material radii (top
+    /// left, top right, bottom right, bottom left).
+    fn button(
+        &mut self,
+        r: [f32; 4],
+        label: &str,
+        active: bool,
+        variant: ButtonVariant,
+        path: Vec<usize>,
+        corners: [f32; 4],
+    ) {
+        let [x, y, w, h] = r;
+        let look = self.look;
+        let hot = self.hot.as_ref().filter(|(p, _)| *p == path).map(|(_, down)| *down);
+        let mut drop = 0.0;
+        let ink = if let Some(m) = look.material {
+            self.material_face(r, &m, variant, hot, corners)
+        } else if as_device(look).is_some() {
+            let (ink, down) = device::key(self.scene, self.base, r, active.then_some(look.accent), hot);
+            drop = down;
+            ink
+        } else if let Some(d) = self.fill_dither() {
+            let face = Rect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64);
+            if active {
+                self.fill(&face, look.accent);
+            }
+            // Under the pointer the face fills with cells, denser while pressed.
+            if let Some(down) = hot {
+                // Fewer on a filled face, where they are close to the label.
+                let (share, c) = match (active, down) {
+                    (true, down) => (if down { 0.2 } else { 0.1 }, alpha(ink_on(look.accent), 0.5)),
+                    (false, down) => (if down { 0.4 } else { 0.2 }, look.label),
+                };
+                self.fill_cells(&face, r, d, c, |_, _| share);
+            }
+            if !active {
+                self.scene.stroke(
+                    &Stroke::new(1.0),
+                    self.base,
+                    color(alpha(look.label, 0.55)),
+                    None,
+                    &face.inset(-0.5),
+                );
+            }
+            if active { ink_on(look.accent) } else { look.text }
+        } else if let Some(ramp) = self.ramp() {
+            let face = RoundedRect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64, RAMP_BUTTON);
+            if active {
+                let g = Gradient::new_linear((x as f64, 0.0), ((x + w) as f64, 0.0)).with_stops(stops(ramp).as_slice());
+                self.scene.fill(Fill::NonZero, self.base, &g, None, &face);
+                let ink = ink_on(ramp[ramp.len() / 2]);
+                if let Some(down) = hot {
+                    self.fill(&face, alpha(ink, if down { 0.2 } else { 0.1 }));
+                }
+                ink
+            } else {
+                let share = hot.map_or(0.14, |down| if down { 0.3 } else { 0.22 });
+                self.fill(&face, alpha(look.label, share));
+                look.text
+            }
+        } else {
+            self.instrument_face(r, active);
+            if active { look.text } else { alpha(look.text, 0.88) }
+        };
+        let t = self.text(label, metrics(look).body, true, false);
+        self.draw(&t, x + (w - t.width()) / 2.0, y + (h - t.height()) / 2.0 + drop, ink);
+        self.buttons.push((path, [x, y, x + w, y + h]));
+    }
+
+    /// The beveled face with a rail along its bottom edge.
+    fn instrument_face(&mut self, r: [f32; 4], active: bool) {
+        let [x, y, w, h] = r;
+        let look = self.look;
+        let mut bevel = shape::build_path(
+            &Shape::Chamfer {
+                cut: 4.0,
+                corners: Some([4.0, 0.0, 4.0, 0.0]),
+            },
+            w,
+            h,
+            0.0,
+        );
+        bevel.apply_affine(Affine::translate((x as f64, y as f64)));
+        let ink = if active { look.accent } else { look.label };
+        self.fill(&bevel, alpha(ink, if active { 0.18 } else { 0.08 }));
+        self.scene.stroke(
+            &Stroke::new(0.8),
+            self.base,
+            color(alpha(ink, if active { 0.65 } else { 0.28 })),
+            None,
+            &bevel,
+        );
+        let rail = Line::new(
+            ((x + 4.0) as f64, (y + h - 1.0) as f64),
+            ((x + w - 4.0) as f64, (y + h - 1.0) as f64),
+        );
+        self.scene.stroke(
+            &Stroke::new(if active { 2.0 } else { 0.75 }),
+            self.base,
+            color(if active { look.accent } else { alpha(look.label, 0.35) }),
+            None,
+            &rail,
+        );
+    }
+
+    /// A Material container with its state layer; returns the label color.
+    fn material_face(
+        &mut self,
+        r: [f32; 4],
+        m: &Material,
+        variant: ButtonVariant,
+        hot: Option<bool>,
+        corners: [f32; 4],
+    ) -> [u8; 4] {
+        let [x, y, w, h] = r;
+        let rect = Rect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64);
+        let [tl, tr, br, bl] = corners.map(|c| c as f64);
+        let face = RoundedRect::from_rect(rect, RoundedRectRadii::new(tl, tr, br, bl));
+        let (container, ink) = match variant {
+            ButtonVariant::Filled => (Some(self.look.accent), m.on_primary),
+            ButtonVariant::Tonal => (Some(m.secondary_container), m.on_secondary_container),
+            ButtonVariant::Outlined => (None, m.on_surface_variant),
+            ButtonVariant::Text => (None, self.look.accent),
+        };
+        if let Some(c) = container {
+            self.fill(&face, c);
+        }
+        if variant == ButtonVariant::Outlined {
+            let edge = RoundedRect::from_rect(rect.inset(-0.5), RoundedRectRadii::new(tl, tr, br, bl));
+            self.stroke(&edge, 1.0, m.outline_variant);
+        }
+        if let Some(down) = hot {
+            self.fill(&face, alpha(ink, if down { PRESSED_LAYER } else { HOVER_LAYER }));
+        }
+        ink
+    }
+
+    /// Joined buttons of equal width. In Material the outer ends and the selected button are fully
+    /// round and the inner corners are 8 px, as in its connected button group.
+    fn choice(&mut self, r: [f32; 4], options: &[String], selected: Option<usize>, path: &[usize]) {
+        let [x, y, w, h] = r;
+        let n = options.len();
+        let gap = metrics(self.look).choice_gap;
+        let each = (w - gap * n.saturating_sub(1) as f32) / n.max(1) as f32;
+        for (i, label) in options.iter().enumerate() {
+            let on = selected == Some(i);
+            let (full, inner) = (h / 2.0, 8.0);
+            let left = if on || i == 0 { full } else { inner };
+            let right = if on || i + 1 == n { full } else { inner };
+            let variant = if on {
+                ButtonVariant::Filled
+            } else {
+                ButtonVariant::Tonal
+            };
+            let option = path.iter().copied().chain([i]).collect();
+            let at = [x + i as f32 * (each + gap), y, each, h];
+            self.button(at, label, on, variant, option, [left, right, right, left]);
+        }
+    }
+
+    /// The bar along the bottom of `r`, filled to share `f`.
+    fn bar(&mut self, r: [f32; 4], f: Option<f32>, own: Option<[u8; 4]>) {
+        let [x, y, w, h] = r;
+        let look = self.look;
+        let c = self.ink(own, look.accent);
+        let dither = self.fill_dither();
+        if let Some(m) = look.material {
+            // Indicator, gap, track and stop dot of the Material 3 linear progress indicator.
+            let t = 4.0;
+            let by = y + h - t;
+            let pill =
+                |x0: f32, x1: f32| RoundedRect::new(x0 as f64, by as f64, x1 as f64, (by + t) as f64, t as f64 / 2.0);
+            let end = f.map_or(x - INDICATOR_GAP, |f| x + (w * f).max(t));
+            if end + INDICATOR_GAP + t <= x + w {
+                self.fill(&pill(end + INDICATOR_GAP, x + w), m.secondary_container);
+                self.fill(&pill(x + w - STOP_DOT, x + w), c);
+            }
+            if f.is_some() {
+                self.fill(&pill(x, end), c);
+            }
+        } else if as_device(look).is_some() {
+            device::led_bar(self.scene, self.base, [x, y + h - 16.0, w, 16.0], f.unwrap_or(0.0), c);
+        } else if let Some(d) = dither {
+            // Whole cells: four high, square ends.
+            let bh = 4.0 * d.cell;
+            let by = ((y + h - bh) / d.cell).floor() * d.cell;
+            let area = [x, by, w, bh];
+            let rect = Rect::new(x as f64, by as f64, (x + w) as f64, (by + bh) as f64);
+            let end = x + w * f.unwrap_or(0.0);
+            self.fill_cells(&rect, area, d, look.label, |cx, _| if cx > end { REST } else { 0.0 });
+            if end > x {
+                self.fill_cells(&rect, area, d, c, |cx, _| {
+                    if cx > end {
+                        0.0
+                    } else {
+                        RAMP.0 + (RAMP.1 - RAMP.0) * (cx - x) / (end - x)
+                    }
+                });
+            }
+        } else if let Some(ramp) = self.ramp() {
+            let by = (y + h - 7.0) as f64;
+            let pill = |end: f32| RoundedRect::new(x as f64, by, end as f64, by + 6.0, 3.0);
+            self.fill(&pill(x + w), alpha(look.label, REST));
+            if let Some(f) = f {
+                let (cs, span) = self.ramp_fill(ramp, own, f);
+                let g = Gradient::new_linear((x as f64, 0.0), ((x + w * span) as f64, 0.0))
+                    .with_stops(stops(&cs).as_slice());
+                self.scene
+                    .fill(Fill::NonZero, self.base, &g, None, &pill(x + (w * f).max(6.0)));
+            }
+        } else {
+            let by = (y + h - 6.0) as f64;
+            let track = RoundedRect::new(x as f64, by, (x + w) as f64, by + 5.0, 2.5);
+            self.fill(&track, alpha(look.label, 0.2));
+            if let Some(f) = f {
+                let fill = RoundedRect::new(x as f64, by, (x + w * f) as f64, by + 5.0, 2.5);
+                self.fill(&fill, c);
+            }
+        }
+    }
+
+    /// The Material 3 circular progress indicator over `sweep`, filled to share `f`.
+    #[allow(clippy::too_many_arguments)]
+    fn material_ring(
+        &mut self,
+        center: Point,
+        radius: f64,
+        width: f64,
+        start: f64,
+        sweep: f64,
+        f: Option<f64>,
+        c: [u8; 4],
+    ) {
+        let track = self.look.material.map_or(self.look.label, |m| m.secondary_container);
+        // The gap is measured between the round caps.
+        let gap = (INDICATOR_GAP as f64 + width) / radius;
+        let from = f.map_or(0.0, |f| sweep * f + gap);
+        if from < sweep {
+            let rest = Arc::new(center, (radius, radius), start + from, sweep - from, 0.0);
+            self.stroke(&rest, width, track);
+        }
+        if let Some(f) = f {
+            // A round-capped arc of no length is a dot.
+            let value = Arc::new(center, (radius, radius), start, (sweep * f).max(1e-3), 0.0);
+            self.stroke(&value, width, c);
+        }
+    }
+
+    /// A ring in cells: sparse up to `sweep`, denser towards the value at share `f`.
+    #[allow(clippy::too_many_arguments)]
+    fn dither_ring(
+        &mut self,
+        center: Point,
+        radius: f64,
+        start: f64,
+        sweep: f64,
+        f: Option<f64>,
+        c: [u8; 4],
+        d: Dither,
+    ) {
+        let width = 4.0 * d.cell as f64;
+        let outer = radius + width / 2.0;
+        let bounds = [
+            (center.x - outer) as f32,
+            (center.y - outer) as f32,
+            2.0 * outer as f32,
+            2.0 * outer as f32,
+        ];
+        let label = self.look.label;
+        let (brush, at) = dither::brush(bounds, d.cell, |x, y, t| {
+            let a = (y as f64 - center.y).atan2(x as f64 - center.x) - start;
+            let u = a.rem_euclid(std::f64::consts::TAU) / sweep;
+            match f.filter(|f| u <= *f) {
+                Some(f) => {
+                    let share = RAMP.0 + (RAMP.1 - RAMP.0) * (u / f.max(1e-6)) as f32;
+                    if share > t { c } else { [0; 4] }
+                }
+                None if REST > t => label,
+                None => [0; 4],
+            }
+        });
+        let ring = Arc::new(center, (radius, radius), start, sweep, 0.0);
+        self.scene.stroke(
+            &Stroke::new(width).with_caps(Cap::Butt),
+            self.base,
+            &brush,
+            Some(at),
+            &ring,
+        );
+    }
+
+    /// A round-capped arc whose color runs along it (`ramp_fill`), over a faint track.
+    #[allow(clippy::too_many_arguments)]
+    fn ramp_ring(
+        &mut self,
+        center: Point,
+        radius: f64,
+        start: f64,
+        sweep: f64,
+        f: Option<f64>,
+        ramp: &[[u8; 4]],
+        own: Option<[u8; 4]>,
+    ) {
+        let track = Arc::new(center, (radius, radius), start, sweep, 0.0);
+        self.stroke(&track, RAMP_RING, alpha(self.look.label, REST));
+        let Some(f) = f else { return };
+        let (cs, span) = self.ramp_fill(ramp, own, f as f32);
+        // The gradient's zero angle lies before the start cap, so the cap keeps the first color
+        // instead of wrapping around to the last.
+        let lead = RAMP_RING / radius;
+        let g = Gradient::new_sweep(center, lead as f32, (lead + sweep * span as f64) as f32)
+            .with_stops(stops(&cs).as_slice());
+        let turn = Affine::rotate_about(start - lead, center);
+        // A round-capped arc of no length is a dot.
+        let value = Arc::new(center, (radius, radius), start, (sweep * f).max(1e-3), 0.0);
+        self.scene.stroke(
+            &Stroke::new(RAMP_RING).with_caps(Cap::Round),
+            self.base,
+            &g,
+            Some(turn),
+            &value,
+        );
     }
 
     fn vector(&mut self, r: [f32; 4], layers: &[VectorLayer], view_box: [f32; 4]) {
@@ -798,78 +1433,95 @@ impl Painter<'_, '_> {
         min: f64,
         max: f64,
         format: &Format,
-        c: [u8; 4],
+        own: Option<[u8; 4]>,
     ) {
         let [x, y, w, h] = r;
         let look = self.look;
+        let c = self.ink(own, look.accent);
+        if as_device(look).is_some() {
+            return self.dial(r, key, label, value, (min, max), format, c);
+        }
         let rr = (w / 2.0 - 6.0) as f64;
         let center = Point::new((x + w / 2.0) as f64, (y + 6.0) as f64 + rr);
         // 240 degrees from lower left, clockwise over the top (y points down).
         let (start, sweep) = (150f64.to_radians(), 240f64.to_radians());
-        let track = Arc::new(center, (rr, rr), start, sweep, 0.0);
-        self.scene.stroke(
-            &Stroke::new(2.0).with_caps(Cap::Butt),
-            self.base,
-            color(alpha(look.label, 0.25)),
-            None,
-            &track,
-        );
-        if rr > 8.0 {
-            let inner = Arc::new(center, (rr - 4.0, rr - 4.0), start, sweep, 0.0);
-            self.scene.stroke(
-                &Stroke::new(0.75).with_caps(Cap::Butt),
-                self.base,
-                color(alpha(c, 0.24)),
-                None,
-                &inner,
-            );
-        }
-        let ticks = if w < 72.0 { 12 } else { 32 };
-        let major_step = if ticks == 32 { 8 } else { 4 };
-        for k in 0..=ticks {
-            let a = start + sweep * k as f64 / ticks as f64;
-            let (s, co) = a.sin_cos();
-            let major = k % major_step == 0;
-            let (r0, r1) = if major {
-                (rr + 3.0, rr + 8.0)
-            } else {
-                (rr + 4.5, rr + 6.8)
-            };
-            let tick = Line::new(
-                (center.x + co * r0, center.y + s * r0),
-                (center.x + co * r1, center.y + s * r1),
-            );
-            self.scene.stroke(
-                &Stroke::new(if major { 1.1 } else { 0.75 }),
-                self.base,
-                color(alpha(look.label, if major { 0.68 } else { 0.30 })),
-                None,
-                &tick,
-            );
-        }
         let shown = shown(self.values, key, value);
-        if let Some(v) = shown {
-            let f = ((v - min) / (max - min)).clamp(0.0, 1.0);
-            if f > 0.0 {
-                let arc = Arc::new(center, (rr, rr), start, sweep * f, 0.0);
-                let g = Gradient::new_linear((x as f64, 0.0), ((x + w) as f64, 0.0))
-                    .with_stops([(0.0, color(alpha(c, 0.45))), (1.0, color(c))].as_slice());
-                self.scene
-                    .stroke(&Stroke::new(3.5).with_caps(Cap::Butt), self.base, &g, None, &arc);
+        let f = shown.map(|v| share(v, min, max));
+        let dither = self.fill_dither();
+        let m = metrics(look);
+        if look.material.is_some() {
+            let width = (rr * 0.13).clamp(4.0, 8.0);
+            self.material_ring(center, rr - width / 2.0, width, start, sweep, f, c);
+        } else if let Some(ramp) = self.ramp() {
+            self.ramp_ring(center, rr - RAMP_RING / 2.0, start, sweep, f, ramp, own);
+        } else {
+            if let Some(d) = dither {
+                self.dither_ring(center, rr - 2.0 * d.cell as f64, start, sweep, f, c, d);
+            } else {
+                let track = Arc::new(center, (rr, rr), start, sweep, 0.0);
+                self.scene.stroke(
+                    &Stroke::new(2.0).with_caps(Cap::Butt),
+                    self.base,
+                    color(alpha(look.label, 0.25)),
+                    None,
+                    &track,
+                );
+                if rr > 8.0 {
+                    let inner = Arc::new(center, (rr - 4.0, rr - 4.0), start, sweep, 0.0);
+                    self.scene.stroke(
+                        &Stroke::new(0.75).with_caps(Cap::Butt),
+                        self.base,
+                        color(alpha(c, 0.24)),
+                        None,
+                        &inner,
+                    );
+                }
             }
-            let a = start + sweep * f;
-            let (s, co) = a.sin_cos();
-            let needle = Line::new(
-                (center.x + co * (rr - 5.0), center.y + s * (rr - 5.0)),
-                (center.x + co * (rr + 4.0), center.y + s * (rr + 4.0)),
-            );
-            self.scene.stroke(
-                &Stroke::new(1.8).with_caps(Cap::Butt),
-                self.base,
-                color(look.text),
-                None,
-                &needle,
-            );
+            let ticks = if w < 72.0 { 12 } else { 32 };
+            let major_step = if ticks == 32 { 8 } else { 4 };
+            for k in 0..=ticks {
+                let a = start + sweep * k as f64 / ticks as f64;
+                let (s, co) = a.sin_cos();
+                let major = k % major_step == 0;
+                let (r0, r1) = if major {
+                    (rr + 3.0, rr + 8.0)
+                } else {
+                    (rr + 4.5, rr + 6.8)
+                };
+                let tick = Line::new(
+                    (center.x + co * r0, center.y + s * r0),
+                    (center.x + co * r1, center.y + s * r1),
+                );
+                self.scene.stroke(
+                    &Stroke::new(if major { 1.1 } else { 0.75 }),
+                    self.base,
+                    color(alpha(look.label, if major { 0.68 } else { 0.30 })),
+                    None,
+                    &tick,
+                );
+            }
+            if let Some(f) = f {
+                if f > 0.0 && dither.is_none() {
+                    let arc = Arc::new(center, (rr, rr), start, sweep * f, 0.0);
+                    let g = Gradient::new_linear((x as f64, 0.0), ((x + w) as f64, 0.0))
+                        .with_stops([(0.0, color(alpha(c, 0.45))), (1.0, color(c))].as_slice());
+                    self.scene
+                        .stroke(&Stroke::new(3.5).with_caps(Cap::Butt), self.base, &g, None, &arc);
+                }
+                let a = start + sweep * f;
+                let (s, co) = a.sin_cos();
+                let needle = Line::new(
+                    (center.x + co * (rr - 5.0), center.y + s * (rr - 5.0)),
+                    (center.x + co * (rr + 4.0), center.y + s * (rr + 4.0)),
+                );
+                self.scene.stroke(
+                    &Stroke::new(1.8).with_caps(Cap::Butt),
+                    self.base,
+                    color(look.text),
+                    None,
+                    &needle,
+                );
+            }
         }
         let (s, unit) = match shown {
             Some(v) => {
@@ -881,8 +1533,9 @@ impl Painter<'_, '_> {
             }
             None => (MISSING.to_owned(), format.unit.clone()),
         };
-        let px = (w * 0.17).clamp(14.0, 30.0);
-        let t = self.text(&s, px, true, look.mono);
+        let px = (w * if m.strong { 0.17 } else { 0.2 }).clamp(14.0, 36.0);
+        let px = if m.strong { px.min(30.0) } else { px };
+        let t = self.text(&s, px, m.strong, look.mono);
         self.draw(
             &t,
             x + (w - t.width()) / 2.0,
@@ -890,7 +1543,7 @@ impl Painter<'_, '_> {
             look.text,
         );
         if !unit.is_empty() {
-            let u = self.text(&unit, LABEL_PX, false, false);
+            let u = self.text(&unit, m.label, false, false);
             self.draw(
                 &u,
                 x + (w - u.width()) / 2.0,
@@ -898,7 +1551,7 @@ impl Painter<'_, '_> {
                 look.label,
             );
         }
-        let l = self.text(label, LABEL_PX, false, false);
+        let l = self.text(label, m.label, false, false);
         self.draw(&l, x + (w - l.width()) / 2.0, y + h - l.height(), look.label);
     }
 
@@ -911,14 +1564,18 @@ impl Painter<'_, '_> {
         } else {
             format!("{label} {}", format.unit)
         };
-        let l = self.text(&head, LABEL_PX, false, false);
+        let m = metrics(look);
+        let l = self.text(&head, m.label, false, false);
         self.draw(&l, x + (w - l.width()) / 2.0, y, look.label);
         let top = y + l.height() + 4.0;
         let th = h - (top - y);
         let area = [x, top, w, th];
+        let (bed, corner) = look
+            .material
+            .map_or(([0, 0, 0, 60], 0.0), |m| (m.surface_container_highest, 8.0));
         self.fill(
-            &Rect::new(x as f64, top as f64, (x + w) as f64, (top + th) as f64),
-            [0, 0, 0, 60],
+            &RoundedRect::new(x as f64, top as f64, (x + w) as f64, (top + th) as f64, corner),
+            bed,
         );
         let cy = top + th / 2.0;
         let v = shown(self.values, key, value);
@@ -941,7 +1598,7 @@ impl Painter<'_, '_> {
                     digits: Some(0),
                     ..Default::default()
                 };
-                let t = self.text(&format_number(tv, tv, &bare), LABEL_PX, false, look.mono);
+                let t = self.text(&format_number(tv, tv, &bare), m.label, false, look.mono);
                 // Labels under the value box would show through its edges.
                 if (ty - cy).abs() > t.height() {
                     self.draw(
@@ -962,7 +1619,7 @@ impl Painter<'_, '_> {
             };
             format_number(x, value.unwrap_or(x), &bare)
         });
-        let t = self.text(&s, 13.0, true, look.mono);
+        let t = self.text(&s, m.body, true, look.mono);
         let bh = t.height() + 6.0;
         let pointer = RoundedRect::new(
             x as f64,
@@ -971,15 +1628,94 @@ impl Painter<'_, '_> {
             (cy + bh / 2.0) as f64,
             3.0,
         );
-        self.fill(&pointer, [10, 12, 15, 235]);
-        self.stroke(&pointer, 1.0, look.accent);
-        self.draw(&t, x + (w - 12.0 - t.width()) / 2.0, cy - t.height() / 2.0, look.text);
+        let ink = if let Some(m) = look.material {
+            self.fill(&pointer, look.accent);
+            m.on_primary
+        } else {
+            self.fill(&pointer, [10, 12, 15, 235]);
+            self.stroke(&pointer, 1.0, look.accent);
+            look.text
+        };
+        self.draw(&t, x + (w - 12.0 - t.width()) / 2.0, cy - t.height() / 2.0, ink);
         let mut tri = BezPath::new();
         tri.move_to(((x + w - 12.0) as f64, (cy - 5.0) as f64));
         tri.line_to(((x + w - 6.0) as f64, cy as f64));
         tri.line_to(((x + w - 12.0) as f64, (cy + 5.0) as f64));
         tri.close_path();
         self.fill(&tri, look.accent);
+    }
+
+    /// A round dial with printed numbers, a needle and a display of the exact value in `c`.
+    #[allow(clippy::too_many_arguments)]
+    fn dial(
+        &mut self,
+        r: [f32; 4],
+        key: &str,
+        label: &str,
+        value: Option<f64>,
+        (min, max): (f64, f64),
+        format: &Format,
+        c: [u8; 4],
+    ) {
+        let [x, y, w, h] = r;
+        let look = self.look;
+        let center = Point::new((x + w / 2.0) as f64, (y + w / 2.0) as f64);
+        let face = device::dial(self.scene, self.base, center, w as f64 / 2.0);
+        let shown = shown(self.values, key, value);
+        // Small dials have no numbers and no display.
+        let large = w >= 96.0;
+        let ticks = if large { 40 } else { 20 };
+        let ink = device::FACE_INK;
+        for k in 0..=ticks {
+            let f = k as f64 / ticks as f64;
+            let dir = vello::kurbo::Vec2::from_angle(device::dial_angle(f));
+            let major = k % (ticks / 4) == 0;
+            let outer = face - 4.0;
+            let inner = outer - face * if major { 0.15 } else { 0.07 };
+            let tick = Line::new(center + dir * inner, center + dir * outer);
+            self.scene.stroke(
+                &Stroke::new(if major { 1.8 } else { 0.9 }).with_caps(Cap::Butt),
+                self.base,
+                color(ink),
+                None,
+                &tick,
+            );
+            if major && large {
+                let v = min + (max - min) * f;
+                let whole = ((max - min) / 4.0).fract() == 0.0 && min.fract() == 0.0;
+                let bare = Format {
+                    digits: Some(if whole { 0 } else { 1 }),
+                    ..Default::default()
+                };
+                let px = (face as f32 * 0.17).clamp(9.0, 14.0);
+                let t = self.text(&format_number(v, v, &bare), px, true, false);
+                let p = center + dir * face * 0.63;
+                self.draw(&t, p.x as f32 - t.width() / 2.0, p.y as f32 - t.height() / 2.0, ink);
+            }
+        }
+        let m = metrics(look);
+        if large {
+            let u = self.text(&format.unit, m.label, false, false);
+            let uy = center.y as f32 - face as f32 * 0.38;
+            self.draw(&u, center.x as f32 - u.width() / 2.0, uy - u.height() / 2.0, ink);
+        }
+        let f = shown.map(|v| share(v, min, max));
+        device::needle(self.scene, self.base, center, face, f.map(device::dial_angle));
+        if large {
+            let bare = Format {
+                unit: String::new(),
+                ..format.clone()
+            };
+            let s = shown.map_or(MISSING.to_owned(), |v| format_number(v, value.unwrap_or(v), &bare));
+            let dh = face as f32 * 0.2;
+            if let Some(dw) = device::digits_width(&s, dh) {
+                let (bw, bh) = (dw + 2.0 * DISPLAY_PAD, dh + 7.0);
+                let at = [center.x as f32 - bw / 2.0, center.y as f32 + face as f32 * 0.42, bw, bh];
+                self.show_digits(&s, at, dh, c);
+            }
+        }
+        let l = self.text(label, m.label, false, false);
+        self.draw(&l, x + (w - l.width()) / 2.0, y + h - l.height(), look.label);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -996,12 +1732,13 @@ impl Painter<'_, '_> {
     ) {
         let [x, y, w, h] = r;
         let look = self.look;
-        let l = self.text(label, LABEL_PX, false, false);
+        let m = metrics(look);
+        let l = self.text(label, m.label, false, false);
         self.draw(&l, x, y, look.label);
         // Latest value of each series on the right, in its color.
         let mut rx = x + w;
         for s in series.iter().rev() {
-            let c = s.color.unwrap_or(look.accent);
+            let c = self.ink(s.color, look.accent);
             let v = s.last.map_or(MISSING.to_owned(), |v| {
                 let f = Format {
                     unit: unit.to_owned(),
@@ -1009,13 +1746,21 @@ impl Painter<'_, '_> {
                 };
                 format_number(v as f64, v as f64, &f)
             });
-            let t = self.text(&v, LABEL_PX, true, look.mono);
-            rx -= t.width();
-            self.draw(&t, rx, y, c);
-            rx -= 10.0;
+            let t = self.text(&v, m.label, true, look.mono);
+            let pad = as_device(look).map_or(0.0, |_| 4.0);
+            rx -= t.width() + pad;
+            self.draw_lit(&t, rx, y, c);
+            rx -= 10.0 + pad;
         }
-        let top = y + l.height().max(LABEL_PX) + 6.0;
-        let ph = h - (top - y);
+        let mut top = y + l.height().max(m.label) + 6.0;
+        let mut ph = h - (top - y);
+        let (mut x, mut w) = (x, w);
+        let screen = as_device(look).map(|_| [x, top, w, ph]);
+        if let Some(r) = screen {
+            device::recess(self.scene, self.base, r, 5.0, device::SCREEN);
+            (x, w) = (x + SCREEN_PAD, w - 2.0 * SCREEN_PAD);
+            (top, ph) = (top + SCREEN_PAD, ph - 2.0 * SCREEN_PAD);
+        }
         let (lo, hi) = {
             let mut lo = f32::INFINITY;
             let mut hi = f32::NEG_INFINITY;
@@ -1037,12 +1782,22 @@ impl Painter<'_, '_> {
             self.scene.stroke(
                 &Stroke::new(1.0),
                 self.base,
-                color(alpha(look.label, if k == 3 { 0.35 } else { 0.1 })),
+                color(match look.material {
+                    _ if screen.is_some() => alpha(look.accent, if k == 3 { 0.3 } else { 0.14 }),
+                    Some(m) => alpha(m.outline_variant, if k == 3 { 1.0 } else { 0.5 }),
+                    None => alpha(look.label, if k == 3 { 0.35 } else { 0.1 }),
+                }),
                 None,
                 &line,
             );
         }
-        for k in 0..=4 {
+        // A screen has a full grid, and Material charts have horizontal lines only.
+        for k in (0..=4).filter(|_| screen.is_some()) {
+            let gx = (x + w * k as f32 / 4.0) as f64;
+            let line = Line::new((gx, top as f64), (gx, (top + ph) as f64));
+            self.stroke(&line, 1.0, alpha(look.accent, 0.14));
+        }
+        for k in (0..=4).filter(|_| look.material.is_none() && screen.is_none()) {
             let tx = (x + w * k as f32 / 4.0) as f64;
             let tick = Line::new((tx, (top + ph - 3.5) as f64), (tx, (top + ph) as f64));
             self.scene.stroke(
@@ -1085,21 +1840,59 @@ impl Painter<'_, '_> {
             for p in &pts[1..] {
                 path.line_to(*p);
             }
-            let c = s.color.unwrap_or(look.accent);
+            let c = self.ink(s.color, look.accent);
+            // Over the ramp a line takes the color of its height.
+            let ramp = self.ramp().filter(|_| s.color.is_none());
+            let rise = |k: f32, foot: f32| {
+                let cs = ramp.map_or(vec![c, c], <[_]>::to_vec);
+                let last = (cs.len() - 1).max(1) as f32;
+                let cs: Vec<[u8; 4]> = cs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| alpha(*c, foot + (k - foot) * i as f32 / last))
+                    .collect();
+                Gradient::new_linear((0.0, (top + ph) as f64), (0.0, top as f64)).with_stops(stops(&cs).as_slice())
+            };
             if fill && si == 0 {
                 let mut area = path.clone();
                 area.line_to((pts[pts.len() - 1].x, (top + ph) as f64));
                 area.line_to((pts[0].x, (top + ph) as f64));
                 area.close_path();
-                let g = Gradient::new_linear((0.0, top as f64), (0.0, (top + ph) as f64))
-                    .with_stops([(0.0, color(alpha(c, 0.35))), (1.0, color(alpha(c, 0.0)))].as_slice());
-                self.scene.fill(Fill::NonZero, self.base, &g, None, &area);
+                if let Some(d) = self.fill_dither() {
+                    // Dense at the line and empty at the axis, column by column.
+                    let floor = top + ph;
+                    let line = |cx: f32| height_at(&pts, cx);
+                    self.fill_cells(&area, [x, top, w, ph], d, c, |cx, cy| {
+                        AREA * (floor - cy) / (floor - line(cx)).max(d.cell)
+                    });
+                } else if ramp.is_some() {
+                    self.scene.fill(Fill::NonZero, self.base, &rise(0.5, 0.04), None, &area);
+                } else {
+                    let g = Gradient::new_linear((0.0, top as f64), (0.0, (top + ph) as f64))
+                        .with_stops([(0.0, color(alpha(c, 0.35))), (1.0, color(alpha(c, 0.0)))].as_slice());
+                    self.scene.fill(Fill::NonZero, self.base, &g, None, &area);
+                }
             }
-            self.scene.stroke(&Stroke::new(1.5), self.base, color(c), None, &path);
             let end = pts[pts.len() - 1];
-            self.fill(&Circle::new(end, 2.5), c);
+            if ramp.is_some() {
+                let g = rise(1.0, 1.0);
+                self.scene.stroke(&Stroke::new(2.0), self.base, &g, None, &path);
+                self.scene
+                    .fill(Fill::NonZero, self.base, &g, None, &Circle::new(end, 3.0));
+            } else {
+                // The beam of a screen lights what is around it.
+                if screen.is_some() {
+                    self.stroke(&path, 5.0, alpha(c, 0.2));
+                }
+                let width = if look.material.is_some() { 2.0 } else { 1.5 };
+                self.scene.stroke(&Stroke::new(width), self.base, color(c), None, &path);
+                self.fill(&Circle::new(end, 2.5), c);
+            }
         }
         self.scene.pop_layer();
+        if let Some(r) = screen {
+            device::glare(self.scene, self.base, r, 5.0);
+        }
     }
 
     fn timeline(
@@ -1148,10 +1941,10 @@ impl Painter<'_, '_> {
                 if passed {
                     self.fill(&dot, look.accent);
                 } else {
-                    self.fill(&dot, [10, 12, 15, 255]);
+                    self.fill(&dot, self.hollow());
                     self.stroke(&dot, 1.5, alpha(look.text, 0.8));
                 }
-                let lbl = self.text(name, LABEL_PX, passed, false);
+                let lbl = self.text(name, metrics(look).label, passed, false);
                 let lx = (ex - lbl.width() / 2.0).clamp(x, x + w - lbl.width());
                 if lx > right_edge + 6.0 {
                     self.draw(&lbl, lx, ly + 9.0, if passed { look.text } else { look.label });
@@ -1216,10 +2009,10 @@ impl Painter<'_, '_> {
                 self.fill(&Circle::new((ex as f64, ey as f64), 6.0), alpha(look.accent, 0.24));
                 self.fill(&dot, look.accent);
             } else {
-                self.fill(&dot, [10, 12, 15, 255]);
+                self.fill(&dot, self.hollow());
                 self.stroke(&dot, 1.5, alpha(look.text, 0.85));
             }
-            let lbl = self.text(name, LABEL_PX, passed, false);
+            let lbl = self.text(name, metrics(look).label, passed, false);
             let lx = (ex - lbl.width() / 2.0).clamp(x, x + w - lbl.width());
             if lx > right_edge + 6.0 {
                 let ly = (ey + 9.0).min(y + h - lbl.height());

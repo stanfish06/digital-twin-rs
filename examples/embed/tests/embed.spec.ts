@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { type Page, expect, test } from "@playwright/test";
+import { INSECURE_HOST, PORT } from "../vite.config";
 
 // Screenshots for visual review: shots/embed in the repo root (gitignored).
 const SHOTS = resolve(import.meta.dirname, "../../../shots/embed");
@@ -20,9 +21,11 @@ interface UiPanel {
   body: UiNode[];
 }
 
+// The last page has no `navigator.gpu`, so the twin falls back to WebGL2, which draws no panels.
 const PAGES = [
-  { name: "vanilla", path: "/" },
-  { name: "react", path: "/react.html" },
+  { name: "vanilla", path: "/", backend: "webgpu" },
+  { name: "react", path: "/react.html", backend: "webgpu" },
+  { name: "webgl", path: `http://${INSECURE_HOST}:${PORT}/`, backend: "webgl" },
 ];
 
 /** Every node of a panel body, depth first. */
@@ -60,12 +63,17 @@ async function open(page: Page, path: string): Promise<void> {
   expect(errors).toEqual([]);
 }
 
-for (const { name, path } of PAGES) {
+const backendOf = (page: Page) =>
+  page.evaluate(() => document.querySelector("digital-twin")!.activeBackend());
+
+for (const { name, path, backend } of PAGES) {
+  const panelsDrawn = backend === "webgpu";
   test.describe(name, () => {
     test("renders the scene and the app-fed panel", async ({ page }) => {
       await open(page, path);
+      expect(await backendOf(page)).toBe(backend);
       // The HUD panel shows the speed the page wrote (slider default 60).
-      await expect.poll(() => gauge(page, "line", "Speed")).toBe(60);
+      if (panelsDrawn) await expect.poll(() => gauge(page, "line", "Speed")).toBe(60);
       // The canvas is not blank: its pixels vary.
       const png = await page.locator("digital-twin").screenshot();
       expect(png.byteLength).toBeGreaterThan(50_000);
@@ -74,6 +82,7 @@ for (const { name, path } of PAGES) {
     });
 
     test("a page write changes a panel value", async ({ page }) => {
+      test.skip(!panelsDrawn, "WebGL2 draws no panels");
       await open(page, path);
       await page.locator("#speed").fill("95");
       await expect.poll(() => gauge(page, "line", "Speed")).toBe(95);
@@ -101,10 +110,12 @@ for (const { name, path } of PAGES) {
       await expect(page.locator('#events li[data-type="dt.part.click"]').first()).toContainText(
         '"source":"app"',
       );
-      await expect
-        .poll(async () => (await panels(page)).find((p) => p.key === "motor-info")?.title)
-        .toBe("Motor 3");
-      await expect.poll(() => gauge(page, "motor-info", "Temperature")).toBeGreaterThan(20);
+      if (panelsDrawn) {
+        await expect
+          .poll(async () => (await panels(page)).find((p) => p.key === "motor-info")?.title)
+          .toBe("Motor 3");
+        await expect.poll(() => gauge(page, "motor-info", "Temperature")).toBeGreaterThan(20);
+      }
       await page.screenshot({ path: resolve(SHOTS, `${name}-selected.png`) });
     });
 
@@ -153,3 +164,89 @@ for (const { name, path } of PAGES) {
     });
   });
 }
+
+test("the React backend prop reaches the element", async ({ page }) => {
+  await open(page, "/react.html?backend=webgl");
+  expect(await backendOf(page)).toBe("webgl");
+});
+
+test("falls back to WebGL2 when the adapter gives no device", async ({ page }) => {
+  await page.addInitScript(() => {
+    GPUAdapter.prototype.requestDevice = () => Promise.reject(new Error("no device"));
+  });
+  await open(page, "/");
+  expect(await backendOf(page)).toBe("webgl");
+});
+
+test("a restart keeps keyboard focus", async ({ page }) => {
+  await open(page, "/?backend=webgl");
+  const focused = await page.evaluate(async () => {
+    const twin = document.querySelector("digital-twin")!;
+    const old = twin.canvas;
+    old.focus();
+    twin.setAttribute("exposure", "1.1");
+    await twin.ready;
+    return twin.canvas !== old && twin.shadowRoot!.activeElement === twin.canvas;
+  });
+  expect(focused).toBe(true);
+});
+
+test("a lost WebGL context is reported and a restart recovers", async ({ page }) => {
+  await open(page, "/?backend=webgl");
+  const [message, after] = await page.evaluate(async () => {
+    const twin = document.querySelector("digital-twin")!;
+    const lost = new Promise<string>((res) =>
+      twin.addEventListener("twin-error", (e) => res(e.detail.message), { once: true }),
+    );
+    twin.canvas.getContext("webgl2")!.getExtension("WEBGL_lose_context")!.loseContext();
+    const text = await lost;
+    twin.setAttribute("exposure", "1.1");
+    await twin.ready;
+    return [text, await twin.activeBackend()];
+  });
+  expect(message).toContain("WebGL context");
+  expect(after).toBe("webgl");
+});
+
+test("falls back to WebGL2 when the browser has WebGPU but no adapter", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(Object.getPrototypeOf(navigator.gpu), "requestAdapter", {
+      value: async () => null,
+    });
+  });
+  await open(page, "/");
+  expect(await backendOf(page)).toBe("webgl");
+});
+
+test("the backend attribute switches the graphics API and keeps the twin working", async ({
+  page,
+}) => {
+  await open(page, "/?backend=webgl");
+  expect(await backendOf(page)).toBe("webgl");
+  for (const backend of ["webgpu", "webgl"]) {
+    const now = await page.evaluate(async (b) => {
+      const twin = document.querySelector("digital-twin")!;
+      twin.setAttribute("backend", b);
+      await twin.ready;
+      return twin.activeBackend();
+    }, backend);
+    expect(now).toBe(backend);
+    // The new canvas takes input: a click still reports a part.
+    await page.locator("#events").evaluate((e) => e.replaceChildren());
+    const box = (await page.locator("digital-twin").boundingBox())!;
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    const entry = page.locator('#events li[data-type="dt.part.click"]').first();
+    await expect(entry).not.toContainText('"part_id":null');
+  }
+});
+
+test("backend webgpu fails without WebGPU and says why", async ({ page }) => {
+  await page.goto(`http://${INSECURE_HOST}:${PORT}/?backend=webgpu`);
+  const error = await page.evaluate(() =>
+    document.querySelector("digital-twin")!.ready.then(
+      () => "",
+      (e: Error) => e.message,
+    ),
+  );
+  expect(error).toContain("no WebGPU adapter");
+});
