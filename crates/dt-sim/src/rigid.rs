@@ -43,7 +43,8 @@ const SAME_POSE: f32 = 1e-6;
 const SAME_FORCE: f32 = 0.01;
 const SAME_FORCE_REL: f32 = 1e-3;
 /// A forced body that nothing carries stays awake while its forces and gravity leave more than
-/// this acceleration, m/s^2: the solver would put a slow swing to sleep off its balance.
+/// this acceleration, m/s^2 or rad/s^2: the solver would put a slow swing or turn to sleep off its
+/// balance.
 const BALANCED: f32 = 0.01;
 /// Springs on one body whose `RigidWorld::spring_load` adds up to more than this are refused. The
 /// forces are held constant over a step, and springs on two bodies diverge above 2.
@@ -567,9 +568,12 @@ impl RigidWorld {
             rb.reset_torques(false);
             rb.add_force(vector(f), false);
             rb.add_torque(vector(t), false);
-            let hangs = f != Vec3::ZERO && !held.contains(&i);
-            let pull = f * rb.mass_properties().local_mprops.inv_mass + vec3(self.world.gravity);
-            if changed || (hangs && pull.length() > BALANCED) {
+            let hangs = (f != Vec3::ZERO || t != Vec3::ZERO) && !held.contains(&i);
+            let m = &rb.mass_properties().local_mprops;
+            let pull = f * m.inv_mass + vec3(self.world.gravity);
+            // At most the angular acceleration, by the axis that turns most easily.
+            let spin = t.length() * vec3(m.inv_principal_inertia).max_element();
+            if changed || (hangs && pull.length().max(spin) > BALANCED) {
                 rb.wake_up(true);
                 self.stirred.push(i);
             }
@@ -1450,6 +1454,27 @@ mod tests {
             assert!(!w.is_sleeping(c), "asleep at step {n}, x {}", w.pose(c).translation.x);
         }
         assert!(touched > 100, "touching in {touched} of 1200 steps");
+    }
+
+    #[test]
+    fn a_body_that_two_opposite_pushes_turn_slowly_stays_awake() {
+        let mut w = free();
+        let s = cube(&mut w, 0.25);
+        let c = w.add_body(body(BodyKind::Dynamic, s, Vec3::ZERO));
+        let side = |sign: f32| Force::Push {
+            force: Vec3::X * 0.26 * sign,
+            local: true,
+            at: Some(Vec3::Y * -0.25 * sign),
+        };
+        // 0.13 N m on 2.604 kg m^2: 0.05 rad/s^2, still under the solver's sleep threshold when
+        // it would put a body at rest to sleep.
+        for n in 0..300 {
+            w.apply_forces(&[(c, side(1.0)), (c, side(-1.0))]);
+            w.step();
+            assert!(!w.is_sleeping(c), "asleep at step {n}");
+        }
+        let spin = vec3(w.body(c).angvel()).z;
+        assert!((spin - 0.25).abs() < 0.01, "{spin} rad/s after 5 s");
     }
 
     #[test]

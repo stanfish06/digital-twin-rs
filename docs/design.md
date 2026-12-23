@@ -966,7 +966,7 @@ Decision: a document's `physics` entry lists `forces` on dynamic bodies, evaluat
 
 - **Laws.** An entry selects parts and gives one of `push` (N, world or part axes), `spring` (stiffness and damping to a world point or another body, which feels the opposite force) and `drag` (quadratic, toward a flow). Amounts are constants, signals, rates or waves, as in motion steps (D31).
 - **Stability.** Forces are held constant over a step, so a stiff spring gains energy each step. An entry whose springs exceed `MAX_SPRING_LOAD` on a body is refused with the ratio. At 60 Hz a spring at the center of mass may reach 3 600 N/m per kg. Drag too strong for the step is scaled down to approach its balance without passing it. Stiffer ties belong in the solver as joints.
-- **Sleep.** A body wakes when its total force changes, so a crate held by friction under a steady push sleeps. A body that nothing carries stays awake until its forces balance within 0.01 m/s².
+- **Sleep.** A body wakes when its total force changes, so a crate held by friction under a steady push sleeps. A body that nothing carries stays awake until its forces balance within 0.01 m/s² and its torques within 0.01 rad/s².
 - **Readings.** `force` on `dt.contact.begin` and in `/v1/physics/contacts`, and their sum per body as `physics/{part}/force`: the weight of a crate at rest. A body entry's `force_limit` emits `dt.force.over`, and `dt.force.clear` below 90% of it; `physics.rules` run on both.
 - **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force. No other signal is written, so D16 holds.
 
