@@ -145,7 +145,12 @@ fn disk(vid: u32, iid: u32, lift: f32) -> DiskOut {
     radius = max(radius, vec2<f32>(pixel));
 
     let uv = corners[vid] * REACH;
-    let world = center + axis_u * (uv.x * radius.x) + axis_v * (uv.y * radius.y) + view * (lift * radius.x);
+    // Stay in front of the near plane, where the depth pass still draws the disk: clip.w is the
+    // depth of its middle and clip.z the distance of the plane.
+    let clip = camera.view_proj * vec4<f32>(center, 1.0);
+    let room = 0.5 * dist * (1.0 - clip.z / max(clip.w, clip.z));
+    let toward = view * min(lift * radius.x, room);
+    let world = center + axis_u * (uv.x * radius.x) + axis_v * (uv.y * radius.y) + toward;
 
     let mode = u32(params.style.w);
     let span = max(params.range.y - params.range.x, 1e-6);

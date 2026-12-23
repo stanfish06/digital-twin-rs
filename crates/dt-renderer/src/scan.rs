@@ -14,6 +14,10 @@ const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const SCAN_CHUNK_DISKS: usize = 4096;
 /// Chunks per buffer: 16-byte disks up to the 128 MiB a WebGPU storage binding holds by default.
 const PART_CHUNKS: usize = (128 << 20) / 16 / SCAN_CHUNK_DISKS;
+/// Extent of a disk in standard deviations, and disk radius over the cell edge it fills; mirror
+/// `REACH` and `FILL` in `scan.wgsl`.
+const REACH: f32 = 2.0;
+const FILL: f32 = 0.7;
 /// Detail levels per chunk.
 pub const SCAN_LEVELS: usize = 12;
 
@@ -139,6 +143,8 @@ struct Part {
     /// World bounding sphere of each chunk.
     bounds: Vec<Vec4>,
     scale: f32,
+    /// Disk size factor.
+    size: f32,
     /// (chunk, disks) drawn this frame.
     draws: Vec<(u32, u32)>,
     /// Placement this part belongs to, and the index of its first disk there.
@@ -172,6 +178,12 @@ fn keep(c: &ScanChunk, spacing: f32) -> (u32, f32) {
         Some(n) if (*n as u32) < c.count => (*n as u32, c.size / (1u32 << l) as f32),
         _ => (c.count, 0.0),
     }
+}
+
+/// Radius (in scan units) around the middle of `c` that holds its disks when they fill cells of
+/// edge `cell`.
+fn reach(c: &ScanChunk, cell: f32, size: f32) -> f32 {
+    c.size * 0.5 * 3f32.sqrt() + REACH * c.radius.max(FILL * cell) * size
 }
 
 /// Smallest spacing in pixels, from `min_px` up, at which `chunks` (each with its size of a pixel
@@ -399,9 +411,8 @@ impl ScanPass {
                     .table
                     .iter()
                     .map(|c| {
-                        let half = c.size * 0.5;
-                        let center = m * (Vec3::from(c.origin) + Vec3::splat(half)) + t;
-                        center.extend((half * 3f32.sqrt() + 2.0 * c.radius * s.size) * s.scale)
+                        let center = m * (Vec3::from(c.origin) + Vec3::splat(c.size * 0.5)) + t;
+                        center.extend(reach(c, 0.0, s.size) * s.scale)
                     })
                     .collect();
                 let disks: u32 = b.table.iter().map(|c| c.count).sum();
@@ -411,6 +422,7 @@ impl ScanPass {
                     source: b.clone(),
                     bounds,
                     scale: s.scale,
+                    size: s.size,
                     draws: Vec::new(),
                     scan,
                     first,
@@ -425,19 +437,40 @@ impl ScanPass {
     pub fn prepare(&mut self, queue: &wgpu::Queue, view: &View) {
         let mut seen: Vec<(&ScanChunk, f32)> = Vec::new();
         let mut at: Vec<(usize, u32)> = Vec::new();
+        // Chunks outside the view whose disks may grow into it.
+        let mut near = Vec::new();
         for (p, part) in self.parts.iter().enumerate() {
             for (i, (sphere, chunk)) in part.bounds.iter().zip(&part.source.table).enumerate() {
                 let c = sphere.truncate();
-                if view.planes.iter().any(|q| q.truncate().dot(c) + q.w < -sphere.w) {
+                // How far the middle lies inside the view, negative outside.
+                let inside = view
+                    .planes
+                    .iter()
+                    .map(|q| q.truncate().dot(c) + q.w)
+                    .fold(f32::INFINITY, f32::min);
+                if inside < -part.scale * reach(chunk, chunk.size, part.size) {
                     continue;
                 }
                 // The nearest point of the chunk decides, so no part of it is too coarse.
                 let dist = ((c - view.eye).length() - sphere.w).max(0.05);
-                seen.push((chunk, dist / view.focal / part.scale));
+                let pixel = dist / view.focal / part.scale;
+                if inside < -sphere.w {
+                    near.push((chunk, pixel, inside, (p, i as u32)));
+                    continue;
+                }
+                seen.push((chunk, pixel));
                 at.push((p, i as u32));
             }
         }
         let px = fit_budget(&seen, view.min_px, view.budget);
+        for (chunk, pixel, inside, place) in near {
+            let part = &self.parts[place.0];
+            let (_, cell) = keep(chunk, pixel * px);
+            if inside >= -part.scale * reach(chunk, cell, part.size) {
+                seen.push((chunk, pixel));
+                at.push(place);
+            }
+        }
         let mut fill: Vec<Vec<f32>> = self.parts.iter().map(|p| vec![0.0; p.bounds.len()]).collect();
         let mut draws: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.parts.len()];
         self.stats = ScanStats {
@@ -564,6 +597,20 @@ mod tests {
         // The next cell edge below the spacing.
         assert_eq!(keep(&c, 0.1), (256, 1.0 / 16.0));
         assert_eq!(keep(&c, 5.0), (1, 1.0));
+    }
+
+    #[test]
+    fn a_thinned_chunk_reaches_as_far_as_its_grown_disks() {
+        let c = ScanChunk {
+            radius: 0.01,
+            ..chunk()
+        };
+        let half_diagonal = 0.75f32.sqrt();
+        let (n, cell) = keep(&c, 5.0);
+        assert_eq!((n, cell), (1, 1.0));
+        // One disk for the whole chunk, 0.7 m in standard deviation, drawn to twice that.
+        assert!((reach(&c, cell, 1.0) - half_diagonal - 1.4).abs() < 1e-5);
+        assert!((reach(&c, 0.0, 1.0) - half_diagonal - 0.02).abs() < 1e-5);
     }
 
     #[test]
