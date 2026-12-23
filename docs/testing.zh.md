@@ -88,13 +88,14 @@ flowchart LR
 
 ### 物理检查
 
-刚体（D35）有基于解析解的单元测试（`cargo test -p dt-sim --features rigid rigid`：自由落体、运动学扫掠、忽略规则、冲量、弹跳、保持重叠、确定性），以及在 2 万零件工厂上的进程内运行时测试（`cargo test -p dt-runtime physics`）。`cargo test --release -p dt-runtime loaded_step_times -- --ignored --nocapture` 输出负载下的步进耗时。
+刚体（D35）有基于解析解的单元测试（`cargo test -p dt-sim --features rigid rigid`：自由落体、运动学扫掠、忽略规则、冲量、弹跳、保持重叠、确定性；D37 部分包括：按 F/m 加速的推力、静止重量、摩擦极限、悬挂弹簧、弹簧负载上限、阻力和休眠），以及在 2 万零件工厂上的进程内运行时测试（`cargo test -p dt-runtime physics`）。`cargo test --release -p dt-runtime loaded_step_times -- --ignored --nocapture` 输出负载下的步进耗时。
 
-`make physics-check` 在独立端口（`PHYSICS_API`，默认 127.0.0.1:8323）以 `--render` 和 `documents/physics.json` 启动运行时，生成 `PHYSICS_PARTS`（默认为 `VIEW_PARTS`）工厂，并通过 API、事件流和快照运行 `scripts/check-physics.ts`。通过条件为：货箱稳定在托盘上；机器人 0 放平的手臂扫过围栏，保持时持续接触，每个机器人-围栏开始事件都有结束事件，规则锁存每个被撞面板的报警；被推出的货箱以超过 3 m/s 的速度落地，只与地面接触，姿态信号与模型遍历一致，重置后回到托盘；错误请求返回相应错误码；步进耗时 p95 低于 8 ms。
+`make physics-check` 在独立端口（`PHYSICS_API`，默认 127.0.0.1:8323）以 `--render` 和 `documents/physics.json` 启动运行时，生成 `PHYSICS_PARTS`（默认为 `VIEW_PARTS`）工厂，并通过 API、事件流和快照运行 `scripts/check-physics.ts`。通过条件为：货箱稳定在托盘上；机器人 0 放平的手臂扫过围栏，保持时持续接触，每个机器人-围栏开始事件都有结束事件，规则锁存每个被撞面板的报警；被推出的货箱以超过 3 m/s 的速度落地，只与地面接触，姿态信号与模型遍历一致，重置后回到托盘；静止货箱的读数与重量相差不超过 2%；0.9 倍摩擦极限的推力使货箱移动小于 5 mm，1.25 倍时加速度与（推力 - 摩擦力）/ 质量相差不超过 10%；挂在弹簧上受风的货箱停在平衡点 1 cm 以内；过硬的弹簧被拒绝；`dt-viewer` 点击货箱及其 400 N 按钮（`--look`、`--pick`、`--press`）后货箱滑动；错误请求返回相应错误码；步进耗时 p95 低于 8 ms。
 
 | 执行命令 | 通过条件 |
 | --- | --- |
-| `make physics-check` | 所有检查通过；`shots/physics/robot-at-fence.png` 显示接触的连杆为红色、被接触面板带蓝色轮廓、被撞面板为橙色；`storage-before.png`、`storage-after-fall.png`、`storage-after-reset.png` 显示最上层货箱在托盘上、在地面上和回到托盘 |
+| `make physics-check` | 所有检查通过；`shots/physics/robot-at-fence.png` 显示接触的连杆为红色、被接触面板带蓝色轮廓、被撞面板为橙色；`storage-before.png`、`storage-after-fall.png`、`storage-after-reset.png` 显示最上层货箱在托盘上、在地面上和回到托盘；`storage-hoisted.png` 显示其悬挂在货架上方；`shots/physics/viewer/look-picked.png` 与 `look-pressed.png` 显示其面板先为重量、后为 400 N 且货箱已移动 |
+| `make physics-viewer` | 手动：在货架货箱前打开窗口；点击打开其面板，按钮推动货箱，接触力随之变化 |
 
 ## 嵌入检查
 

@@ -3,6 +3,7 @@
 //! bodies (`dt_sim::rigid`); this module only checks and resolves the entry against the parts, so
 //! it builds without the simulation crate.
 
+use crate::force::ForceSpec;
 use crate::motion::{MotionPart, MotionSelect, MotionSpec, StepSpec};
 use crate::ui::{Action, Rule};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,9 @@ pub const POSE_SIGNAL: &str = "physics/{part}";
 /// Path template of the number of bodies a body touches now, written by the runtime when it
 /// changes.
 pub const CONTACTS_SIGNAL: &str = "physics/{part}/contacts";
+/// Path template of the sum of the normal forces of a body's contacts in N, written by the
+/// runtime when it changes (record D37).
+pub const FORCE_SIGNAL: &str = "physics/{part}/force";
 /// Ignore rules a document may have: one bit each in a body's ignore sets.
 pub const MAX_IGNORE: usize = 64;
 
@@ -30,8 +34,11 @@ pub struct PhysicsSpec {
     /// and the part it is mounted on never touch either.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore: Vec<IgnoreSpec>,
-    /// Rules the runtime runs on its contact events, once for each body of the contact that
-    /// the rule's `select` picks, with that body as the template subject. Only `set` and
+    /// Forces on dynamic bodies (record D37).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forces: Vec<ForceSpec>,
+    /// Rules the runtime runs on its contact and force events, once for each body of the event
+    /// that the rule's `select` picks, with that body as the template subject. Only `set` and
     /// `toggle`, which write the runtime's signals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
@@ -60,6 +67,10 @@ pub struct BodySpec {
     pub friction: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restitution: Option<f32>,
+    /// N: `dt.force.over` when the sum of the normal forces of its contacts rises above it,
+    /// `dt.force.clear` once that falls below 90% of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_limit: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +169,9 @@ impl PhysicsSpec {
                         b.id
                     ));
                 }
+            }
+            if b.force_limit.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
+                return Err(format!("physics body {:?}: force_limit must be above 0", b.id));
             }
             if b.density == Some(0.0) && b.kind == KindSpec::Dynamic {
                 return Err(format!(
@@ -365,6 +379,10 @@ mod tests {
             ),
             (r#"{"rate_hz": 0, "bodies": []}"#, "rate_hz"),
             (r#"{"bodies": [{"id": "c", "select": {}, "friction": -1}]}"#, "friction"),
+            (
+                r#"{"bodies": [{"id": "c", "select": {}, "force_limit": 0}]}"#,
+                "force_limit",
+            ),
             (
                 r#"{"bodies": [], "rules": [{"on": "dt.contact.begin", "do": [{"open": "p"}]}]}"#,
                 "not set or toggle",

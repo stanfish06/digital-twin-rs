@@ -9,7 +9,8 @@
 //! - `POST /v1/physics:reset`: `{"part_ids"?: [...]}` puts dynamic bodies (all when absent)
 //!   back at rest where the document placed them.
 //!
-//! Contacts also go out on the event stream as `dt.contact.begin` and `dt.contact.end`. The
+//! Contacts also go out on the event stream as `dt.contact.begin` and `dt.contact.end`, and bodies
+//! over their `force_limit` as `dt.force.over` and `dt.force.clear` (record D37). The
 //! simulation thread lives in the runtime; it takes `Request`s from `PhysicsLink::commands`
 //! between steps and publishes its status and contacts through the link.
 
@@ -124,6 +125,8 @@ pub struct ContactNow {
     pub normal: [f32; 3],
     /// Penetration in meters; negative is a gap.
     pub depth: f32,
+    /// Normal force between them in N; 0 for pairs without a dynamic body.
+    pub force: f32,
     /// Simulation time the pair began touching, seconds.
     pub since: f64,
 }

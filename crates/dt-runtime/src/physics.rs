@@ -1,12 +1,15 @@
 //! Rigid-body simulation of the document's `physics` entry (record D35) on its own thread.
 //!
 //! The thread copies the hub's signals, evaluates the document's motions to pose kinematic
-//! bodies, steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
-//! - publishes `dt.contact.begin` and `dt.contact.end` on the hub's event stream,
+//! bodies and its `forces` (record D37) on dynamic ones, steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
+//! - publishes `dt.contact.begin` and `dt.contact.end` on the hub's event stream, and
+//!   `dt.force.over` and `dt.force.clear` for bodies with a `force_limit`,
 //! - runs the entry's rules on them, writing signals in the hub,
 //! - writes each moved dynamic body's pose (`physics/<part>/x` ... `/qw`, which viewers read
-//!   through a motion `pose` step) and each body's count of touching bodies
-//!   (`physics/<part>/contacts`),
+//!   through a motion `pose` step), each body's count of touching bodies
+//!   (`physics/<part>/contacts`) and the sum of its contact forces (`physics/<part>/force`),
+//! - runs the `set` and `toggle` actions of buttons pressed in viewers whose signal is an input
+//!   of a force; a viewer writes its own store only,
 //! - answers the impulse and reset commands of `dt_api::physics` between steps and publishes its
 //!   status and contact list there.
 //!
@@ -18,13 +21,16 @@ use dt_api::physics::{
 };
 use dt_api::server::Hub;
 use dt_data::{
-    Action, BodyKind, Catalog, Document, Event, KindSpec, Model, MotionPart, Motions, POSE_FIELDS, PhysicsSpec, Rule,
-    Sample, SignalId, Store, Subject, expand,
+    Action, BodyKind, CONTACTS_SIGNAL, Catalog, Document, EndNow, Event, FORCE_SIGNAL, ForceNow, Forces, Frame,
+    KindSpec, Model, MotionPart, Motions, Node, POSE_FIELDS, PanelSpec, PhysicsSpec, Rule, Sample, SignalId, Store,
+    Subject, expand,
 };
 use dt_sim::Scheduler;
-use dt_sim::rigid::{self, BodyDesc, BodyId, ContactEvent, Material, RigidConfig, RigidWorld, ShapeId};
+use dt_sim::rigid::{
+    self, Anchor, BodyDesc, BodyId, ContactEvent, Force, MAX_SPRING_LOAD, Material, RigidConfig, RigidWorld, ShapeId,
+};
 use glam::{Affine3A, Vec3};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
@@ -33,6 +39,12 @@ use std::time::{Duration, Instant};
 const MAX_SUBSTEPS: u32 = 4;
 /// Dynamic bodies that moved less than this (meters, or about radians) keep their pose signals.
 const POSE_EPS: f32 = 1e-4;
+/// A body's force signal is written again when it changed by more than this (N), or by more than
+/// `FORCE_REL` of its value.
+const FORCE_EPS: f32 = 0.1;
+const FORCE_REL: f32 = 0.005;
+/// A body over its `force_limit` clears once its force falls below this share of it.
+const LIMIT_CLEAR: f32 = 0.9;
 /// Step times kept for the status percentiles.
 const TIMES: usize = 600;
 const HEARTBEAT: Duration = Duration::from_secs(10);
@@ -64,10 +76,17 @@ struct Running {
     bodies: Vec<(usize, BodyKind)>,
     body_of: HashMap<usize, BodyId>,
     kinematic: Vec<BodyId>,
+    forces: Forces,
+    /// Paths of the signals the forces read, which viewer buttons may set.
+    inputs: HashSet<String>,
+    /// Bodies with a `force_limit`: the limit in N and whether the force is over it.
+    limits: Vec<(BodyId, f32, bool)>,
     scheduler: Scheduler,
     /// Bodies each body touches now, and the counts last written.
     counts: Vec<u32>,
     written: Vec<u32>,
+    /// Force signals last written, N.
+    loads: Vec<f32>,
     times: VecDeque<f32>,
     problems: Vec<String>,
 }
@@ -78,7 +97,10 @@ struct Sim {
     link: PhysicsLink,
     document: tokio::sync::watch::Receiver<Document>,
     parts: Vec<Part>,
-    /// Signals the motions read, copied from the hub.
+    /// Hub events, read for button presses.
+    events: tokio::sync::broadcast::Receiver<Event>,
+    panels: Vec<PanelSpec>,
+    /// Signals the motions and forces read, copied from the hub.
     catalog: Catalog,
     store: Store,
     /// Local id of each hub signal id, and every hub path seen, for re-mapping on rebuilds.
@@ -105,6 +127,8 @@ impl Sim {
         let mut document = hub.subscribe_document();
         document.mark_changed();
         Self {
+            events: hub.subscribe_events(),
+            panels: Vec::new(),
             hub,
             model,
             link,
@@ -147,7 +171,7 @@ impl Sim {
         }
     }
 
-    /// One pass: a new document, commands, signals, the steps due after `real` seconds and the
+    /// One pass: a new document, commands, button presses, signals, the steps due after `real` seconds and the
     /// status. Some(true) when the world was rebuilt (its clock starts again), None once the hub
     /// is gone.
     fn tick(&mut self, real: f32) -> Option<bool> {
@@ -164,6 +188,7 @@ impl Sim {
         if !self.commands() {
             return None;
         }
+        self.buttons();
         self.sync();
         if !rebuilt {
             self.advance(real);
@@ -180,6 +205,7 @@ impl Sim {
         self.off.clear();
         self.catalog = Catalog::default();
         self.store = Store::default();
+        self.panels = d.panels.clone();
         let Some(spec) = d.physics.clone() else {
             self.off.push("the document has no physics entry".into());
             log::info!("physics: off, the document has no physics entry");
@@ -189,10 +215,11 @@ impl Sim {
             Ok(r) => {
                 let count = |k| r.bodies.iter().filter(|b| b.1 == k).count();
                 log::info!(
-                    "physics: {} static, {} kinematic, {} dynamic bodies at {} Hz",
+                    "physics: {} static, {} kinematic, {} dynamic bodies, {} forces at {} Hz",
                     count(BodyKind::Static),
                     count(BodyKind::Kinematic),
                     count(BodyKind::Dynamic),
+                    r.forces.len(),
                     r.spec.rate_hz
                 );
                 for p in &r.problems {
@@ -213,14 +240,17 @@ impl Sim {
         self.epoch = 0;
     }
 
-    /// Puts what `old` wrote in the hub back to the start: no contacts, dynamic bodies at rest.
+    /// Puts what `old` wrote in the hub back to the start: no contacts or forces, dynamic bodies at rest.
     /// The next world starts there and writes only changes, and may leave some of the bodies out.
     fn withdraw(&self, old: &Running) {
         let mut writes = Vec::new();
-        for (&(part, kind), &contacts) in old.bodies.iter().zip(&old.written) {
+        for ((&(part, kind), &contacts), &load) in old.bodies.iter().zip(&old.written).zip(&old.loads) {
             let id = self.parts[part].part_id;
             if contacts != 0 {
-                writes.push(sample(format!("physics/{id}/contacts"), 0.0));
+                writes.push(sample(part_path(CONTACTS_SIGNAL, &self.parts[part]), 0.0));
+            }
+            if load != 0.0 {
+                writes.push(sample(part_path(FORCE_SIGNAL, &self.parts[part]), 0.0));
             }
             // A body that never moved has no pose signals.
             if kind == BodyKind::Dynamic && self.hub.value(&format!("physics/{id}/{}", POSE_FIELDS[0])).is_some() {
@@ -250,10 +280,22 @@ impl Sim {
             moved[i] = true;
         }
         let resolved = spec.resolve(&parts, &moved)?;
+        let forces = Forces::resolve(&spec.forces, &parts, &resolved, &mut self.catalog)?;
+        let inputs = forces
+            .signals()
+            .into_iter()
+            .filter_map(|id| self.catalog.path(id).map(str::to_owned))
+            .collect();
         let mut problems: Vec<String> = resolved
             .empty
             .iter()
             .map(|id| format!("body entry {id:?} selects no part"))
+            .chain(
+                forces
+                    .empty
+                    .iter()
+                    .map(|id| format!("force entry {id:?} selects no part")),
+            )
             .collect();
         let mut world = RigidWorld::new(RigidConfig {
             gravity: Vec3::from(spec.gravity),
@@ -263,6 +305,7 @@ impl Sim {
         let mut bodies = Vec::with_capacity(resolved.bodies.len());
         let mut body_of = HashMap::new();
         let mut kinematic = Vec::new();
+        let mut limits = Vec::new();
         let defaults = Material::default();
         for b in &resolved.bodies {
             let mesh = m.part_mesh(b.part);
@@ -290,12 +333,16 @@ impl Sim {
             if b.kind == BodyKind::Kinematic {
                 kinematic.push(id);
             }
+            if let Some(limit) = e.force_limit {
+                limits.push((id, limit, false));
+            }
             body_of.insert(b.part, id);
             bodies.push((b.part, b.kind));
         }
         for &(x, y) in &resolved.mounted {
             world.ignore_pair(BodyId(x as u32), BodyId(y as u32));
         }
+        check_springs(&world, &forces, |b| parts[bodies[b].0].part_id)?;
         if spec.bodies.iter().any(|b| b.kind == KindSpec::Kinematic)
             && kinematic.iter().any(|k| !moved[bodies[k.0 as usize].0])
         {
@@ -311,8 +358,12 @@ impl Sim {
             bodies,
             body_of,
             kinematic,
+            forces,
+            inputs,
+            limits,
             counts: vec![0; n],
             written: vec![0; n],
+            loads: vec![0.0; n],
             times: VecDeque::with_capacity(TIMES),
             problems,
         })
@@ -368,6 +419,44 @@ impl Sim {
         Ok(())
     }
 
+    /// Runs the actions of buttons pressed in viewers that set an input of a force. Viewers keep
+    /// what their buttons write to themselves, so other signals stay as they are.
+    fn buttons(&mut self) {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let mut writes = Vec::new();
+        loop {
+            let e = match self.events.try_recv() {
+                Ok(e) => e,
+                Err(TryRecvError::Lagged(n)) => {
+                    log::warn!("physics: {n} events passed unread, button presses among them are lost");
+                    continue;
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            };
+            let Some(r) = self.running.as_ref().filter(|_| e.kind == "dt.ui.button") else {
+                continue;
+            };
+            let path: Option<Vec<usize>> = e.data["node"]
+                .as_array()
+                .and_then(|a| a.iter().map(|i| i.as_u64().map(|i| i as usize)).collect());
+            let node = path.and_then(|path| {
+                let panel = self.panels.iter().find(|p| e.data["panel"] == p.id.as_str())?;
+                panel.node_at(&path)
+            });
+            let Some(Node::Button { actions, .. }) = node else {
+                continue;
+            };
+            let part = e.data["part_id"].as_u64().and_then(|id| self.model.part_index(id));
+            let subject = part.map(|i| subject(&self.parts, i));
+            run_actions(actions, subject.as_ref(), &self.hub, &mut writes, |path| {
+                r.inputs.contains(path)
+            });
+        }
+        if !writes.is_empty() {
+            self.hub.write(&writes);
+        }
+    }
+
     /// Copies catalog additions and the samples written since the last copy.
     fn sync(&mut self) {
         let c = self.hub.changes(self.catalog_seen, self.epoch);
@@ -406,7 +495,14 @@ impl Sim {
                 let part = r.bodies[k.0 as usize].0;
                 r.world.set_kinematic_pose(k, &r.poses[part]);
             }
+            let now: Vec<(BodyId, Force)> = r
+                .forces
+                .evaluate(t, dt as f64, &self.store)
+                .into_iter()
+                .map(|(_, b, f)| (BodyId(b as u32), force(&r.world, BodyId(b as u32), f)))
+                .collect();
             let t0 = Instant::now();
+            r.world.apply_forces(&now);
             let events = r.world.step();
             if r.times.len() == TIMES {
                 r.times.pop_front();
@@ -423,6 +519,7 @@ impl Sim {
                             "normal": c.normal.to_array(),
                             "depth": c.depth,
                             "speed": c.speed,
+                            "force": c.force,
                         }),
                     ),
                     ContactEvent::End { a, b, steps } => (
@@ -444,15 +541,59 @@ impl Sim {
                 data["sim_time"] = serde_json::json!(r.world.time());
                 let event = Event::now(SOURCE, self.seq, kind, data);
                 self.seq += 1;
-                run_rules(&r.spec.rules, &event, [pa.0, pb.0], &self.parts, &self.hub, &mut writes);
+                run_rules(
+                    &r.spec.rules,
+                    &event,
+                    &[pa.0, pb.0],
+                    &self.parts,
+                    &self.hub,
+                    &mut writes,
+                );
                 self.hub.publish(event);
+            }
+            if r.limits.is_empty() {
+                continue;
+            }
+            // Every step, so an impact between two writes of the force signals counts.
+            let loads = r.world.loads();
+            for k in 0..r.limits.len() {
+                let (id, limit, over) = r.limits[k];
+                let force = loads.get(&id).copied().unwrap_or(0.0);
+                let kind = match over {
+                    false if force > limit => "dt.force.over",
+                    true if force < limit * LIMIT_CLEAR => "dt.force.clear",
+                    _ => continue,
+                };
+                r.limits[k].2 = !over;
+                let data = serde_json::json!({
+                    "body": body_ref(&self.parts, r, id),
+                    "force": force,
+                    "limit": limit,
+                    "sim_time": r.world.time(),
+                });
+                let event = Event::now(SOURCE, self.seq, kind, data);
+                self.seq += 1;
+                let part = r.bodies[id.0 as usize].0;
+                run_rules(&r.spec.rules, &event, &[part], &self.parts, &self.hub, &mut writes);
+                self.hub.publish(event);
+            }
+        }
+        let loads = r.world.loads();
+        for (b, was) in r.loads.iter_mut().enumerate() {
+            let now = loads.get(&BodyId(b as u32)).copied().unwrap_or(0.0);
+            // Back to 0 is always written: nothing carries the body any more.
+            if (now - *was).abs() > FORCE_EPS.max(FORCE_REL * was.abs()) || (now == 0.0 && *was != 0.0) {
+                *was = now;
+                writes.push(sample(part_path(FORCE_SIGNAL, &self.parts[r.bodies[b].0]), now as f64));
             }
         }
         for (b, (c, w)) in r.counts.iter().zip(r.written.iter_mut()).enumerate() {
             if c != w {
                 *w = *c;
-                let part = &self.parts[r.bodies[b].0];
-                writes.push(sample(format!("physics/{}/contacts", part.part_id), *c as f64));
+                writes.push(sample(
+                    part_path(CONTACTS_SIGNAL, &self.parts[r.bodies[b].0]),
+                    *c as f64,
+                ));
             }
         }
         for (id, pose) in r.world.moved(POSE_EPS) {
@@ -498,6 +639,7 @@ impl Sim {
                 point: c.point.to_array(),
                 normal: c.normal.to_array(),
                 depth: c.depth,
+                force: c.force,
                 since: since as f64 * dt,
             })
             .collect();
@@ -552,6 +694,80 @@ fn write_pose(id: u64, pose: &Affine3A, writes: &mut Vec<WriteSample>) {
     }
 }
 
+/// Fills `{part}` of a signal template.
+fn part_path(template: &str, part: &Part) -> String {
+    template.replace("{part}", &part.part_id.to_string())
+}
+
+/// An evaluated force in the solver's terms.
+fn force(world: &RigidWorld, body: BodyId, f: ForceNow) -> Force {
+    let at3 = |p: Option<[f32; 3]>| p.map(Vec3::from);
+    match f {
+        ForceNow::Push { force, frame, at } => Force::Push {
+            force: force.into(),
+            local: frame == Frame::Part,
+            at: at3(at),
+        },
+        ForceNow::Spring {
+            to,
+            at,
+            length,
+            stiffness,
+            damping,
+        } => Force::Spring {
+            to: match to {
+                EndNow::Point(p) => Anchor::World(p.into()),
+                EndNow::Body(b, at) => Anchor::Body(BodyId(b as u32), at3(at)),
+            },
+            at: at3(at),
+            length,
+            stiffness,
+            damping,
+        },
+        ForceNow::Drag {
+            flow,
+            area,
+            cd,
+            density,
+        } => Force::Drag {
+            flow: flow.into(),
+            factor: 0.5 * density * cd * area.unwrap_or_else(|| world.mean_area(body)),
+        },
+    }
+}
+
+/// Refuses springs too stiff for the step length: held constant over a step, they would add
+/// energy each step instead of settling.
+fn check_springs(world: &RigidWorld, forces: &Forces, part_id: impl Fn(usize) -> u64) -> Result<(), String> {
+    let mut load: BTreeMap<usize, f32> = BTreeMap::new();
+    for (e, ends, stiffness, damping) in forces.springs() {
+        for (b, at) in ends {
+            let sum = load.entry(b).or_default();
+            *sum += world.spring_load(BodyId(b as u32), at.map(Vec3::from), stiffness, damping);
+            if *sum > MAX_SPRING_LOAD {
+                return Err(format!(
+                    "physics force {:?}: the springs on part {} are {:.1} times too stiff for {:.0} Hz; lower stiffness or damping, or raise rate_hz",
+                    forces.id(e),
+                    part_id(b),
+                    *sum / MAX_SPRING_LOAD,
+                    1.0 / world.dt()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn subject(parts: &[Part], i: usize) -> Subject<'_> {
+    let p = &parts[i];
+    Subject {
+        instance: i,
+        part_id: p.part_id,
+        family: &p.family,
+        n: p.n,
+    }
+}
+
 fn body_ref(parts: &[Part], r: &Running, b: BodyId) -> BodyRef {
     let (part, kind) = r.bodies[b.0 as usize];
     let p = &parts[part];
@@ -579,14 +795,42 @@ fn step_times(times: &VecDeque<f32>) -> StepTimes {
     }
 }
 
-/// Runs the rules matching `event`: once per body of the pair that a rule's `select` picks, with
+/// Adds what the `set` and `toggle` actions about `subject` write to the paths `allow` accepts;
+/// `toggle` reads the value it has after the writes before it.
+fn run_actions(
+    actions: &[Action],
+    subject: Option<&Subject>,
+    hub: &Hub,
+    writes: &mut Vec<WriteSample>,
+    allow: impl Fn(&str) -> bool,
+) {
+    for a in actions {
+        let (signal, value) = match a {
+            Action::Set { signal, value } => (signal, Some(*value)),
+            Action::Toggle(signal) => (signal, None),
+            // Panels are the viewers'; rules with these are refused when the entry resolves.
+            Action::Open(_) | Action::Close(_) => continue,
+        };
+        let Some(path) = expand(signal, subject).filter(|p| allow(p)) else {
+            continue;
+        };
+        let value = value.unwrap_or_else(|| {
+            // Writes waiting in this batch come before what the hub holds.
+            let waiting = writes.iter().rev().find(|w| w.path == path).map(|w| w.value);
+            let on = waiting.or_else(|| hub.value(&path)).is_some_and(|v| v != 0.0);
+            if on { 0.0 } else { 1.0 }
+        });
+        writes.push(sample(path, value));
+    }
+}
+
+/// Runs the rules matching `event`: once per body of the event that a rule's `select` picks, with
 /// that body as the template subject, or once about the first body when the rule has no
-/// `select`. Writes go to `writes`; `toggle` reads the value the signal has after the writes
-/// before it.
+/// `select`. Writes go to `writes`.
 fn run_rules(
     rules: &[Rule],
     event: &Event,
-    pair: [usize; 2],
+    bodies: &[usize],
     parts: &[Part],
     hub: &Hub,
     writes: &mut Vec<WriteSample>,
@@ -594,43 +838,19 @@ fn run_rules(
     for rule in rules {
         let subjects: Vec<usize> = if rule.select.is_none() {
             if event.matches(&rule.on) {
-                vec![pair[0]]
+                bodies.iter().copied().take(1).collect()
             } else {
                 Vec::new()
             }
         } else {
-            pair.iter()
+            bodies
+                .iter()
                 .copied()
                 .filter(|&i| rule.matches(event, Some((parts[i].part_id, parts[i].family.as_str()))))
                 .collect()
         };
         for i in subjects {
-            let p = &parts[i];
-            let subject = Subject {
-                instance: i,
-                part_id: p.part_id,
-                family: &p.family,
-                n: p.n,
-            };
-            for a in &rule.actions {
-                match a {
-                    Action::Set { signal, value } => {
-                        if let Some(path) = expand(signal, Some(&subject)) {
-                            writes.push(sample(path, *value));
-                        }
-                    }
-                    Action::Toggle(signal) => {
-                        if let Some(path) = expand(signal, Some(&subject)) {
-                            // Writes waiting in this batch come before what the hub holds.
-                            let waiting = writes.iter().rev().find(|w| w.path == path).map(|w| w.value);
-                            let on = waiting.or_else(|| hub.value(&path)).is_some_and(|v| v != 0.0);
-                            writes.push(sample(path, if on { 0.0 } else { 1.0 }));
-                        }
-                    }
-                    // Refused when the entry resolves.
-                    Action::Open(_) | Action::Close(_) => {}
-                }
-            }
+            run_actions(&rule.actions, Some(&subject(parts, i)), hub, writes, |_| true);
         }
     }
 }
@@ -823,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_document_clears_the_contacts_and_poses_of_the_world_before() {
+    fn a_new_document_clears_the_contacts_forces_and_poses_of_the_world_before() {
         let (mut sim, hub) = setup();
         run(&mut sim, 4.0);
         let r = sim.running.as_ref().unwrap();
@@ -844,6 +1064,11 @@ mod tests {
             .filter(|p| hub.value(p).is_some_and(|v| v > 0.0))
             .collect();
         assert!(touched.len() > 168, "crates and pallets: {}", touched.len());
+        let loaded: Vec<String> = (sim.parts.iter())
+            .map(|p| part_path(FORCE_SIGNAL, p))
+            .filter(|p| hub.value(p).is_some_and(|v| v > 0.0))
+            .collect();
+        assert!(loaded.len() > 168, "crates and pallets: {}", loaded.len());
         // The next world has the same bodies, or none.
         let with = sim.document.borrow().clone();
         let without = Document {
@@ -853,7 +1078,7 @@ mod tests {
         for d in [with, without] {
             hub.set_document(d).unwrap();
             assert_eq!(sim.tick(0.0), Some(true));
-            for p in &touched {
+            for p in touched.iter().chain(&loaded) {
                 assert_eq!(hub.value(p), Some(0.0), "{p}");
             }
             for (now, start) in at(&hub).into_iter().zip(rest.to_array()) {
@@ -871,7 +1096,7 @@ mod tests {
         let last = |rules: &[Rule], times: usize| {
             let mut writes = Vec::new();
             for _ in 0..times {
-                run_rules(rules, &event, [0, 1], &sim.parts, &hub, &mut writes);
+                run_rules(rules, &event, &[0, 1], &sim.parts, &hub, &mut writes);
             }
             writes.last().unwrap().value
         };
@@ -964,6 +1189,199 @@ mod tests {
             0
         );
     }
+
+    /// The top crate of the first storage bay of line 0, its part id and mass.
+    fn top_crate(sim: &Sim) -> (usize, u64, f64) {
+        let r = sim.running.as_ref().unwrap();
+        let z = |i: usize| sim.model.rest()[i].translation.z;
+        let top = r
+            .bodies
+            .iter()
+            .filter(|b| b.1 == BodyKind::Dynamic && sim.parts[b.0].name.starts_with("Line 0 storage "))
+            .map(|b| b.0)
+            .max_by(|&a, &b| z(a).total_cmp(&z(b)))
+            .unwrap();
+        (top, sim.parts[top].part_id, r.world.mass(r.body_of[&top]) as f64)
+    }
+
+    fn press(hub: &Hub, panel: &str, node: &[usize], part_id: u64) {
+        let data = serde_json::json!({ "panel": panel, "node": node, "part_id": part_id });
+        hub.publish(Event::now("viewer", 0, "dt.ui.button", data));
+    }
+
+    #[test]
+    fn a_crate_reads_its_weight_and_a_button_push_slides_it_only_past_friction() {
+        let (mut sim, hub) = setup();
+        run(&mut sim, 4.0);
+        let (top, id, mass) = top_crate(&sim);
+        // Every crate rests alone on its pallet: each reads its own weight.
+        {
+            let r = sim.running.as_ref().unwrap();
+            for b in r.bodies.iter().filter(|b| b.1 == BodyKind::Dynamic) {
+                let part = sim.parts[b.0].part_id;
+                let weight = r.world.mass(r.body_of[&b.0]) as f64 * 9.81;
+                let reads = hub.value(&format!("physics/{part}/force")).unwrap();
+                assert!(
+                    (reads / weight - 1.0).abs() < 0.02,
+                    "part {part}: {reads} N, weighs {weight} N"
+                );
+            }
+        }
+        // Friction 0.5 of the crate and 0.6 of the pallet average to 0.55.
+        let limit = 0.55 * 9.81 * mass;
+        let at = |hub: &Hub| hub.value(&format!("physics/{id}/y"));
+        let rest = sim.model.rest()[top].translation.y as f64;
+        let set = |value: f64| hub.write(&[sample(format!("force/{id}/push"), value)]);
+        set(0.9 * limit);
+        run(&mut sim, 2.0);
+        assert!(
+            (at(&hub).unwrap_or(rest) - rest).abs() < 0.005,
+            "held at {:?}",
+            at(&hub)
+        );
+        let r = sim.running.as_ref().unwrap();
+        assert!(r.world.is_sleeping(r.body_of[&top]));
+        // Past the limit the rest of the force accelerates it.
+        set(1.5 * limit);
+        run(&mut sim, 0.25);
+        let r = sim.running.as_ref().unwrap();
+        let v = -r.world.velocity(r.body_of[&top]).y as f64;
+        let exact = 0.5 * limit / mass * 0.25;
+        assert!((v / exact - 1.0).abs() < 0.1, "slides at {v}, expected {exact} m/s");
+
+        // The panel's buttons set the same signal from a viewer.
+        press(&hub, "crate", &[2, 0], id);
+        run(&mut sim, 0.1);
+        assert_eq!(hub.value(&format!("force/{id}/push")), Some(0.0));
+        press(&hub, "crate", &[2, 3], id);
+        run(&mut sim, 0.1);
+        assert_eq!(hub.value(&format!("force/{id}/push")), Some(400.0));
+        // Presses that name no button or no part change nothing.
+        press(&hub, "crate", &[0], id);
+        press(&hub, "crate", &[2, 0], u64::MAX);
+        press(&hub, "nowhere", &[2, 0], id);
+        run(&mut sim, 0.1);
+        assert_eq!(hub.value(&format!("force/{id}/push")), Some(400.0));
+    }
+
+    #[test]
+    fn toggles_in_one_batch_build_on_each_other() {
+        let hub = Hub::new(Document::default());
+        let set = |value| Action::Set {
+            signal: "a".into(),
+            value,
+        };
+        let toggle = || Action::Toggle("a".into());
+        let last = |actions: &[Action]| {
+            let mut writes = Vec::new();
+            run_actions(actions, None, &hub, &mut writes, |_| true);
+            writes.last().unwrap().value
+        };
+        assert_eq!(last(&[toggle()]), 1.0);
+        assert_eq!(last(&[toggle(), toggle()]), 0.0);
+        assert_eq!(last(&[set(1.0), toggle()]), 0.0);
+        hub.write(&[sample("a".into(), 1.0)]);
+        assert_eq!(last(&[toggle()]), 0.0);
+        assert_eq!(last(&[set(0.0), toggle()]), 1.0);
+    }
+
+    #[test]
+    fn a_hard_landing_goes_over_the_force_limit_once_and_clears() {
+        let (mut sim, hub) = setup();
+        run(&mut sim, 4.0);
+        let (_, id, mass) = top_crate(&sim);
+        let mut rx = hub.subscribe_events();
+        let push = Impulse {
+            part_id: id,
+            impulse: [0.0, -2.0 * mass as f32, 0.0],
+            point: None,
+        };
+        assert_eq!(hub.value(&format!("safety/crate/{id}/overload")), None);
+        assert_eq!(sim.command(Command::Impulse(push)), Ok(()));
+        run(&mut sim, 5.0);
+        let all = events(&mut rx);
+        let of = |kind: &str| all.iter().filter(|e| e.kind == kind).collect::<Vec<_>>();
+        let (over, clear) = (of("dt.force.over"), of("dt.force.clear"));
+        assert!(!over.is_empty() && over.len() == clear.len(), "{over:?} {clear:?}");
+        for e in &over {
+            assert_eq!(e.data["body"]["part_id"], id);
+            assert_eq!(e.data["limit"], 2000.0);
+            assert!(e.data["force"].as_f64().unwrap() > 2000.0, "{}", e.data);
+        }
+        assert_eq!(hub.value(&format!("safety/crate/{id}/overload")), Some(1.0));
+        let reads = hub.value(&format!("physics/{id}/force")).unwrap();
+        assert!((reads / (mass * 9.81) - 1.0).abs() < 0.02, "at rest it reads {reads} N");
+    }
+
+    #[test]
+    fn a_hoisted_crate_hangs_in_the_wind_and_a_spring_too_stiff_is_refused() {
+        let (mut sim, hub) = setup();
+        let (top, id, mass) = top_crate(&sim);
+        let rest = sim.model.rest()[top].translation;
+        let with = |stiffness: f64| {
+            let mut d = serde_json::to_value(hub.subscribe_document().borrow().clone()).unwrap();
+            let forces = serde_json::json!([
+                {"id": "hoist", "select": {"parts": [id]}, "spring": {
+                    "to": {"point": [rest.x, rest.y, {"signal": "hook/z"}]},
+                    "length": 1.0, "stiffness": stiffness, "damping": 100.0}},
+                {"id": "wind", "select": {"parts": [id]}, "drag": {
+                    "flow": [{"signal": "wind/x"}, 0, 0], "area": 0.25}},
+            ]);
+            d["physics"]["forces"] = forces;
+            hub.set_document(serde_json::from_value(d).unwrap()).unwrap();
+        };
+        with(800.0);
+        run(&mut sim, 2.0);
+        // Without a hook height the spring is off and the crate rests.
+        assert!(hub.value(&format!("physics/{id}/force")).unwrap() > 100.0);
+        let hook = rest.z as f64 + 1.0 + mass * 9.81 / 800.0 + 0.3;
+        hub.write(&[sample("hook/z".into(), hook), sample("wind/x".into(), 20.0)]);
+        run(&mut sim, 40.0);
+        assert_eq!(hub.value(&format!("physics/{id}/force")), Some(0.0), "it hangs free");
+        // The spring lines up with weight and wind; its stretch carries both.
+        let (w, d) = (mass * 9.81, 0.5 * 1.2 * 1.05 * 0.25 * 400.0);
+        let pull = f64::hypot(w, d);
+        let long = 1.0 + pull / 800.0;
+        let at = |f: &str| hub.value(&format!("physics/{id}/{f}")).unwrap();
+        // The pull acts at the center of mass, which is off the part's origin.
+        let r = sim.running.as_ref().unwrap();
+        let com = r.world.center_of_mass(r.body_of[&top]);
+        assert!(
+            (com.x as f64 - (rest.x as f64 + long * d / pull)).abs() < 0.01,
+            "x {com}, {}",
+            at("x")
+        );
+        assert!(
+            (com.z as f64 - (hook - long * w / pull)).abs() < 0.01,
+            "z {com}, {}",
+            at("z")
+        );
+
+        // A new world without gravity carries nothing: the readings of the old one go to 0.
+        let mut d = hub.subscribe_document().borrow().clone();
+        let (_, other) = (0..sim.parts.len())
+            .filter(|&i| sim.parts[i].family == "crate" && i != top)
+            .map(|i| (i, sim.parts[i].part_id))
+            .next()
+            .unwrap();
+        assert!(hub.value(&format!("physics/{other}/force")).unwrap() > 100.0);
+        let p = d.physics.as_mut().unwrap();
+        p.gravity = [0.0; 3];
+        p.forces.clear();
+        hub.set_document(d).unwrap();
+        run(&mut sim, 1.0);
+        assert_eq!(hub.value(&format!("physics/{other}/force")), Some(0.0));
+
+        with(1e6);
+        assert_eq!(sim.tick(0.0), Some(true));
+        assert!(sim.running.is_none());
+        assert!(
+            sim.off[0].contains("hoist") && sim.off[0].contains("too stiff"),
+            "{:?}",
+            sim.off
+        );
+    }
+
     /// Step times at the runtime's pace (a 16 ms sleep between steps) with every robot moving
     /// all joints and 20 crates pushed off their pallets; `--ignored --nocapture` prints them.
     #[test]

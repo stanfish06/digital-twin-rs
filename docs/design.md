@@ -44,6 +44,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D34 | Snapshots rendered by the runtime on a GPU thread | A connected viewer renders snapshots on request |
 | D35 | Rigid-body contacts in the runtime with rapier3d and an exact distance check | Contact detection in each viewer |
 | D36 | Named panel looks: Material 3, ordered dither, color ramps and a device face | One instrument style with free fields only |
+| D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 
 ## D1. Custom renderer on wgpu, not Bevy
@@ -591,7 +592,7 @@ Alternatives:
 
 - Callbacks owned by each widget: behavior would live in code only, the runtime could not change it, and a value one widget produces would have no path to another widget or to a binding.
 
-Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events.
+Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events. The runtime's physics thread is one such reader: it runs the actions of a pressed button that set an input of its own forces (D37).
 
 Sources: [research/ui-layer.md](research/ui-layer.md) (section 8).
 
@@ -955,6 +956,40 @@ decision D36
   at crates/dt-ui/src/widgets.rs "fn ramp_fill("
   at crates/dt-ui/src/device.rs "fn plate("
   at crates/dt-viewer/src/present.rs "fn preset_text_reads_on_every_color_its_panel_can_show"
+```
+
+## D37. Forces from document entries, and contact forces from the solver
+
+Context: a production line is simulated by parts acting on each other: a push moves a crate, a gripper loses one that is too heavy, a press yields a blank past a force. D35 reports contacts but nothing in a document can push a body, and a contact does not say how hard it is.
+
+Decision: a document's `physics` entry lists `forces` on dynamic bodies, evaluated by the runtime before each step, and every contact carries the normal force the solver applied.
+
+- **Laws.** An entry selects parts and gives one of `push` (N, world or part axes), `spring` (stiffness and damping to a world point or another body, which feels the opposite force) and `drag` (quadratic, toward a flow). Amounts are constants, signals, rates or waves, as in motion steps (D31).
+- **Stability.** Forces are held constant over a step, so a stiff spring gains energy each step. An entry whose springs exceed `MAX_SPRING_LOAD` on a body is refused with the ratio. At 60 Hz a spring at the center of mass may reach 3 600 N/m per kg. Drag too strong for the step is scaled down to approach its balance without passing it. Stiffer ties belong in the solver as joints.
+- **Sleep.** A body wakes when its total force changes, so a crate held by friction under a steady push sleeps. A body that nothing carries stays awake until its forces balance within 0.01 m/s² and its torques within 0.01 rad/s².
+- **Readings.** `force` on `dt.contact.begin` and in `/v1/physics/contacts`, and their sum per body as `physics/{part}/force`: the weight of a crate at rest. A body entry's `force_limit` emits `dt.force.over`, and `dt.force.clear` below 90% of it; `physics.rules` run on both.
+- **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force. No other signal is written, so D16 holds.
+
+Alternatives:
+
+- A route that applies a force for one step, like `:impulse`: a client would have to call it 60 times per second, and the force would stop with the connection. An entry with a signal keeps acting.
+- Sending viewer writes to the runtime: every `set` and `toggle` would reach the hub, which D16 rules out.
+- Rapier's `total_impulse_magnitude` as the reading: it adds manifold points the solver left out of the step, which keep an older impulse. A crate that had slid read 13% over its weight.
+
+Consequences: contacts end on time after a bounce, because old impulses no longer hold them. An impact is averaged over one step, so its peak depends on `rate_hz`. Friction is not part of the reading. A crate on an undamped spring swings and stays awake, which costs one body per step. Static and kinematic bodies ignore forces, so an entry that selects one is refused.
+
+```claim
+fun force_owner() -> process
+decision D37
+  infer force_owner(runtime)
+  infer force_reading(solved_impulse)
+  infer force_input(button_event)
+  require force_owner(?p) => physics_owner(?p)
+  at crates/dt-data/src/force.rs "pub fn resolve("
+  at crates/dt-sim/src/rigid.rs "pub fn apply_forces("
+  at crates/dt-sim/src/rigid.rs "fn solved_impulse("
+  at crates/dt-runtime/src/physics.rs "fn check_springs("
+  at crates/dt-runtime/src/physics.rs "fn buttons(&mut self)"
 ```
 
 ## D38. WebGL2 fallback with CPU culling over data textures
