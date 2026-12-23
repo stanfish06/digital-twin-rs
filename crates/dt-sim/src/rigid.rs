@@ -33,7 +33,10 @@
 
 use glam::{Affine3A, Quat, Vec3};
 use rapier3d::dynamics::SpringCoefficients;
-use rapier3d::geometry::{ActiveCollisionTypes, BoundingVolume, ColliderBuilder, SharedShape, SolverFlags};
+use rapier3d::geometry::{
+    ActiveCollisionTypes, BoundingVolume, ColliderBuilder, ContactData, ContactManifold, PackedFeatureId, SharedShape,
+    SolverFlags, TrackedContact,
+};
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::pipeline::{ActiveHooks, ContactModificationContext, PairFilterContext, PhysicsHooks, PhysicsWorld};
 use rapier3d::prelude::{
@@ -79,6 +82,11 @@ const SLIDE_REST: f32 = 1e-3;
 /// A contact on a moving surface that leans at most this far (sine of the angle, 53 degrees)
 /// along the way it moves pushes square to it. A steeper one is a hit on the end of the surface.
 const MAX_LEAN: f32 = 0.8;
+/// How much deeper than the closest points another point of the same contact may be: a millimeter,
+/// and this per meter between them. parry keeps the points it found until the bodies turn by a
+/// degree.
+const DEEPER: f32 = 0.001;
+const DEEPER_PER_M: f32 = 0.0175;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BodyId(pub u32);
@@ -242,6 +250,19 @@ impl Hooks {
     }
 }
 
+/// Whether a contact's normal is wrong. When two hulls just touch, parry may return it upside down,
+/// and then matches the far side of one body with the far side of the other: a box on a roller
+/// overlaps it by the height of both and is thrown off. The closest points, which carry no feature,
+/// still have the right depth, and along a right normal no point is deeper.
+fn is_flipped(m: &ContactManifold) -> bool {
+    let closest =
+        |p: &&TrackedContact<ContactData>| p.fid1 == PackedFeatureId::UNKNOWN && p.fid2 == PackedFeatureId::UNKNOWN;
+    let Some(c) = m.points.iter().find(closest) else {
+        return false;
+    };
+    (m.points.iter()).any(|p| c.dist - p.dist > DEEPER + DEEPER_PER_M * p.local_p1.distance(c.local_p1))
+}
+
 impl PhysicsHooks for Hooks {
     fn filter_contact_pair(&self, c: &PairFilterContext) -> Option<SolverFlags> {
         let a = c.colliders.get(c.collider1)?.user_data as u32;
@@ -258,6 +279,9 @@ impl PhysicsHooks for Hooks {
         })
     }
 
+    /// A contact with a wrong normal is left out: parry finds it anew once the body moves by a
+    /// millimeter.
+    ///
     /// Friction pulls a contact toward the speed of the surfaces in it, and such a surface pushes
     /// square to the way it moves: a box sinks a little between two rollers, and its front edge
     /// would otherwise meet the flank of the next one, which throws the box up and back.
@@ -272,6 +296,10 @@ impl PhysicsHooks for Hooks {
         // The solver aims for this velocity of body 2 relative to body 1.
         let v = a.map_or(Vector::ZERO, |s| s.0) - b.map_or(Vector::ZERO, |s| s.0);
         if let Some(m) = c.rigid_mut() {
+            if is_flipped(m.manifold) {
+                m.solver_contacts.clear();
+                return;
+            }
             for (_, along) in [a, b].into_iter().flatten() {
                 let lean = m.normal.dot(along);
                 if lean.abs() < MAX_LEAN {
@@ -470,9 +498,13 @@ impl RigidWorld {
             .friction(d.material.friction)
             .restitution(d.material.restitution)
             .user_data(id.0 as u128)
-            .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS)
             .active_collision_types(ActiveCollisionTypes::all() - ActiveCollisionTypes::FIXED_FIXED);
-        let (handle, _) = self.world.insert(body, collider);
+        // A pair is solved only with a dynamic body in it, so `modify_solver_contacts` sees them all.
+        let hooks = match d.kind {
+            BodyKind::Dynamic => ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::MODIFY_SOLVER_CONTACTS,
+            _ => ActiveHooks::FILTER_CONTACT_PAIRS,
+        };
+        let (handle, _) = self.world.insert(body, collider.active_hooks(hooks));
         self.hooks.bodies.push((d.ignore, d.kind == BodyKind::Dynamic));
         self.stirred.push(id.0);
         self.bodies.push(Body {
@@ -590,11 +622,6 @@ impl RigidWorld {
         let along = v.normalize_or(was.map_or(Vec3::ZERO, |s| s.along));
         // A stopped surface stays listed, so its contacts are set back to 0.
         self.hooks.surfaces.insert(id.0, Surface { velocity: v, along });
-        for &c in self.world.bodies[b.handle].colliders() {
-            if let Some(c) = self.world.colliders.get_mut(c) {
-                c.set_active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::MODIFY_SOLVER_CONTACTS);
-            }
-        }
         self.wake_touching(|_, b| b == id);
         true
     }
@@ -2160,6 +2187,42 @@ mod tests {
         run(&mut w, 2.0, 60);
         let way = run(&mut w, 0.0, 60);
         assert!(way > 0.2, "{way}");
+    }
+
+    #[test]
+    fn a_box_that_just_touches_a_roller_is_not_thrown() {
+        let r = 0.035;
+        let ring: Vec<Vec3> = (0..24)
+            .flat_map(|i| {
+                let a = i as f32 / 24.0 * std::f32::consts::TAU;
+                [-0.3, 0.3].map(|y| Vec3::new(r * a.cos(), y, r * a.sin()))
+            })
+            .collect();
+        let mut thrown = Vec::new();
+        for i in 0..4000 {
+            // Heights around touching, with an edge over a roller's axis, where parry may return
+            // the normal upside down.
+            let (dx, dz) = ((i % 40) as f32 * 1e-6 - 2e-5, (i / 40) as f32 * 1e-6 - 5e-5);
+            let mut w = RigidWorld::new(RigidConfig::default());
+            let s = w.add_hull(&ring);
+            for k in 0..5 {
+                w.add_body(body(BodyKind::Static, s, Vec3::new(10.85 + k as f32 * 0.1, 8.0, 0.9)));
+            }
+            let c = cube(&mut w, 0.2);
+            let c = w.add_body(body(BodyKind::Dynamic, c, Vec3::new(11.05 + dx, 8.0, 1.135 + dz)));
+            for _ in 0..3 {
+                w.step();
+            }
+            if w.velocity(c).length() > 0.2 {
+                thrown.push((dx, dz, w.velocity(c)));
+            }
+        }
+        assert!(
+            thrown.is_empty(),
+            "{} of 4000 thrown, such as {:?}",
+            thrown.len(),
+            thrown[0]
+        );
     }
 
     #[test]

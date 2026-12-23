@@ -2962,6 +2962,7 @@ dependencies = [
  "log",
  "png",
  "pollster",
+ "serde",
  "serde_json",
  "tokio",
  "wgpu",

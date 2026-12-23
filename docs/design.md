@@ -49,6 +49,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D39 | Presses as driven slides, and parts that yield to a mesh per stage | Deforming the mesh from the contact |
 | D40 | Crates enter from a pool and leave by zones | Creating and deleting parts |
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
+| D42 | Studies run scenarios side by side without a server | Runs through a live runtime and its API |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
 | D47 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
@@ -1184,6 +1185,33 @@ decision D41
   at crates/dt-api/tests/layers.rs "fn changes_reach_viewers_and_bad_shapes_do_not"
 ```
 
+## D42. Studies run scenarios side by side without a server
+
+Context: the owner compares lines: is a faster press worth more than a second robot? That takes hours of line time per variant, and the variants must differ in nothing else.
+
+Decision: `dt-runtime --study <file>` runs the document's line in several variants and ends.
+
+- **Scenarios.** The study file lists `scenarios`, each with signals to `set` in place of the document's `defaults`, the `seeds` and the `hours`. A signal the defaults do not have is refused, since a misspelled one would change nothing.
+- **Same simulation.** Each run is the physics thread's `Sim` with a hub of its own and no clock to wait for. What the viewer shows is what the study counts.
+- **Fair comparison.** A run with one seed draws the same times in every scenario (D48), so a difference comes from the change. Several seeds show how much is chance.
+- **Warm-up.** The first `warmup_minutes` fill the line and are not counted.
+- **Results.** The report has parts out per hour, the change from the first scenario, and each station's share of time busy, blocked, waiting, down and off. The station busy or down longest limits the line. `runs.csv` and `stations.csv` hold every run. A line that stops for the last tenth of a run is reported, not averaged away in silence.
+
+Alternatives:
+
+- Runs through a live runtime and its API: one line per process, paced in real time, and a client that has to be there to count.
+- A discrete-event model for studies: far faster, but its times would have to be measured first, and jams would not show.
+
+Consequences: one run is about 65 times real time on an M1 Pro, seven at once about 255 times together, so the example study (three scenarios, two seeds, four hours, one run repeated) takes about 7 minutes. More parts on the line cost more. The numbers repeat exactly on one machine; other processors may round differently.
+
+```claim
+decision D42
+  infer study_clock(unpaced)
+  infer study_seed(shared_per_scenario)
+  at crates/dt-runtime/src/study.rs "pub struct Study"
+  at crates/dt-runtime/src/physics.rs "pub(crate) fn headless("
+```
+
 ## D45. Point clouds as oriented Gaussian disks, drawn without sorting
 
 Context: a twin has to show laser scans next to the CAD model: they hide each other, a click returns the scanned point, and particles go around scanned objects. Scans arrive as LAS, LAZ, E57 or PLY: points without a surface. Trained Gaussian splats come from photos and need a sort per frame (D9).
@@ -1293,8 +1321,9 @@ Decision: the `physics` entry holds the line's control, and the physics thread r
 - **Sensors.** A `sensors` entry counts the bodies of `take` whose center of mass is in a `zone` at the part `by`, and writes the count to a signal.
 - **Stations.** A `stations` entry goes through its `steps` over and over: `set` signals, wait `until` a condition on signals holds, `move` signals to a named pose, or let time pass `for` a while. Times are numbers, signals or draws as in D40. `when` switches a station on, and `each` makes one per set of values.
 - **Signals between them.** Stations meet only through signals: belts, slides and grippers read what a station sets, and a neighbor waits on it. What one sets in a step the others see in the next, so their order in the document does not matter. A signal set to another follows it until it is set again, so a belt's speed can change while it runs.
-- **Breakdowns.** `fails` counts busy seconds to the next breakdown and stops the station in its step for the repair. Each time has a stream of its own by station and step, so two runs with one difference share all other draws.
-- **Time spent.** Each station counts seconds waiting, busy, blocked, down and off. A step says which one it is with `as`.
+- **Breakdowns.** `fails` counts busy seconds to the next breakdown and stops the station in its step for the repair. Its `set` holds signals meanwhile, such as the station's belt at 0, and puts them back after it; without that, crates ran through a broken press. `physics.rules` run on `dt.station.down` and `dt.station.up`. Each time has a stream of its own by station and step, so two runs with one difference share all other draws.
+- **Time spent.** Each station counts seconds waiting, busy, blocked, down and off. A step says which one it is with `as`; `blocked_while` makes a wait count as blocked only while a condition holds, so a part on its way out is work until the next belt stops.
+- **One crate at a time.** Belts hand crates over with both at the same speed, and a station takes the next crate when the last one is off it. Crates that touched pushed each other: one crept 6 cm sideways in a queue, out of the gripper's reach.
 
 Alternatives:
 
@@ -1302,7 +1331,7 @@ Alternatives:
 - A PLC language or an embedded script: more than a study needs, and a second language in the document. Testing real PLC programs is not the goal.
 - A discrete-event model without bodies: faster by orders of magnitude, but its times are inputs, while here a crate that jams or slips costs what it costs.
 
-Consequences: `documents/line.json` runs a press and two robots without code. A condition holds at a step's end, so each wait costs up to a step (17 ms at 60 Hz). A station that is switched off finishes its steps first. Poses are taught for one factory layout; `scripts/line.ts --poses` computes them. A contact on a moving surface pushes square to the way it moves: a crate's front edge met the flank of each roller before, which jammed a crate in the press after 420 cycles.
+Consequences: `documents/line.json` runs a press and two robots without code. A condition holds at a step's end, so each wait costs up to a step (17 ms at 60 Hz). A station that is switched off finishes its steps first. Poses are taught for one factory layout; `scripts/line.ts --poses` computes them. A contact on a moving surface pushes square to the way it moves: a crate's front edge met the flank of each roller before, which jammed a crate in the press after 420 cycles. A contact whose normal parry returns upside down, which happens when two hulls just touch, is left out; without that, a crate was thrown onto its side and three of the six runs of the example study (D42) stopped, after 0.1 to 2.1 hours.
 
 ```claim
 fun line_control() -> process
