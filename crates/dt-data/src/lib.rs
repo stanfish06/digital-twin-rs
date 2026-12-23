@@ -13,10 +13,12 @@
 //!   store.
 //! - [`Model`] and [`Graph`]: parts and groups in a containment graph that external systems
 //!   walk (record D33); [`Live`] evaluates bindings and motions for what the walk reports.
+//! - [`find`]: search over that graph by words, signal values and distance (record D43).
 
 mod binding;
 mod chance;
 mod event;
+mod find;
 mod flow;
 mod force;
 mod groups;
@@ -39,6 +41,7 @@ mod view;
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use chance::{Law, RandomSpec, TimeSpec};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
+pub use find::{Found, Hit, Near, Order, Query, SignalTest, center, find, gap, is_marked, node_box};
 pub use flow::{COUNT_SIGNAL, ExitSpec, Flow, SourceSpec, ZoneSpec};
 pub use force::{DragSpec, EndNow, ForceNow, ForceSpec, Forces, Frame, PushSpec, SpringEnd, SpringSpec};
 pub use groups::GroupKeys;
@@ -56,7 +59,7 @@ pub use physics::{
 };
 pub use scan::{ScanColorSpec, ScanSpec, UpAxis, ramp_stops};
 pub use shape::{SHAPE_SIGNAL, Shapes, StageSpec, YieldSpec, Yields};
-pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
+pub use signal::{Catalog, History, Quality, Sample, SignalId, Store, Trend, Trends};
 pub use sim::{
     EmitterSpec, ParamValue, ParticleColorBySpec, ParticleStyleSpec, ProbeSpec, SimParamsSpec, SimProvenance,
     SimSolverKind, SimSpec,

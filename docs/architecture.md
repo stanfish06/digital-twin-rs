@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh.md)
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D38, D41, D45 and D46 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
+Records D1 to D48 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
 
 ## Scope
 
@@ -477,6 +477,7 @@ flowchart LR
 | `dt.flow.in`, `dt.flow.out` | From the runtime (D40): `at` (the gate or exit), `body`, `count`, `sim_time`; the way out adds `stay` (s) |
 | `dt.station.down`, `dt.station.up` | From the runtime (D48): `station`, `failures`, `sim_time`; a breakdown adds `repair` (s) |
 | `dt.shape.change` | From the runtime (D39): `body`, `stage` (0 is the part's own shape), `mesh`, `force`, `reason` (`yield`, `reset`), `sim_time` |
+| `dt.agent.report` | From an agent (D44), source `agent/<name>`: `agent`, `text`, and what woke it |
 
 ### API
 
@@ -508,6 +509,8 @@ The control plane is REST with JSON. The implemented routes are marked built in 
 | `/v1/document` | Built so far: the whole document (bindings, panels, rules) as one resource; a `PUT` reaches every viewer |
 | `/v1/model`, `/v1/model/nodes` | Built: the part model's summary, and paged walks of its containment graph, of the whole twin or of one subsystem by `root` and `depth`, with optional live fields (D33) |
 | `/v1/model/meshes`, `/v1/model/meshes/{name}` | Built: the mesh list with counts and boxes, and one mesh as binary glTF |
+| `/v1/model:find`, `/v1/model:read` | Built: search by words, signal values, alarms and distance, and descriptions of nodes, signals or the whole twin, as JSON or short text (D43) |
+| `/mcp` | Built: MCP server with the tools `twin_find` and `twin_read` and the `twin-use` skill (D43) |
 | `/v1/snapshots` | Built: `POST` renders a PNG of a named view, a fitted subsystem or a given camera with live state; `GET` lists the views and the renderer's status (D34, runtime started with `--render`) |
 | `/v1/physics`, `/v1/physics/contacts` | Built: simulation status and the pairs touching now with their forces; `POST /v1/physics:impulse` and `:reset` act on dynamic bodies (D35) |
 | `/v1/layers`, `/v1/layers/{id}`, `/v1/layers:schema` | Built: layers of shapes that a program draws in every viewer: read, replace, change and remove, and the JSON Schema of a shape (D41) |
@@ -539,6 +542,28 @@ sequenceDiagram
   C->>R: GET /v1/model/nodes?root=line/3&depth=2&fields=pose,signals
   R-->>C: line/3 and the nodes within 2 edges, with poses and signal values
 ```
+
+Agents ask instead of paging (D43). `Hub::find` and `Hub::read` run on the current graph and live values under the model lock, and the HTTP routes, the MCP tools and code in the process share them. The hub records a trend of each signal as it is written.
+
+### Agents
+
+An agent of the twin (`packages/agent`, D44) is a process next to the runtime. It listens to the stream as a monitor, checks its wake conditions in plain code, and calls a model or a function only when one is met. `find` and `read` carry its scope, which the runtime applies.
+
+```mermaid
+sequenceDiagram
+  participant R as Runtime
+  participant A as Agent
+  participant M as Model or function
+  R->>A: samples, events and clicks (/v1/stream)
+  A->>A: limit held for 30 s, settle, budget
+  A->>M: what woke it, its last 5 reports
+  M->>A: twin_find, twin_read, twin_draw
+  A->>R: model:find and model:read with scope, its layer
+  M-->>A: report
+  A->>R: event dt.agent.report
+```
+
+### Snapshots
 
 External programs take images through `POST /v1/snapshots` (D34). The API server resolves the subject to part ids with the walk of D33 and queues the shot; the runtime's render thread copies the latest signals and document from the hub, applies bindings and motions, styles the subject and the other parts, places the camera and renders offscreen. The response headers name the camera, the subject's pixel rectangle, the generation and the signal epoch, so a caller can repeat a shot or compare two.
 

@@ -277,6 +277,59 @@ curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
 
 `nodes` 为文件中节点的名称；`area` 为地面上的矩形，单位为世界坐标中的米，用于没有单独建筑节点的文件。未给出 `at`、`pivot`、`yaw` 和 `scale` 时，文件使用世界坐标；`"fly": false` 使主相机保持不动。文件与扫描位于同一文件夹：原生为 `--scans`，浏览器查看器为 `target/web/scans/`，`<digital-twin>` 则使用 `assets` 属性。不支持 Draco 和 meshopt 压缩以及 KTX2 图像。
 
+## 智能体
+
+智能体通过 MCP 查找和读取运行中的孪生（D43）。先启动 `make runtime`，再连接智能体，例如 Claude Code：
+
+```sh
+claude mcp add --transport http twin http://127.0.0.1:8320/mcp
+```
+
+智能体获得工具 `twin_find` 和 `twin_read`。支持 Skills 扩展的客户端还会加载 `twin-use` 技能，其他客户端将其文件视为资源。不使用 MCP 也可执行相同调用：
+
+```sh
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:read     # 孪生概览
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:find \
+  -d '{"family": "motor", "signal": {"path": "temp", "above": 80}, "sort": "highest", "limit": 5}'
+make find-check                                                              # 脚本化检查，以及每个调用的耗时和大小
+```
+
+技能位于 `crates/dt-api/skills/twin-use`，编译进运行时。
+
+### 孪生的智能体
+
+`packages/agent` 是用于构建在运行时旁自主运行的智能体的 SDK（D44）。智能体在条件满足时唤醒，查看孪生中属于它的部分，在自己的图层中绘制并给出报告：
+
+```ts
+import { click, defineAgent, signal, start } from "@digital-twin-rs/agent";
+import { claude } from "@digital-twin-rs/agent/claude";
+
+const agent = defineAgent({
+  name: "line-0-supervisor",
+  scope: "line/0",
+  mode: "guide",
+  wake: [signal("line/motor/*/temp").above(80).for("30s").rearm(70), click()],
+  model: claude(),
+  instructions: "Find out why a motor is hot, mark the cause and report it.",
+});
+const running = await start(agent, {
+  url: "http://127.0.0.1:8320",
+  onReport: ({ text }) => console.log(text),
+});
+await running.ask("Which motors are hot?");
+```
+
+以 `run: async ({ twin, wakes }) => "report"` 代替 `model` 和 `instructions` 时，智能体为普通代码。`examples/agent` 包含 0 号产线监督智能体的两种版本：
+
+```sh
+make agent-demo            # 查看器；2 号机器在 5 s 后故障，此后每 90 s 另一台故障
+make agent-demo CLAUDE=1   # 由 Claude 执行，每次唤醒、点击和提问都产生费用
+make agent-shots           # 首次故障的图像，shots/agent/machine.png
+make agent-check           # 脚本化检查，不调用模型
+```
+
+在查看器中点击标记，或在终端输入问题并按 Enter；回答显示在终端中。
+
 ## Web 嵌入
 
 `packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。

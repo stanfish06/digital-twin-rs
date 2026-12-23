@@ -50,6 +50,8 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D40 | Crates enter from a pool and leave by zones | Creating and deleting parts |
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
 | D42 | Studies run scenarios side by side without a server | Runs through a live runtime and its API |
+| D43 | Agents find and read parts in short text, over HTTP and MCP | Screenshots and clicks, as computer-use agents work |
+| D44 | Agents of the twin run in a TypeScript package next to the runtime | a general agent framework connected over MCP |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
 | D47 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
@@ -1211,6 +1213,74 @@ decision D42
   infer study_seed(shared_per_scenario)
   at crates/dt-runtime/src/study.rs "pub struct Study"
   at crates/dt-runtime/src/physics.rs "pub(crate) fn headless("
+```
+
+## D43. Agents find and read parts in short text, over HTTP and MCP
+
+Context: an AI agent, working alone or beside a person at a viewer, has to learn what the twin holds and what happens in it. The model API (D33) is made for catalogs: a walk of 100 000 parts with live fields is 50 MB of JSON, and `GET /v1/signals` returns every path. An agent reads by the token, so it could not get past the first step.
+
+Decision: two calls, `POST /v1/model:find` and `POST /v1/model:read`, that filter and summarize on the server. The same functions answer the HTTP routes, the MCP tools `twin_find` and `twin_read` at `/mcp`, and Rust code in the process (`Hub::find`, `Hub::read`).
+
+- **Find.** Conditions on words, kind, family, properties, place in the model, marks, live signal values and distance, all in one call. Words match whole numbers, so "motor 1" does not find motor 12. An answer without nodes names the condition that ruled everything out, and gives the range of the values when it was a limit.
+- **Read.** Up to 20 nodes with position, properties, signals and their trend, contents, and distance and heading from another node, which models compute badly from coordinates. Signals can also be read by path. Without keys it gives an overview: group and signal names with numbers replaced by `*`, families, and how many parts are in each band of each binding.
+- **Marked.** A part counts as marked when a binding highlights or outlines it, so the document alone says what an alarm looks like.
+- **Trends.** The hub keeps the first, last, smallest, largest and mean value of every 2 s for the last 5 minutes, for at most 4096 signals.
+- **Text.** JSON by default, and lines of text for `Accept: text/plain` and MCP. Names from the scene are quoted with control characters escaped, and so are keys, paths, families and ids that are not one plain word, so scene text cannot pose as a line of the answer. An overview lists at most 40 bindings with 10 bands each. The tools and the skill tell the agent to treat them as data.
+- **Skill.** The MCP server ships the `twin-use` skill through the Skills extension (SEP-2640): when to use which call, how to read the answers, and worked questions. It is compiled in, so it matches the tools of the same build, and a test parses every call that it shows.
+- **Access.** `/mcp` answers only loopback host names and refuses requests with an `Origin`, so a web page cannot use it.
+
+Alternatives:
+
+- Screenshots and clicks, as computer-use agents work: the twin already holds the names, positions and values that a model would have to guess from pixels. Pictures stay for what only a picture shows (D34).
+- One MCP tool per route: the agent would page through walks and pay for every node.
+- A query language: more ways to be wrong, and errors that are harder to explain.
+- A skill file installed by hand: it would describe another version of the tools sooner or later.
+
+Consequences: on an Apple M1 Pro with 100 000 parts, the overview is 1,316 characters and takes 9 ms; a search takes 1 to 3 ms, or 52 ms when words have to be compared with every part. A call holds the model lock, so calls run one after the other. Boxes of groups are measured at rest. Trends start with the runtime. The tools only read; acting, drawing and looking through MCP are still to come.
+
+```claim
+decision D43
+  at crates/dt-data/src/find.rs "pub fn find"
+  at crates/dt-data/src/signal.rs "pub struct Trends"
+  at crates/dt-api/src/agent.rs "fn why_nothing"
+  at crates/dt-api/src/mcp.rs "enforce_origin_validation"
+  at crates/dt-api/src/mcp.rs "fn the_calls_in_the_skill_parse"
+  at crates/dt-api/tests/agent.rs "fn mcp_serves_the_tools_and_the_skill"
+  at scripts/check-find.ts "OVERVIEW_CHARS"
+```
+
+## D44. Agents of the twin run in a TypeScript package next to the runtime
+
+Context: a twin needs agents of its own, one for a robot, a line or the plant, that run without a person and without an outside program such as Claude Code. An outside agent (D43) starts when someone asks. An agent of the twin has to notice by itself, must not cost anything while nothing happens, and must not see or change more than it was given.
+
+Decision: a TypeScript package, `@digital-twin-rs/agent`, that runs as its own process next to the runtime and uses its public API. An app defines an agent as data (name, scope, wake conditions, mode, budget) with either a model, instructions and tools, or a function.
+
+- **Wake.** Limits on signals with a hold time, a value to rearm at and a recovery; events; clicks on the agent's own shapes; fixed intervals. Plain code checks them against the stream, so an idle agent calls no model. A bad or stale sample stops the hold time, and so does a lost connection.
+- **Runs.** One at a time. Wakes within the settle time go into one run, and those during a run into the next. A run gets what woke it, with the parts that each signal drives, and the agent's last 5 reports; it does not carry a conversation on. A failed run is repeated twice at most, after 30 s and 60 s, but not when a function of the app was called or the run is code, as that may have changed something outside the twin.
+- **Scope.** `find` and `read` take a `scope`, a node that limits the answers to itself and what it contains. The runtime applies it, and the client adds it to each request, so a model cannot leave it. The MCP tools do not list it.
+- **Mode.** `watch` reads. `guide` also draws, in one live layer with the agent's name. An agent clears its layer when it starts and stops. Writing signals waits for the runtime's write API.
+- **Budget.** Runs per hour, model calls per run and time per run. Wakes beyond it wait for the next free run; a question fails at once, since a person waits.
+- **Model.** An adapter gets instructions, a prompt and tools, and returns a text. It owns the loop, because providers differ in how a conversation has to be sent back. The adapter for Claude is a separate entry point with an optional dependency.
+- **Report.** The last message of a run. The app gets it as a callback, and the twin as the event `dt.agent.report`, which viewers' apps and other agents can listen to. An agent never wakes on its own events.
+
+Alternatives:
+
+- a general agent framework connected over MCP: it has the loop and the tools, but nothing that watches 10 Hz signals, holds a condition, limits a scope or draws. Those are most of this package. A framework can still be the model adapter.
+- Agents inside the runtime in Rust: a slow or failing agent would share a process with the signals, and model providers publish their SDKs for TypeScript and Python first.
+- The model polls the twin: each look costs tokens, and a short event falls between two looks.
+- One conversation that never ends: it grows until it has to be cut, and each wake pays for all of it.
+
+Consequences: with a hold and a settle time of 1 s each, the report of the example agent comes 2.2 s after the motor passes its limit. Instructions and tools are 14,400 characters, most of them the shape schema. The scope keeps an agent on its task; it is not access control, as the API has none yet (D12). Conditions and reports live in the process, so a restarted agent wakes again for what still holds. Shapes carry no text, so an app has to show the reports.
+
+```claim
+decision D44
+  at packages/agent/src/wake.ts "export class SignalWatch"
+  at packages/agent/src/lifecycle.ts "export function lifecycle"
+  at packages/agent/src/model.ts "export type Model"
+  at packages/agent/src/start.ts "dt.agent.report"
+  at crates/dt-api/src/agent.rs "struct Scope"
+  at crates/dt-api/tests/agent.rs "fn a_scope_hides_the_rest_of_the_twin"
+  at examples/agent/src/check.ts "a model cannot leave its scope"
 ```
 
 ## D45. Point clouds as oriented Gaussian disks, drawn without sorting

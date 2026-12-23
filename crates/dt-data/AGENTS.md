@@ -1,10 +1,10 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Bindings, Events, Rigid bodies) and records D14 to D16, D23, D31, D33 and D55 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Bindings, Events, Rigid bodies) and records D14 to D16, D23, D31, D33, D43 and D55 in `docs/design.md`.
 
 ## Layout
 
-- `src/signal.rs`: `Catalog` (path to dense id), `Store` (struct-of-arrays latest values, dirty list, write epochs), `History` (bounded rings for tracked signals), `Sample`, `Quality`.
+- `src/signal.rs`: `Catalog` (path to dense id), `Store` (struct-of-arrays latest values, dirty list, write epochs), `History` (bounded rings for tracked signals, D25), `Trends` (summaries of the last 5 minutes for agents, D43), `Sample`, `Quality`.
 - `src/binding.rs`: `Binding` (the scene-file JSON form), `Selector`, `Mapping` (thresholds, scale), `Target` (color, highlight, visible, outline), `map_color`, and `Bindings` (resolved per signal, applied to dirty signals).
 - `src/state.rs`: `InstanceState`, `InstanceStates`.
 - `src/event.rs`: `Event`, `Sink` (bounded queue), `Bus` (event queue with hooks, D23), `rfc3339`.
@@ -16,6 +16,7 @@ Signals in, instance state and UI events out: the signal store, the document's e
 - `src/view.rs`: `CameraSpec` (a name, `eye` and `target`, angles, a part), `ViewSpec`, `TransitionSpec`, and the targets of the `view`, `scene` and `back` actions (D55).
 - `src/physics.rs`: `PhysicsSpec` (the document's `physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
 - `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, `evaluate` per step, `signals` that drive it). Amounts are motion `Drive`s.
+- `src/find.rs`: `find` over a `Graph` and `Live` with a `Query` (D43): words, family, place, properties, marks, signal limits, distance; `Found` counts what each filter let through.
 - `src/handling.rs`: `Surfaces` (belt speeds), `HoldSpec` with `Holds` (grippers) and `SlideSpec` with `Slides` (rams, lifts), resolved and evaluated like `Forces`.
 - `src/flow.rs`: `SourceSpec` and `ExitSpec` with `Flow` (which part goes in when, where parts leave, counts). `src/chance.rs`: `TimeSpec`, a duration given or drawn from a seeded stream.
 - `src/station.rs`: `SensorSpec` with `Sensors` (what each counts) and `StationSpec` with `Stations` (steps, breakdowns, time per state; `run` returns the signals to write).

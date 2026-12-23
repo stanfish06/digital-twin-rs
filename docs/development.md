@@ -277,6 +277,59 @@ A `map` node in a panel shows a `.glb` mesh of the whole site (D46). `make map-v
 
 `nodes` is the name of nodes in the file; `area` is a rectangle on the ground in world meters, for files without a node per building. Without `at`, `pivot`, `yaw` and `scale` the file is in world coordinates; `"fly": false` keeps the main camera where it is. Files lie in the folder of the scans: `--scans` natively, `target/web/scans/` for the browser viewer, and the `assets` attribute of `<digital-twin>`. Draco and meshopt compression and KTX2 images are not read.
 
+## Agents
+
+An agent searches and reads the running twin over MCP (D43). Start `make runtime`, then connect one, for example Claude Code:
+
+```sh
+claude mcp add --transport http twin http://127.0.0.1:8320/mcp
+```
+
+It gets the tools `twin_find` and `twin_read`. Clients with the Skills extension also load the `twin-use` skill; others see its files as resources. The same calls work without MCP:
+
+```sh
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:read     # overview of the twin
+curl -s -X POST -H 'accept: text/plain' http://127.0.0.1:8320/v1/model:find \
+  -d '{"family": "motor", "signal": {"path": "temp", "above": 80}, "sort": "highest", "limit": 5}'
+make find-check                                                              # scripted check, time and size of each call
+```
+
+The skill is in `crates/dt-api/skills/twin-use` and is compiled into the runtime.
+
+### Agents of the twin
+
+`packages/agent` is the SDK for agents that run by themselves next to the runtime (D44). An agent wakes on a condition, looks at its part of the twin, draws in its own layer and reports:
+
+```ts
+import { click, defineAgent, signal, start } from "@digital-twin-rs/agent";
+import { claude } from "@digital-twin-rs/agent/claude";
+
+const agent = defineAgent({
+  name: "line-0-supervisor",
+  scope: "line/0",
+  mode: "guide",
+  wake: [signal("line/motor/*/temp").above(80).for("30s").rearm(70), click()],
+  model: claude(),
+  instructions: "Find out why a motor is hot, mark the cause and report it.",
+});
+const running = await start(agent, {
+  url: "http://127.0.0.1:8320",
+  onReport: ({ text }) => console.log(text),
+});
+await running.ask("Which motors are hot?");
+```
+
+With `run: async ({ twin, wakes }) => "report"` in place of `model` and `instructions`, the agent is plain code. `examples/agent` has both versions of a supervisor for line 0:
+
+```sh
+make agent-demo            # viewer; machine 2 fails after 5 s, then another every 90 s
+make agent-demo CLAUDE=1   # the same with Claude, which costs money on each wake, click and question
+make agent-shots           # the first failure as an image, shots/agent/machine.png
+make agent-check           # scripted check, no model
+```
+
+Click a mark in the viewer, or type a question and Enter in the terminal; the answer appears in the terminal.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.

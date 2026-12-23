@@ -9,6 +9,8 @@
 //! - `GET /v1/stream`: the WebSocket data plane (`ClientMsg`, `ServerMsg`, signal batches).
 //! - `GET /v1/model`, `/v1/model/nodes`, `/v1/model/meshes`, `/v1/model/meshes/{name}`: the part
 //!   model and its containment graph, when the hub has a model (`crate::model_api`).
+//! - `POST /v1/model:find`, `/v1/model:read`: search and descriptions for agents (`crate::agent`),
+//!   and `/mcp`: the same as MCP tools (`crate::mcp`).
 //! - `GET` and `POST /v1/snapshots`: PNG snapshots, when the runtime renders (`crate::snapshot`).
 //! - `GET /v1/physics`, `/v1/physics/contacts`, `POST /v1/physics:impulse`, `/v1/physics:reset`:
 //!   rigid bodies, when the runtime simulates them (`crate::physics`).
@@ -17,7 +19,9 @@
 //! latest value of each signal written since its previous tick. Events fan out through a
 //! broadcast channel into one bounded `Sink` per connection, flushed on the same tick.
 
+use crate::agent;
 use crate::layers;
+use crate::mcp;
 use crate::model_api::{self, ApiError, Models};
 use crate::physics::{self, Physics};
 use crate::snapshot::{self, Snapshots};
@@ -30,6 +34,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use dt_data::{
     Catalog, Document, Event, LayerChange, Layers, LayersSeen, Model, Quality, Sample, Shape, SignalId, Sink, Store,
+    Trends,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +47,14 @@ const EVENT_QUEUE: usize = 1024;
 pub(crate) struct Signals {
     pub(crate) catalog: Catalog,
     pub(crate) store: Store,
+    pub(crate) trends: Trends,
+}
+
+impl Signals {
+    fn write(&mut self, samples: &[Sample]) {
+        self.store.write(samples);
+        self.trends.record(samples);
+    }
 }
 
 #[derive(Clone)]
@@ -58,10 +71,10 @@ pub struct Hub {
     seq: Arc<AtomicU64>,
     /// Held through a whole document update, so the model, the document and the change event
     /// of one PUT never interleave with another's.
-    updating: Arc<Mutex<()>>,
+    pub(crate) updating: Arc<Mutex<()>>,
 }
 
-fn now_ns() -> i64 {
+pub(crate) fn now_ns() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i64)
@@ -168,7 +181,7 @@ impl Hub {
                 value: w.value,
             })
             .collect();
-        s.store.write(&batch);
+        s.write(&batch);
         drop(s);
         self.written.notify_waiters();
     }
@@ -179,7 +192,7 @@ impl Hub {
         if let Some(bad) = samples.iter().find(|x| x.id >= n) {
             return Err(format!("unknown signal id {}", bad.id));
         }
-        s.store.write(samples);
+        s.write(samples);
         Ok(())
     }
 
@@ -226,6 +239,9 @@ impl Hub {
             .route("/v1/stream", get(stream))
             .route("/v1/model", get(model_api::summary))
             .route("/v1/model/nodes", get(model_api::nodes))
+            .route("/v1/model:find", axum::routing::post(agent::find_nodes))
+            .route("/v1/model:read", axum::routing::post(agent::read_nodes))
+            .route_service("/mcp", mcp::service(self.clone()))
             .route("/v1/model/meshes", get(model_api::meshes))
             .route("/v1/model/meshes/{name}", get(model_api::mesh))
             .route("/v1/snapshots", get(snapshot::status).post(snapshot::shoot))
