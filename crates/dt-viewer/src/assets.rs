@@ -1,9 +1,10 @@
-//! Files that a document names: scans and splats. Loads them in the background from the viewer's own
-//! folder and answers for both what a pick hit and where they block particles.
+//! Files that a document names: scans, splats and site maps. Loads them in the background from the viewer's own
+//! folder and answers for scans and splats what a pick hit and where they block particles.
 //!
 //! The document comes from a runtime and only names files; names that lead out of the folder are
 //! refused.
 
+use crate::map::MapManager;
 use crate::scan::ScanManager;
 use crate::splat::SplatManager;
 use crate::twin::Twin;
@@ -209,17 +210,19 @@ pub(crate) fn unique<S: Clone>(given: &[S], id: impl Fn(&S) -> &str) -> Vec<S> {
     out
 }
 
-/// The document's scans and splats.
+/// The document's scans, splats and site maps.
 pub struct Assets {
     pub scans: ScanManager,
     pub splats: SplatManager,
+    pub maps: MapManager,
 }
 
 impl Assets {
     pub fn new(folder: AssetFolder) -> Self {
         Self {
             scans: ScanManager::new(folder.clone()),
-            splats: SplatManager::new(folder),
+            splats: SplatManager::new(folder.clone()),
+            maps: MapManager::new(folder),
         }
     }
 

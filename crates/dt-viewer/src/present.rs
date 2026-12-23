@@ -6,7 +6,9 @@ use dt_data::{
     Justify, LineSpec, Mode, Node, NumberFormat, Paint, PanelStyle, Preset, Resolver, SceneSpec, Selector, SeriesSpec,
     ShapeSpec, Store, Subject, SurfaceSpec, TextSize, VectorSpec, expand, format_value, map_color, parse_color,
 };
-use dt_ui::{Background, Boxed, Dither, Format, Kind, Look, Material, Shape, Surface, Tones, Value, VectorLayer};
+use dt_ui::{
+    Background, Boxed, Dither, Format, Kind, Look, MapFace, Material, Shape, Surface, Tones, Value, VectorLayer,
+};
 use glam::Vec3;
 
 /// What resolution reads, borrowed from the twin's world.
@@ -16,6 +18,9 @@ pub struct Ctx<'a> {
     pub history: &'a mut History,
     pub resolver: &'a mut Resolver,
     pub bindings: Option<&'a Bindings>,
+    /// What lies over the maps, and the panel whose nodes are turned.
+    pub maps: &'a crate::map::Faces,
+    pub panel: &'a str,
 }
 
 fn rgba(s: &Option<String>) -> Option<[u8; 4]> {
@@ -491,6 +496,15 @@ impl Ctx<'_> {
                     },
                     b,
                 )
+            }
+            Node::Map { boxed: b, .. } => {
+                let face = self.maps.get(&(self.panel.to_owned(), path.to_vec())).cloned();
+                let missing = || MapFace {
+                    path: path.to_vec(),
+                    note: "No map in this view".into(),
+                    ..Default::default()
+                };
+                push(Kind::Map(face.unwrap_or_else(missing)), b)
             }
             Node::Status {
                 status,

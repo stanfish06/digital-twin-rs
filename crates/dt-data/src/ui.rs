@@ -7,6 +7,7 @@
 
 use crate::binding::{Binding, Mapping, Selector};
 use crate::event::Event;
+use crate::map::MapSpec;
 use crate::signal::{Catalog, History, Quality, Sample, SignalId, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -959,6 +960,16 @@ pub enum Node {
         above: f64,
         #[serde(default)]
         colors: Option<Mapping>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
+    /// A 3D map of a site from a `.glb` file. Drags turn and move it, the wheel zooms, and it marks
+    /// where the main camera is.
+    Map {
+        /// File below the viewer's scan folder.
+        map: String,
+        #[serde(flatten)]
+        spec: MapSpec,
         #[serde(flatten)]
         boxed: BoxSpec,
     },

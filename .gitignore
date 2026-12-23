@@ -10,6 +10,7 @@ node_modules
 /packages/*/dist
 /packages/web/wasm
 /examples/embed/public/scenes
+/examples/embed/public/scans
 /examples/embed/dist
 /examples/embed/test-results
 /examples/embed/playwright-report

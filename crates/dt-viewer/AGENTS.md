@@ -15,6 +15,7 @@ Development viewer for `dt-renderer` on the generated factory scene: an interact
 - `src/assets.rs`: `Assets` (scans and splats together), `AssetFolder`, and `Library`, which loads the files that a document names in the background.
 - `src/scan.rs`: `ScanManager`: follows `Document.scans`, hands placements to the renderer, describes picks (`dt.scan.click`), gives `SimManager` the cells that scans fill, and finds the nearest point per pixel on the CPU for `--probe`.
 - `src/splat.rs`: `SplatManager`: the same for `Document.splats` (`dt.splat.click`); `reference` renders pixels on the CPU for `--probe`.
+- `src/map.rs`: `MapManager`: follows the open `map` nodes: files, each map's own view, drawing on change, picks (`dt.map.click`), the `Goal` for `Stage::fly_to`.
 - `src/materials.rs`: maps `dt_scenegen::Surface` and the palette color to a `dt_renderer::Material`.
 
 ## Rules

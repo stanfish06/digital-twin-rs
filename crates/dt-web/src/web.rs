@@ -2,7 +2,7 @@
 
 use crate::{Options, button, open_scene, parse_values, write_values};
 use dt_renderer::Tier;
-use dt_viewer::{Gpu, Screen, Stage, environment};
+use dt_viewer::{AssetFolder, Gpu, Screen, Stage, environment};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
@@ -58,10 +58,13 @@ impl Viewer {
         let screen = Screen::new(surface, &gpu.adapter, &gpu.device, size).map_err(js_err)?;
         let format = screen.format;
         let start = options.view.unwrap_or_default();
-        let stage = Stage::new(
+        let mut stage = Stage::new(
             gpu.device, gpu.queue, &scene, &env, lighting, meta.views, &start, twin, format, size,
         )
         .map_err(js_err)?;
+        if let Some(url) = options.assets {
+            stage.set_asset_folder(AssetFolder::Url(url.trim_end_matches('/').into()));
+        }
         Ok(Viewer { screen, stage })
     }
 

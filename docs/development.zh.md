@@ -242,6 +242,22 @@ make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转�
 
 支持的格式为训练程序写出的 `.ply`、`.spz`，以及带 `KHR_gaussian_splatting` 的 `.glb`（不支持压缩扩展）。SPZ 和 glTF 使用 `"up": "y"`；训练程序写出的 PLY 文件大多需要 `"-y"` 才能直立。`scale` 为文件中每单位对应的米数，仅凭照片无法得到。
 
+## 场地地图
+
+面板中的 `map` 节点显示整个场地的 `.glb` 网格（D46）。`make map-viewer` 打开生成工厂的地图，`make site-viewer` 打开由照片重建的场地（"Site minier d'Arenberg"，作者 nicolas-lissarrague，Zenodo 10235021，CC BY 4.0）。拖动旋转地图，右键拖动移动地图，滚轮缩放，点击使主相机飞到该处。
+
+```json
+{ "map": "map/factory.glb", "width": 480, "height": 330, "from": { "yaw": -115, "pitch": 42 },
+  "places": [
+    { "name": "Line 0", "nodes": "Line 0", "signal": "line/0/state",
+      "colors": { "thresholds": [[0.5, "#9A9EA3"], [1.5, "#77AC30"]], "else": "#FF453A" },
+      "do": [{ "open": "line" }] },
+    { "name": "Gate", "area": { "at": [12, 40], "size": [8, 5], "yaw": 0 } }
+  ] }
+```
+
+`nodes` 为文件中节点的名称；`area` 为地面上的矩形，单位为世界坐标中的米，用于没有单独建筑节点的文件。未给出 `at`、`pivot`、`yaw` 和 `scale` 时，文件使用世界坐标；`"fly": false` 使主相机保持不动。文件与扫描位于同一文件夹：原生为 `--scans`，浏览器查看器为 `target/web/scans/`，`<digital-twin>` 则使用 `assets` 属性。不支持 Draco 和 meshopt 压缩以及 KTX2 图像。
+
 ## Web 嵌入
 
 `packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。
@@ -262,9 +278,10 @@ make live-check    # 运行时、信号、原生查看器：点击、面板、�
 make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
 make scan-check    # 工厂中的扫描：遮挡、拾取点、粒子与预算（浏览器版 scan-check-web）
 make splat-check   # 训练得到的泼溅：像素与 CPU 渲染对照、拾取、粒子与预算（浏览器版 splat-check-web）
+make map-check     # 面板中的场地地图：信号颜色、点击与飞行、重绘次数与预算（浏览器版 map-check-web）
 make styles-check  # 面板外观：颜色、对比度、抖动单元与预算（浏览器版 styles-check-web）
 make styles-page   # 重新渲染 docs/design-panel-styles.html 的面板图像
 make embed-test    # 元素和 React 组件在 Chromium 中的 Playwright 测试
 ```
 
-检查生成的截图和 UI 树保存在 `shots/`。浏览器检查在 Linux 上需要 Chromium/Vulkan，在 macOS 上需要 Google Chrome；`make embed-test` 需要 Linux。
+检查生成的截图和 UI 树保存在 `shots/`。浏览器检查在 Linux 上需要 Chromium/Vulkan，在 macOS 上需要 Google Chrome。

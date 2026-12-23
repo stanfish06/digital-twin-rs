@@ -5,6 +5,7 @@
 
 pub mod assets;
 pub mod gpu;
+pub mod map;
 #[cfg(not(target_arch = "wasm32"))]
 mod materials;
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,10 +19,11 @@ pub mod twin;
 
 pub use assets::{AssetFolder, Assets};
 pub use gpu::{Backend, Gpu, Screen, request_device};
+pub use map::MapManager;
 #[cfg(not(target_arch = "wasm32"))]
 pub use prepare::prepare;
 pub use scan::ScanManager;
 pub use sim::SimManager;
 pub use splat::SplatManager;
-pub use stage::{Button, Meta, Orbit, Sky, Stage, environment, new_ui, overlays, parse_meta};
+pub use stage::{Button, Meta, Orbit, Sky, Stage, environment, new_ui, overlays, parse_meta, show_panels};
 pub use twin::Twin;

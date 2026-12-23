@@ -21,6 +21,7 @@ pub use dither::{Dither, Tones};
 pub use material::Material;
 pub use shape::{ArchEdge, Shape};
 pub use surface::{Surface, SurfaceMode, SurfacePlacement};
+pub use widgets::MAP_SIZE;
 
 use glam::{Mat4, Vec3, Vec4};
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
@@ -303,6 +304,38 @@ impl Node {
     }
 }
 
+/// What lies over the picture of a map. Places on it go from (0, 0) at its top left to (1, 1) at its
+/// bottom right.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct MapFace {
+    /// Comes back in `Hit::map`.
+    pub path: Vec<usize>,
+    pub labels: Vec<MapLabel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<MapCamera>,
+    /// Shown in the middle while there is no picture.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MapLabel {
+    /// Comes back in `MapHit::label`.
+    pub id: usize,
+    pub text: String,
+    pub at: [f32; 2],
+    /// The pointer is on what it names.
+    pub hot: bool,
+}
+
+/// Where the main view's camera is, and the far corners of what it sees.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct MapCamera {
+    pub at: [f32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sees: Option<[[f32; 2]; 2]>,
+}
+
 /// One styled SVG path layer inside `Kind::Vector`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct VectorLayer {
@@ -406,6 +439,8 @@ pub enum Kind {
         layers: Vec<VectorLayer>,
         view_box: [f32; 4],
     },
+    /// A picture that the app draws itself and hands over with `Ui::set_map`.
+    Map(MapFace),
     Status {
         label: String,
         state: String,
@@ -518,16 +553,34 @@ pub struct DrawnDither {
 }
 
 /// What a pointer position hits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub key: String,
     /// Path of the button under the pointer (`Kind::Button::path`).
     pub button: Option<Vec<usize>>,
+    pub map: Option<MapHit>,
+}
+
+/// The map under the pointer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapHit {
+    /// `MapFace::path`.
+    pub path: Vec<usize>,
+    /// Place on the map from its top left (0, 0) to its bottom right (1, 1).
+    pub at: [f32; 2],
+    /// The name under the pointer.
+    pub label: Option<usize>,
 }
 
 struct Texture {
     view: wgpu::TextureView,
     size: (u32, u32),
+}
+
+/// A texture that vello draws as an image.
+struct Picture {
+    texture: wgpu::Texture,
+    image: vello::peniko::ImageData,
 }
 
 struct SdfTexture {
@@ -595,8 +648,11 @@ struct Panel {
     margin: f32,
     /// Flattened closed silhouette loops in logical box coordinates, for hit testing.
     shape_loops: Vec<Vec<[f32; 2]>>,
-    /// Button rects in logical box coordinates.
+    /// Button rects in logical box coordinates, and the same for maps.
     buttons: Vec<(Vec<usize>, [f32; 4])>,
+    maps: Vec<widgets::MapRect>,
+    /// Pictures of the maps, by path.
+    pictures: HashMap<Vec<usize>, Picture>,
     texture: Option<Texture>,
     sdf: Option<SdfTexture>,
     dirty: bool,
@@ -764,6 +820,8 @@ impl Ui {
                     margin: 0.0,
                     shape_loops: Vec::new(),
                     buttons: Vec::new(),
+                    maps: Vec::new(),
+                    pictures: HashMap::new(),
                     texture: None,
                     sdf: None,
                     dirty: true,
@@ -794,12 +852,66 @@ impl Ui {
     }
 
     pub fn hide(&mut self, key: &str) {
-        self.panels.retain(|p| p.key != key);
+        self.retain(|k| k != key);
+    }
+
+    /// Shows `texture` as the map at `path` in panel `key`. Call it again after drawing into the
+    /// texture. It holds sRGB values with premultiplied alpha as `Rgba8Unorm` and can be copied from.
+    pub fn set_map(&mut self, key: &str, path: &[usize], texture: &wgpu::Texture) {
+        let Some(p) = self.panels.iter_mut().find(|p| p.key == key) else {
+            return;
+        };
+        p.dirty = true;
+        if let Some(old) = p.pictures.get(path) {
+            if old.texture == *texture {
+                self.vello.mark_override_image_dirty(&old.image);
+                return;
+            }
+            self.vello.unregister_texture(old.image.clone());
+        }
+        // Vello takes the pixels from the texture; the empty blob only gives the image its identity.
+        let image = vello::peniko::ImageData {
+            data: Blob::new(std::sync::Arc::new(Vec::<u8>::new())),
+            format: vello::peniko::ImageFormat::Rgba8,
+            alpha_type: vello::peniko::ImageAlphaType::AlphaPremultiplied,
+            width: texture.width(),
+            height: texture.height(),
+        };
+        let texture = texture.clone();
+        let pixels = wgpu::TexelCopyTextureInfoBase {
+            texture: texture.clone(),
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        };
+        self.vello.override_image(&image, Some(pixels));
+        p.pictures.insert(path.to_vec(), Picture { texture, image });
+    }
+
+    /// Pixels that the map at `path` in panel `key` covers; none before its first paint.
+    pub fn map_size(&self, key: &str, path: &[usize]) -> Option<(u32, u32)> {
+        let p = self.panels.iter().find(|p| p.key == key)?;
+        let r = p.maps.iter().find(|m| m.path == path)?.rect;
+        let pixels = |v: f32| ((v * self.scale).round() as u32).max(1);
+        Some((pixels(r[2] - r[0]), pixels(r[3] - r[1])))
+    }
+
+    /// Device pixels per logical pixel.
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 
     /// Keeps the panels for which `keep` returns true.
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.panels.retain(|p| keep(&p.key));
+        self.panels.retain(|p| {
+            let kept = keep(&p.key);
+            if !kept {
+                for picture in p.pictures.values() {
+                    self.vello.unregister_texture(picture.image.clone());
+                }
+            }
+            kept
+        });
     }
 
     pub fn contains(&self, key: &str) -> bool {
@@ -892,7 +1004,22 @@ impl Ui {
         }
         let mut scene = vello::Scene::new();
         let base = Affine::scale(self.scale as f64) * Affine::translate((margin as f64, margin as f64));
-        let out = widgets::paint(&mut self.fonts, &mut scene, base, &look, &body, title, &values, hot);
+        let pictures = p
+            .pictures
+            .iter()
+            .map(|(path, p)| (path.clone(), p.image.clone()))
+            .collect();
+        let out = widgets::paint(
+            &mut self.fonts,
+            &mut scene,
+            base,
+            &look,
+            &body,
+            title,
+            &values,
+            &pictures,
+            hot,
+        );
         let (width, height) = out.size;
         let size = (
             ((width + 2.0 * margin) * self.scale).ceil().max(1.0) as u32,
@@ -924,6 +1051,7 @@ impl Ui {
         p.margin = margin;
         p.shape_loops = shape::flatten_closed(&out.path, 0.5);
         p.buttons = out.buttons;
+        p.maps = out.maps;
 
         // Bake a cached per-panel R16Float SDF when backdrop blur or liquid glass uses a custom
         // non-rectangular silhouette; 30 Hz value updates reuse it while size and shape stay fixed.
@@ -1201,14 +1329,20 @@ impl Ui {
             if !p.shape_loops.is_empty() && !shape::contains(&p.shape_loops, lx, ly) {
                 return None;
             }
-            let button = p
-                .buttons
-                .iter()
-                .find(|(_, b)| lx >= b[0] && lx <= b[2] && ly >= b[1] && ly <= b[3])
-                .map(|(path, _)| path.clone());
+            let on = |r: &[f32; 4]| lx >= r[0] && lx <= r[2] && ly >= r[1] && ly <= r[3];
+            let button = p.buttons.iter().find(|(_, r)| on(r)).map(|(path, _)| path.clone());
+            let map = p.maps.iter().find(|m| on(&m.rect)).map(|m| MapHit {
+                path: m.path.clone(),
+                at: [
+                    (lx - m.rect[0]) / (m.rect[2] - m.rect[0]),
+                    (ly - m.rect[1]) / (m.rect[3] - m.rect[1]),
+                ],
+                label: m.labels.iter().find(|(_, r)| on(r)).map(|(id, _)| *id),
+            });
             Some(Hit {
                 key: p.key.clone(),
                 button,
+                map,
             })
         })
     }
@@ -1220,26 +1354,27 @@ impl Ui {
                 .into_iter()
                 .map(|i| {
                     let p = &self.panels[i];
-                    let button_rects: Vec<serde_json::Value> = p
-                        .placed
-                        .map(|pl| {
-                            let k = pl.rect[2] / p.size.0.max(1e-3);
-                            p.buttons
-                                .iter()
-                                .map(|(path, b)| {
-                                    serde_json::json!({
-                                        "path": path,
-                                        "rect": [
-                                            pl.rect[0] + b[0] * k,
-                                            pl.rect[1] + b[1] * k,
-                                            pl.rect[0] + b[2] * k,
-                                            pl.rect[1] + b[3] * k,
-                                        ],
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let on_target = |b: &[f32; 4]| {
+                        let pl = p.placed?;
+                        let k = pl.rect[2] / p.size.0.max(1e-3);
+                        let [x, y] = [pl.rect[0], pl.rect[1]];
+                        Some([x + b[0] * k, y + b[1] * k, x + b[2] * k, y + b[3] * k])
+                    };
+                    let buttons = p.buttons.iter().filter_map(|(path, r)| {
+                        let rect = on_target(r)?;
+                        Some(serde_json::json!({ "path": path, "rect": rect }))
+                    });
+                    let maps = p.maps.iter().filter_map(|m| {
+                        let labels = m.labels.iter().filter_map(|(id, r)| {
+                            let rect = on_target(r)?;
+                            Some(serde_json::json!({ "id": id, "rect": rect }))
+                        });
+                        Some(serde_json::json!({
+                            "path": m.path,
+                            "rect": on_target(&m.rect)?,
+                            "labels": labels.collect::<Vec<_>>(),
+                        }))
+                    });
                     serde_json::json!({
                         "key": p.key,
                         "anchor": p.anchor,
@@ -1250,7 +1385,8 @@ impl Ui {
                         "title": p.content.title,
                         "body": p.content.body,
                         "buttons": p.buttons.iter().map(|(path, _)| path).collect::<Vec<_>>(),
-                        "button_rects": button_rects,
+                        "button_rects": buttons.collect::<Vec<_>>(),
+                        "map_rects": maps.collect::<Vec<_>>(),
                     })
                 })
                 .collect(),
@@ -1462,7 +1598,17 @@ mod tests {
         let values = HashMap::new();
         let mut paint = |body: &[Node]| {
             let mut scene = vello::Scene::new();
-            widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, body, 0, &values, None)
+            widgets::paint(
+                &mut fonts,
+                &mut scene,
+                Affine::IDENTITY,
+                &look,
+                body,
+                0,
+                &values,
+                &HashMap::new(),
+                None,
+            )
         };
         let one = paint(&[field("A", 1.0)]);
         let three = paint(&[field("A", 1.0), field("B", 2.0), field("C", 3.0)]);
@@ -1559,7 +1705,17 @@ mod tests {
         let values = HashMap::new();
         let mut paint = |body: &[Node]| {
             let mut scene = vello::Scene::new();
-            widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, body, 0, &values, None)
+            widgets::paint(
+                &mut fonts,
+                &mut scene,
+                Affine::IDENTITY,
+                &look,
+                body,
+                0,
+                &values,
+                &HashMap::new(),
+                None,
+            )
         };
         let flat = paint(&[Node::new(Kind::Timeline {
             now: Some(60.0),
@@ -1667,7 +1823,17 @@ mod tests {
         ] {
             let mut scene = vello::Scene::new();
             let hot = Some((vec![4, 2], true));
-            let out = widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, &body, 0, &values, hot);
+            let out = widgets::paint(
+                &mut fonts,
+                &mut scene,
+                Affine::IDENTITY,
+                &look,
+                &body,
+                0,
+                &values,
+                &HashMap::new(),
+                hot,
+            );
             let paths: Vec<_> = out.buttons.iter().map(|b| b.0.clone()).collect();
             assert_eq!(paths, [vec![4, 0], vec![4, 1], vec![4, 2]]);
             let r: Vec<[f32; 4]> = out.buttons.iter().map(|b| b.1).collect();
@@ -1680,7 +1846,17 @@ mod tests {
             for option in [1, 2] {
                 let mut drawn = |hot| {
                     let mut scene = vello::Scene::new();
-                    widgets::paint(&mut fonts, &mut scene, Affine::IDENTITY, &look, &body, 0, &values, hot);
+                    widgets::paint(
+                        &mut fonts,
+                        &mut scene,
+                        Affine::IDENTITY,
+                        &look,
+                        &body,
+                        0,
+                        &values,
+                        &HashMap::new(),
+                        hot,
+                    );
                     let e = scene.encoding();
                     (
                         e.draw_tags.len(),
@@ -1695,6 +1871,67 @@ mod tests {
                 assert_eq!(idle != down, look.has_hover(), "option {option} of {look:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_map_takes_its_size_and_leaves_out_names_that_would_cover_others() {
+        let label = |id, at, hot| MapLabel {
+            id,
+            text: format!("Hall {id}"),
+            at,
+            hot,
+        };
+        let shown = |hot: usize| {
+            let labels = [(3, [0.5, 0.5]), (4, [0.52, 0.52]), (5, [0.2, 0.8]), (6, [0.5, 0.01])];
+            let body = [Node {
+                boxed: Boxed {
+                    width: Some(300.0),
+                    height: Some(200.0),
+                    ..Default::default()
+                },
+                ..Node::new(Kind::Map(MapFace {
+                    path: vec![2],
+                    labels: labels.map(|(id, at)| label(id, at, id == hot)).to_vec(),
+                    ..Default::default()
+                }))
+            }];
+            let pixels = vello::peniko::ImageData {
+                data: vec![0; 600 * 400 * 4].into(),
+                format: vello::peniko::ImageFormat::Rgba8,
+                alpha_type: vello::peniko::ImageAlphaType::AlphaPremultiplied,
+                width: 600,
+                height: 400,
+            };
+            let pictures = HashMap::from([(vec![2], pixels)]);
+            let (mut fonts, mut scene) = (Fonts::new(), vello::Scene::new());
+            let look = Look::default();
+            let none = HashMap::new();
+            let out = widgets::paint(
+                &mut fonts,
+                &mut scene,
+                Affine::IDENTITY,
+                &look,
+                &body,
+                0,
+                &none,
+                &pictures,
+                None,
+            );
+            let map = out.maps.into_iter().next().unwrap();
+            assert_eq!(map.path, [2]);
+            let [x0, y0, x1, y1] = map.rect;
+            assert_eq!([x1 - x0, y1 - y0], [300.0, 200.0]);
+            // Names stand above their place.
+            assert!(
+                map.labels
+                    .iter()
+                    .all(|(_, r)| r[0] >= x0 && r[1] >= y0 && r[2] <= x1 && r[3] <= y1)
+            );
+            map.labels.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        };
+        // Hall 4 would cover hall 3, and hall 6 would leave the map.
+        assert_eq!(shown(0), [3, 5]);
+        assert_eq!(shown(4), [4, 5]);
     }
 
     #[test]

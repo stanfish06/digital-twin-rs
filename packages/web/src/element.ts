@@ -20,6 +20,7 @@ const RESTART = [
   "runtime",
   "wasm",
   "hdr",
+  "assets",
   "exposure",
   "cosmic-background",
   "sun-elevation",
@@ -73,6 +74,7 @@ function releaseContext(canvas: HTMLCanvasElement): void {
  * Attributes: `scene` (scene file URL, required), `runtime` (runtime stream URL; without it the
  * app feeds the document and signals), `view` (named view), `wasm` (URL of dt_web_bg.wasm when
  * the bundler does not serve it next to the module), `hdr` (Radiance .hdr environment URL),
+ * `assets` (URL of the folder with the document's scan, splat and map files),
  * `exposure`, `backend` (`auto`, the default: WebGPU, or WebGL2 where the browser has no WebGPU;
  * `webgpu` or `webgl` to use only that one). WebGL2 draws no panels.
  *
@@ -86,6 +88,7 @@ export class DigitalTwinElement extends HTMLElement {
     "runtime",
     "wasm",
     "hdr",
+    "assets",
     "view",
     "exposure",
     "cosmic-background",
@@ -321,6 +324,7 @@ export class DigitalTwinElement extends HTMLElement {
       const options = {
         view: this.getAttribute("view") ?? undefined,
         runtime: this.getAttribute("runtime") ?? undefined,
+        assets: this.getAttribute("assets") ?? undefined,
         source: this.id ? `digital-twin#${this.id}` : undefined,
         exposure: num("exposure"),
         cosmicBackground: cosmicAttr !== null ? cosmicAttr !== "false" : undefined,

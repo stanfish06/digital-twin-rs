@@ -242,6 +242,22 @@ A document names splat files under `splats`. The browser and the native viewer b
 
 The formats are `.ply` as trainers write it, `.spz`, and `.glb` with `KHR_gaussian_splatting` (no compressed extensions). SPZ and glTF have `"up": "y"`; PLY files from trainers mostly stand upright with `"-y"`. `scale` is meters per file unit, which photos alone do not give.
 
+## Site maps
+
+A `map` node in a panel shows a `.glb` mesh of the whole site (D46). `make map-viewer` opens one of the generated factory, `make site-viewer` a photographed one ("Site minier d'Arenberg" by nicolas-lissarrague, Zenodo 10235021, CC BY 4.0). Drag turns the map, right drag moves it, the wheel zooms and a click flies the main camera there.
+
+```json
+{ "map": "map/factory.glb", "width": 480, "height": 330, "from": { "yaw": -115, "pitch": 42 },
+  "places": [
+    { "name": "Line 0", "nodes": "Line 0", "signal": "line/0/state",
+      "colors": { "thresholds": [[0.5, "#9A9EA3"], [1.5, "#77AC30"]], "else": "#FF453A" },
+      "do": [{ "open": "line" }] },
+    { "name": "Gate", "area": { "at": [12, 40], "size": [8, 5], "yaw": 0 } }
+  ] }
+```
+
+`nodes` is the name of nodes in the file; `area` is a rectangle on the ground in world meters, for files without a node per building. Without `at`, `pivot`, `yaw` and `scale` the file is in world coordinates; `"fly": false` keeps the main camera where it is. Files lie in the folder of the scans: `--scans` natively, `target/web/scans/` for the browser viewer, and the `assets` attribute of `<digital-twin>`. Draco and meshopt compression and KTX2 images are not read.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.
@@ -263,9 +279,10 @@ make live-check    # runtime, signals, native viewer: click, panels, overlays (l
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
 make scan-check    # scans in the factory: occlusion, picked point, particles, budgets (scan-check-web in Chromium)
 make splat-check   # trained splats: pixels against a CPU rendering, picks, particles, budgets (splat-check-web in Chromium)
+make map-check     # site map in a panel: colors by signal, click and flight, redraws, budgets (map-check-web in Chromium)
 make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
 make styles-page   # render the panel images of docs/design-panel-styles.html again
 make embed-test    # Playwright tests of the element and React component in Chromium
 ```
 
-Screenshots and UI trees from the checks go to `shots/`. Browser targets need Chromium/Vulkan on Linux or Google Chrome on macOS; `make embed-test` needs Linux.
+Screenshots and UI trees from the checks go to `shots/`. Browser targets need Chromium/Vulkan on Linux or Google Chrome on macOS.

@@ -22,8 +22,8 @@ use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
 use dt_viewer::{
-    AssetFolder, Assets, Backend, Button, Gpu, Meta, ScanManager, Screen, SimManager, Sky, SplatManager, Stage, Twin,
-    overlays,
+    AssetFolder, Assets, Backend, Button, Gpu, Meta, Orbit, ScanManager, Screen, SimManager, Sky, SplatManager, Stage,
+    Twin, overlays, show_panels,
 };
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
@@ -58,7 +58,7 @@ struct Args {
     look: Option<String>,
     /// Render every named view (or only those in --views) to DIR/<view>.png and exit. Shots with
     /// panels also write DIR/<view>-ui.json, shots with scene overlays DIR/<view>-scene.json,
-    /// shots with document motions DIR/<view>-motion.json.
+    /// shots with document motions DIR/<view>-motion.json, shots with maps DIR/<view>-map.json.
     #[arg(long)]
     shots: Option<String>,
     /// Comma-separated subset of views for --shots.
@@ -90,8 +90,9 @@ struct Args {
     /// 0 lit, 1 albedo, 2 normal, 3 roughness, 4 AO, 5 sun shadow.
     #[arg(long, default_value_t = 0)]
     debug: u32,
-    /// Folder of the files that a document's `scans` (LAS, LAZ, E57, PLY or .dtscan) and `splats`
-    /// (PLY, SPZ or GLB) name. The browser build loads .dtscan and splat files from ../scans/ instead.
+    /// Folder of the files that a document's `scans` (LAS, LAZ, E57, PLY or .dtscan), `splats` (PLY,
+    /// SPZ or GLB) and `map` nodes (GLB) name. The browser build loads .dtscan, splat and map files
+    /// from ../scans/ instead.
     #[arg(long, default_value = "assets/scans")]
     scans: String,
     /// Adds a named view: NAME:ex,ey,ez,tx,ty,tz (eye and target in meters). Repeatable.
@@ -105,8 +106,9 @@ struct Args {
     /// Runtime stream to join, e.g. ws://127.0.0.1:8320/v1/stream.
     #[arg(long)]
     connect: Option<String>,
-    /// With --shots: click pixel X,Y in the first view (a panel button, a part or a scan), then also write <view>-picked.png and
-    /// <view>-moved.png (the camera turned 25 degrees) with their UI trees.
+    /// With --shots: click pixel X,Y in the first view (a panel button, a map, a part or a scan), then also write <view>-picked.png and
+    /// <view>-moved.png (the camera turned 25 degrees) with their UI trees. A click on a map moves
+    /// the camera of both to where it flies.
     #[arg(long)]
     pick: Option<String>,
     /// With --pick: after its click, click the button at node PATH of panel ID, given as ID:PATH
@@ -120,6 +122,9 @@ struct Args {
     /// their timings to DIR/<view>-timing.json.
     #[arg(long, default_value_t = 0)]
     frames: u32,
+    /// With --frames: turn every map a little in each frame, so that each frame draws them again.
+    #[arg(long)]
+    turn_maps: bool,
     /// Device pixels per logical pixel of the panels in --shots.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -630,21 +635,37 @@ async fn render_shots(
             jobs.insert(2, (format!("{name}-pressed"), v, 0.0, false));
         }
     }
+    // Where a click on a map sent the camera, for the shots after it.
+    let mut flown: Option<Orbit> = None;
     let pressed_job = press_at.is_some().then_some(2);
     for (job, (name, v, yaw, picked)) in jobs.into_iter().enumerate() {
-        let (eye, target) = v.pose(0.0);
-        let eye = target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target);
-        let cam = Camera {
-            eye,
-            target,
-            fov_y_deg: v.fov_y_deg,
+        let pose = |flown: Option<Orbit>| {
+            let (eye, target) = match flown.map(|o| o.camera()) {
+                Some(c) => (c.eye, c.target),
+                None => v.pose(0.0),
+            };
+            Camera {
+                eye: target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target),
+                target,
+                fov_y_deg: v.fov_y_deg,
+            }
         };
+        if job > 2 + usize::from(press_at.is_some()) {
+            flown = None;
+        }
+        let mut cam = pose(flown);
         if picked && let Some((x, y)) = pick_at {
             // Panels take the click before the scene, as in `Stage::pointer_up`.
             if let Some(hit) = ui.as_ref().and_then(|ui| ui.hit(x as f32, y as f32)) {
                 log::info!("click at ({x}, {y}): panel {}, button {:?}", hit.key, hit.button);
                 if let Some(path) = hit.button {
                     twin.press(&hit.key, &path);
+                } else if let Some(map) = hit.map
+                    && let Some(goal) = assets.maps.click(&hit.key, &map, twin)
+                {
+                    log::info!("the map sends the camera to {goal:?}");
+                    flown = Some(Orbit::from_view(v).at(&goal));
+                    cam = pose(flown);
                 }
             } else {
                 let pick = pick_pixel(device, queue, &mut renderer, &cam, light, &view, (x, y)).await?;
@@ -693,8 +714,11 @@ async fn render_shots(
             twin.upload(&mut renderer, queue);
             twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
             let p0 = web_time::Instant::now();
+            if args.turn_maps {
+                assets.maps.drag_all(1.0);
+            }
             if let Some(ui) = &mut ui {
-                twin.sync_panels(ui);
+                show_panels(device, queue, twin, &mut assets, ui, &cam, (w, h));
                 ui.tick(dt);
                 ui.paint(device, queue);
             }
@@ -735,14 +759,24 @@ async fn render_shots(
         twin.upload(&mut renderer, queue);
         twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
         if let Some(ui) = &mut ui {
-            twin.sync_panels(ui);
             // Without timed frames, settle springs and fade-ins so the shot shows final values.
-            ui.tick(if args.frames == 0 {
+            let mut passed = if args.frames == 0 {
                 10.0
             } else {
                 last.elapsed().as_secs_f32()
-            });
-            ui.paint(device, queue);
+            };
+            let load = web_time::Instant::now();
+            loop {
+                show_panels(device, queue, twin, &mut assets, ui, &cam, (w, h));
+                ui.tick(std::mem::take(&mut passed));
+                ui.paint(device, queue);
+                // A map needs its file, and one that grows with its panel a second drawing.
+                if !assets.maps.working(ui) {
+                    break;
+                }
+                anyhow::ensure!(load.elapsed().as_secs() < 120, "the maps did not load in 2 minutes");
+                sleep_ms(4).await;
+            }
         }
         let time = clock.elapsed().as_secs_f32();
         renderer.settings.time = time;
@@ -813,6 +847,10 @@ async fn render_shots(
             && tree.as_array().is_some_and(|t| !t.is_empty())
         {
             out.push((format!("{name}-ui.json"), serde_json::to_vec_pretty(&tree)?));
+        }
+        let maps = assets.maps.report();
+        if maps.as_array().is_some_and(|m| !m.is_empty()) {
+            out.push((format!("{name}-map.json"), serde_json::to_vec_pretty(&maps)?));
         }
         if twin.animating() {
             out.push((
