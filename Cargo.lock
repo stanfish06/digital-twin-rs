@@ -2915,9 +2915,13 @@ dependencies = [
  "bytemuck",
  "clap",
  "e57",
+ "fastrand",
+ "flate2",
  "glam 0.33.12",
+ "half",
  "las",
  "rayon",
+ "ruzstd",
  "serde",
  "serde_json",
 ]

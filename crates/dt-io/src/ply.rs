@@ -1,7 +1,10 @@
 //! PLY vertices: ASCII and both binary byte orders, any property order.
 
+#[cfg(feature = "convert")]
 use crate::PointCloud;
+use crate::splat::{Builder, SH_C0, SH_COEFFS, Splat, sh_coeffs};
 use anyhow::{Context, Result, bail, ensure};
+use glam::{Quat, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -67,7 +70,39 @@ struct Property {
     offset: usize,
 }
 
-pub fn read(bytes: &[u8]) -> Result<PointCloud> {
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Ascii,
+    Binary { big: bool },
+}
+
+/// The vertex list of a file whose header has been read.
+struct Vertices<'a> {
+    format: Format,
+    /// See `trained_antialiased`.
+    antialiased: bool,
+    props: Vec<Property>,
+    count: usize,
+    stride: usize,
+    body: &'a [u8],
+}
+
+/// What a header comment says about training with a filter that dims splats smaller than a pixel:
+/// Postshot writes `postshot.anti_aliasing=1`, Brush and splat-transform `SplatRenderMode: mip`.
+fn trained_antialiased(comment: &str) -> Option<bool> {
+    let c = comment.trim().to_ascii_lowercase();
+    let value = |key: &str| c.strip_prefix(key).map(str::trim);
+    match (value("splatrendermode:"), value("postshot.anti_aliasing=")) {
+        (Some("mip"), _) | (_, Some("1")) => Some(true),
+        (Some("default" | "2dgs"), _) | (_, Some("0")) => Some(false),
+        _ => None,
+    }
+}
+
+/// Splats of degree 4 have 87. Looking up names is quadratic in this.
+const MAX_PROPERTIES: usize = 1024;
+
+fn parse(bytes: &[u8]) -> Result<Vertices<'_>> {
     let mut at = 0;
     let mut line = || -> Result<&str> {
         let rest = bytes.get(at..).unwrap_or_default();
@@ -78,7 +113,8 @@ pub fn read(bytes: &[u8]) -> Result<PointCloud> {
             .trim())
     };
     ensure!(line()? == "ply", "not a PLY file");
-    let mut format = String::new();
+    let mut format = None;
+    let mut antialiased = false;
     let mut props: Vec<Property> = Vec::new();
     let mut count = 0usize;
     let mut stride = 0usize;
@@ -87,7 +123,14 @@ pub fn read(bytes: &[u8]) -> Result<PointCloud> {
         let l = line()?;
         let mut w = l.split_whitespace();
         match w.next() {
-            Some("format") => format = w.next().unwrap_or_default().into(),
+            Some("format") => {
+                format = Some(match w.next().unwrap_or_default() {
+                    "ascii" => Format::Ascii,
+                    "binary_little_endian" => Format::Binary { big: false },
+                    "binary_big_endian" => Format::Binary { big: true },
+                    f => bail!("PLY format {f:?}"),
+                });
+            }
             Some("element") => {
                 let name = w.next().unwrap_or_default();
                 // Elements after the vertices are never reached; one before them would shift them.
@@ -104,6 +147,10 @@ pub fn read(bytes: &[u8]) -> Result<PointCloud> {
                 let kind = w.next().unwrap_or_default();
                 ensure!(kind != "list", "PLY vertices with list properties");
                 let kind = Kind::parse(kind)?;
+                ensure!(
+                    props.len() < MAX_PROPERTIES,
+                    "more than {MAX_PROPERTIES} properties per PLY vertex"
+                );
                 props.push(Property {
                     name: w.next().unwrap_or_default().to_ascii_lowercase(),
                     kind,
@@ -111,36 +158,126 @@ pub fn read(bytes: &[u8]) -> Result<PointCloud> {
                 });
                 stride += kind.size();
             }
+            // The last comment that says it counts, as in the tools that write them.
+            Some("comment") => antialiased = trained_antialiased(&l["comment".len()..]).unwrap_or(antialiased),
             Some("end_header") => break,
             _ => {}
         }
     }
-    let body = &bytes[at..];
-    let find = |names: &[&str]| props.iter().position(|p| names.contains(&p.name.as_str()));
+    Ok(Vertices {
+        format: format.context("PLY header names no format")?,
+        antialiased,
+        props,
+        count,
+        stride,
+        body: &bytes[at..],
+    })
+}
+
+impl Vertices<'_> {
+    fn find(&self, names: &[&str]) -> Option<usize> {
+        self.props.iter().position(|p| names.contains(&p.name.as_str()))
+    }
+
+    fn need(&self, name: &str) -> Result<usize> {
+        self.find(&[name])
+            .with_context(|| format!("PLY vertices have no {name}"))
+    }
+
+    /// Calls `visit` for every vertex with a function that returns a property by its index.
+    fn each(&self, mut visit: impl FnMut(&dyn Fn(usize) -> f64) -> Result<()>) -> Result<()> {
+        let props = &self.props;
+        match self.format {
+            Format::Ascii => {
+                let text = std::str::from_utf8(self.body).context("ASCII PLY is not text")?;
+                let mut row = Vec::with_capacity(props.len());
+                let mut seen = 0;
+                for l in text.lines().take(self.count) {
+                    row.clear();
+                    for v in l.split_whitespace().take(props.len()) {
+                        row.push(v.parse::<f64>().with_context(|| format!("PLY value {v:?}"))?);
+                    }
+                    ensure!(row.len() == props.len(), "PLY vertex with {} values", row.len());
+                    visit(&|i| row[i])?;
+                    seen += 1;
+                }
+                ensure!(seen == self.count, "PLY file has {seen} of {} vertices", self.count);
+            }
+            Format::Binary { big } => {
+                let need = self.count.checked_mul(self.stride).context("PLY vertex count")?;
+                let body = self.body.get(..need).context("PLY file truncated")?;
+                for rec in body.chunks_exact(self.stride) {
+                    visit(&|i| props[i].kind.read(&rec[props[i].offset..], big))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Splats as the reference 3DGS trainer writes them: logarithmic scales, opacity before the
+/// sigmoid, rotations with w first, and coefficients grouped by color channel.
+pub fn read_splats(bytes: &[u8]) -> Result<Builder> {
+    let v = parse(bytes)?;
     ensure!(
-        find(&["f_dc_0"]).is_none(),
-        "this PLY holds trained Gaussian splats, not a point cloud; splat files are not supported yet"
+        v.find(&["f_dc_0"]).is_some(),
+        "this PLY holds a point cloud, not trained Gaussian splats; name it under `scans`"
     );
-    let xyz = [find(&["x"]), find(&["y"]), find(&["z"])];
-    let [Some(x), Some(y), Some(z)] = xyz else {
-        bail!("PLY vertices have no x, y and z");
-    };
+    let three =
+        |names: [&str; 3]| -> Result<[usize; 3]> { Ok([v.need(names[0])?, v.need(names[1])?, v.need(names[2])?]) };
+    let xyz = three(["x", "y", "z"])?;
+    let dc = three(["f_dc_0", "f_dc_1", "f_dc_2"])?;
+    let scale = three(["scale_0", "scale_1", "scale_2"])?;
+    let [rx, ry, rz] = three(["rot_1", "rot_2", "rot_3"])?;
+    let rw = v.need("rot_0")?;
+    let opacity = v.need("opacity")?;
+    let rest: Vec<usize> = (0..).map_while(|k| v.find(&[&format!("f_rest_{k}")])).collect();
+    let per_channel = rest.len() / 3;
+    let degree = (0..=4)
+        .find(|d| sh_coeffs(*d) * 3 == rest.len())
+        .with_context(|| format!("PLY splats with {} f_rest values", rest.len()))?;
+    let mut out = Builder::new(degree, v.antialiased, false);
+    v.each(|get| {
+        let vec = |i: [usize; 3]| Vec3::from_array(i.map(|i| get(i) as f32));
+        let mut sh = [Vec3::ZERO; SH_COEFFS];
+        for (k, c) in sh.iter_mut().enumerate().take(per_channel) {
+            *c = vec([rest[k], rest[k + per_channel], rest[k + 2 * per_channel]]);
+        }
+        out.push(&Splat {
+            position: vec(xyz),
+            rotation: Quat::from_xyzw(get(rx) as f32, get(ry) as f32, get(rz) as f32, get(rw) as f32),
+            scale: vec(scale).exp(),
+            opacity: 1.0 / (1.0 + (-get(opacity) as f32).exp()),
+            color: vec(dc) * SH_C0 + 0.5,
+            sh,
+        })
+    })?;
+    Ok(out)
+}
+
+#[cfg(feature = "convert")]
+pub fn read(bytes: &[u8]) -> Result<PointCloud> {
+    let v = parse(bytes)?;
+    ensure!(
+        v.find(&["f_dc_0"]).is_none(),
+        "this PLY holds trained Gaussian splats, not a point cloud; name it under `splats`"
+    );
+    let xyz = [v.need("x")?, v.need("y")?, v.need("z")?];
     let rgb = match (
-        find(&["red", "r", "diffuse_red"]),
-        find(&["green", "g", "diffuse_green"]),
-        find(&["blue", "b", "diffuse_blue"]),
+        v.find(&["red", "r", "diffuse_red"]),
+        v.find(&["green", "g", "diffuse_green"]),
+        v.find(&["blue", "b", "diffuse_blue"]),
     ) {
         (Some(r), Some(g), Some(b)) => Some([r, g, b]),
         _ => None,
     };
-    let intensity = find(&["intensity", "scalar_intensity", "reflectance"]);
-    let class = find(&["classification", "scalar_classification", "class", "label"]);
-
+    let intensity = v.find(&["intensity", "scalar_intensity", "reflectance"]);
+    let class = v.find(&["classification", "scalar_classification", "class", "label"]);
     let mut out = PointCloud::default();
-    let mut push = |get: &dyn Fn(usize) -> f64| {
-        out.positions.push([get(x), get(y), get(z)]);
+    v.each(|get| {
+        out.positions.push(xyz.map(get));
         if let Some(c) = rgb {
-            out.rgb.push(c.map(|i| match props[i].kind {
+            out.rgb.push(c.map(|i| match v.props[i].kind {
                 Kind::F32 | Kind::F64 => (get(i).clamp(0.0, 1.0) * 255.0).round() as u8,
                 Kind::U16 => (get(i) / 257.0).round() as u8,
                 _ => get(i).clamp(0.0, 255.0) as u8,
@@ -152,39 +289,12 @@ pub fn read(bytes: &[u8]) -> Result<PointCloud> {
         if let Some(i) = class {
             out.class.push(get(i).clamp(0.0, 255.0) as u8);
         }
-    };
-    match format.as_str() {
-        "ascii" => {
-            let text = std::str::from_utf8(body).context("ASCII PLY is not text")?;
-            let mut row = Vec::with_capacity(props.len());
-            for l in text.lines().take(count) {
-                row.clear();
-                for v in l.split_whitespace().take(props.len()) {
-                    row.push(v.parse::<f64>().with_context(|| format!("PLY value {v:?}"))?);
-                }
-                ensure!(row.len() == props.len(), "PLY vertex with {} values", row.len());
-                push(&|i| row[i]);
-            }
-        }
-        "binary_little_endian" | "binary_big_endian" => {
-            let big = format == "binary_big_endian";
-            let need = count.checked_mul(stride).context("PLY vertex count")?;
-            let body = body.get(..need).context("PLY file truncated")?;
-            for rec in body.chunks_exact(stride) {
-                push(&|i| props[i].kind.read(&rec[props[i].offset..], big));
-            }
-        }
-        f => bail!("PLY format {f:?}"),
-    }
-    ensure!(
-        out.positions.len() == count,
-        "PLY file has {} of {count} vertices",
-        out.positions.len()
-    );
+        Ok(())
+    })?;
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "convert"))]
 mod tests {
     use super::*;
 
