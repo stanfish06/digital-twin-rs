@@ -502,7 +502,7 @@ flowchart LR
 | `sources` | `id`、`take`（零件池，动态刚体）、`by`（入口）、`at`、`every`（s）、`gap`（m，默认 0.05）、`when` |
 | `exits` | `id`、`by`、`zone`（零件坐标系中的 `min`、`max`，m）、`after`（在区域内停留的秒数，默认 0） |
 | `sensors` | `id`、`by`、`take`（动态刚体）、`zone`、`signal`（计数的路径） |
-| `stations` | `id`、`each`（`{name}` 的取值组）、`when`、`steps`、`fails`（`after` 为忙碌秒数，`for` 为修复秒数） |
+| `stations` | `id`、`each`（`{name}` 的取值组）、`when`、`steps`、`fails`（`after` 为忙碌秒数，`for` 为修复秒数，`set` 为故障期间的信号值） |
 | `steps` | 以下之一：`set`（信号）、`until`（`signal` 加 `at_least` 或 `below`，以及 `any`、`all`；`blocked_while`）、`move`（姿态）加 `over`（s）、`for`（s）；`as`：`waiting`、`busy`、`blocked` |
 | `poses` | 按姿态名称给出的信号值 |
 | `defaults`、`seed` | 尚无值时写入的信号；随机抽样的种子 |

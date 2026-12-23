@@ -1418,6 +1418,9 @@
               "signal": "press/0/repair"
             },
             "cv": 0.5
+          },
+          "set": {
+            "belt/press": 0
           }
         }
       },

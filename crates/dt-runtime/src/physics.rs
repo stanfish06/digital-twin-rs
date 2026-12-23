@@ -832,8 +832,10 @@ impl Sim {
                 data["repair"] = f.seconds.into();
             }
             let kind = if f.down { "dt.station.down" } else { "dt.station.up" };
-            self.hub.publish(Event::now(SOURCE, self.seq, kind, data));
+            let event = Event::now(SOURCE, self.seq, kind, data);
             self.seq += 1;
+            run_rules(&r.spec.rules, &event, &[], &self.parts, &self.hub, &mut writes);
+            self.hub.publish(event);
         }
         for (b, v) in r.surfaces.evaluate(t, dt as f64, &self.store) {
             r.world.set_surface(BodyId(b as u32), v.into());
@@ -1421,7 +1423,8 @@ fn run_actions(
 
 /// Runs the rules matching `event`: once per body of the event that a rule's `select` picks, with
 /// that body as the template subject, or once about the first body when the rule has no
-/// `select`. Writes go to `writes`.
+/// `select`. An event without bodies runs the rules with no `select` or with `"none"` once. Writes go
+/// to `writes`.
 fn run_rules(
     rules: &[Rule],
     event: &Event,
@@ -1431,6 +1434,13 @@ fn run_rules(
     writes: &mut Vec<WriteSample>,
 ) {
     for rule in rules {
+        // An event about no part, such as a station's.
+        if bodies.is_empty() {
+            if rule.matches(event, None) {
+                run_actions(&rule.actions, None, hub, writes, |_| true);
+            }
+            continue;
+        }
         let subjects: Vec<usize> = if rule.select.is_none() {
             if event.matches(&rule.on) {
                 bodies.iter().copied().take(1).collect()
@@ -2446,7 +2456,13 @@ mod tests {
     fn stations_run_the_line_break_down_and_repeat() {
         const SECONDS: usize = 150;
         let line = || {
-            let (sim, hub) = load("line.json", |p| p.stock = 10);
+            let alarm = serde_json::json!({ "on": "dt.station.down", "select": "none",
+                "do": [{ "set": { "signal": "alarm", "value": 1 } }] });
+            let (sim, hub) = load_with(
+                "line.json",
+                |p| p.stock = 10,
+                |s| s.rules.push(serde_json::from_value(alarm).unwrap()),
+            );
             hub.write(&[
                 sample("robot/2/on".into(), 1.0),
                 sample("press/0/mtbf".into(), 30.0),
@@ -2498,6 +2514,16 @@ mod tests {
         );
         assert!(out.iter().all(|d| d["at"]["family"] == "pallet"));
         assert!(pressed.len() as u64 >= total("press").cycles && pressed.len() >= out.len());
+        // None slipped through the press while it was down.
+        let mut flat = HashSet::new();
+        for (kind, d) in &seen {
+            let id = d["body"]["part_id"].as_u64();
+            match kind.as_str() {
+                "dt.shape.change" if d["reason"] == "yield" => _ = flat.insert(id),
+                "dt.flow.out" => assert!(flat.remove(&id), "a crate left unpressed: {d}"),
+                _ => {}
+            }
+        }
         assert!(out.len() as u64 <= robots.iter().sum());
 
         // The press breaks down, stands for its repair and goes on.
@@ -2512,6 +2538,7 @@ mod tests {
                 [&w[0].1["sim_time"], &w[1].1["sim_time"], &w[0].1["repair"]].map(|v| v.as_f64().unwrap());
             assert!((up - down - repair).abs() < 0.04, "{failures:?}");
         }
+        assert_eq!(hub.value("alarm"), Some(1.0), "rules run on breakdowns");
 
         // The same document and signals give the same run.
         let (mut sim2, _hub2, mut rx2) = line();

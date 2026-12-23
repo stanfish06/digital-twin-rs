@@ -673,7 +673,7 @@ flowchart LR
 | `sources` | `id`, `take` (the pool, dynamic bodies), `by` (gates), `at`, `every` (s), `gap` (m, default 0.05), `when` |
 | `exits` | `id`, `by`, `zone` (`min`, `max` in the part's axes, m), `after` (s in the zone, default 0) |
 | `sensors` | `id`, `by`, `take` (dynamic bodies), `zone`, `signal` (path of the count) |
-| `stations` | `id`, `each` (sets of values for `{name}`), `when`, `steps`, `fails` (`after` busy s, `for` s) |
+| `stations` | `id`, `each` (sets of values for `{name}`), `when`, `steps`, `fails` (`after` busy s, `for` s, `set`: signals while it is down) |
 | `steps` | One of `set` (signals), `until` (`signal` with `at_least` or `below`, `any`, `all`; `blocked_while`), `move` (pose) with `over` (s), `for` (s); `as`: `waiting`, `busy`, `blocked` |
 | `poses` | Signal values by pose name |
 | `defaults`, `seed` | Signals to write if they have no value; the start of random draws |
