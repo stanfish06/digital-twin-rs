@@ -238,13 +238,13 @@ impl Bindings {
             .map(|&(bi, sid)| (self.resolved[bi as usize].id.as_str(), sid))
     }
 
-    /// For each of the document's first `count` bindings, the signals that it reads, once per part
-    /// that it drives. Ids need not be unique, so only the position tells bindings apart.
-    pub(crate) fn signals_by_binding(&self, count: usize) -> Vec<Vec<SignalId>> {
+    /// For each of the document's `count` bindings, the signals that it reads, once per part that it
+    /// drives and `holds` accepts. Ids need not be unique, so only the position tells bindings apart.
+    pub(crate) fn signals_by_binding(&self, count: usize, holds: impl Fn(u32) -> bool) -> Vec<Vec<SignalId>> {
         let mut lists = vec![Vec::new(); count];
         for (signal, pairs) in self.by_signal.iter().enumerate() {
-            for (binding, _) in pairs {
-                if let Some(list) = lists.get_mut(*binding as usize) {
+            for (binding, part) in pairs {
+                if let Some(list) = lists.get_mut(*binding as usize).filter(|_| holds(*part)) {
                     list.push(signal as SignalId);
                 }
             }

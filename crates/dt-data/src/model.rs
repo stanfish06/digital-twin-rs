@@ -1167,9 +1167,9 @@ impl Live {
         transform_box(&model.mesh_bounds(model.part_mesh(part)), &self.poses[part])
     }
 
-    /// For each of the document's first `count` bindings, the latest value for every part that it
-    /// drives; `None` where the signal has none.
-    pub fn binding_values(&self, count: usize) -> Vec<Vec<Option<f64>>> {
+    /// For each of the document's `count` bindings, the latest value for every part that it drives
+    /// and `holds` accepts; `None` where the signal has none.
+    pub fn binding_values(&self, count: usize, holds: impl Fn(u32) -> bool) -> Vec<Vec<Option<f64>>> {
         let value = |id| {
             let known = self.store.get(id).is_some();
             known.then(|| self.store.sample(id).value).filter(|v| !v.is_nan())
@@ -1177,7 +1177,7 @@ impl Live {
         let lists = self
             .bindings
             .as_ref()
-            .map_or_else(|| vec![Vec::new(); count], |b| b.signals_by_binding(count));
+            .map_or_else(|| vec![Vec::new(); count], |b| b.signals_by_binding(count, holds));
         lists.into_iter().map(|l| l.into_iter().map(value).collect()).collect()
     }
 

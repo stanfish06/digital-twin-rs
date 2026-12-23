@@ -296,6 +296,40 @@ make find-check                                                              # s
 
 The skill is in `crates/dt-api/skills/twin-use` and is compiled into the runtime.
 
+### Agents of the twin
+
+`packages/agent` is the SDK for agents that run by themselves next to the runtime (D44). An agent wakes on a condition, looks at its part of the twin, draws in its own layer and reports:
+
+```ts
+import { click, defineAgent, signal, start } from "@digital-twin-rs/agent";
+import { claude } from "@digital-twin-rs/agent/claude";
+
+const agent = defineAgent({
+  name: "line-0-supervisor",
+  scope: "line/0",
+  mode: "guide",
+  wake: [signal("line/motor/*/temp").above(80).for("30s").rearm(70), click()],
+  model: claude(),
+  instructions: "Find out why a motor is hot, mark the cause and report it.",
+});
+const running = await start(agent, {
+  url: "http://127.0.0.1:8320",
+  onReport: ({ text }) => console.log(text),
+});
+await running.ask("Which motors are hot?");
+```
+
+With `run: async ({ twin, wakes }) => "report"` in place of `model` and `instructions`, the agent is plain code. `examples/agent` has both versions of a supervisor for line 0:
+
+```sh
+make agent-demo            # viewer; machine 2 fails after 5 s, then another every 90 s
+make agent-demo CLAUDE=1   # the same with Claude, which costs money on each wake, click and question
+make agent-shots           # the first failure as an image, shots/agent/machine.png
+make agent-check           # scripted check, no model
+```
+
+Click a mark in the viewer, or type a question and Enter in the terminal; the answer appears in the terminal.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.

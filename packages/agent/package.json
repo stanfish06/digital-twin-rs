@@ -1,0 +1,45 @@
+{
+  "name": "@digital-twin-rs/agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agents that live in a digital twin: they wake on signals and events, look around, draw and report",
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./claude": {
+      "types": "./dist/claude.d.ts",
+      "import": "./dist/claude.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "node --test 'test/*.test.ts'"
+  },
+  "dependencies": {
+    "@uwdata/flechette": "^2.9.0",
+    "effect": "^4.2.1",
+    "xstate": "^5.33.5"
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.23.0",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "peerDependencies": {
+    "@anthropic-ai/sdk": "^1.23.0"
+  },
+  "peerDependenciesMeta": {
+    "@anthropic-ai/sdk": {
+      "optional": true
+    }
+  }
+}
