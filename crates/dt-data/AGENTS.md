@@ -11,6 +11,8 @@ Signals in, instance state and UI events out. Read `docs/architecture.md` (Signa
 - `src/motion.rs`: `MotionSpec` (`motions`: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms, parents first), D31. A `pose` step reads seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` (`POSE_FIELDS`) and replaces the transform once all seven have values.
 - `src/sim.rs`: `SimSpec` and its parts (`sim`), `ParamValue` (constant or signal binding).
 - `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
+- `src/layer.rs`: live layers: `Shape` and `Form` with their checks and limits, `LayerChange`, `Layers` (`apply` with limits, `changes` since a `LayersSeen`, `follow` for those changes elsewhere). `src/layer.schema.json` is the schema that agents read; a test keeps both in step.
+- `src/map.rs`: `MapSpec` (`map` nodes): file, stand in the world, first view and `MapPlace`s (nodes or a ground rectangle, color mapping, actions).
 - `src/physics.rs`: `PhysicsSpec` (`physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
 - `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, evaluated per step). Amounts are motion `Drive`s.
 - `src/handling.rs`: `Surfaces` (belt speeds) and `HoldSpec` with `Holds` (grippers), resolved and evaluated like `Forces`.

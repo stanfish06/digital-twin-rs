@@ -1,19 +1,21 @@
-// Checks a scan run of dt-viewer --shots --frames --probe against documents/scan.json: scans
-// loaded, CAD and scan hide each other, scans show the colors of their file, a click names the right
+// Checks a scan run of dt-viewer --shots --frames --probe against its document: scans
+// loaded in time and only as much of them as asked, CAD and scan hide each other, scans show the colors of their file, a click names the right
 // point of the source file and its place in the scene, particles go around the scan, and frame times
 // stay in budget.
 //
 //   deno run --allow-read scripts/check-scan.ts DIR --document FILE --point '[x,y,z]'
-//     [--views room,inside,site] [--frame-p95 33] [--budget 3000000]
+//     [--views room,inside,site] [--frame-p95 33] [--budget 2000000] [--load-ms 3000]
+//     [--most-read 1] [--contested 20] [--reference DIR]
 //
 // DIR/events.jsonl holds the dt.scan.click event that reached the runtime. --point is the clicked
-// point as `scan-convert --point` reads it from the source file.
+// point as `scan-convert --point` reads it from the source file. A browser does not search a large
+// scan for the nearest point in each pixel: --reference is a native run of the same views that did.
 
 import { parseArgs } from "jsr:@std/cli@1/parse-args";
 
 const args = parseArgs(Deno.args, {
-  string: ["views", "point", "document"],
-  default: { views: "room,inside,site", point: "", document: "crates/dt-runtime/documents/scan.json", "frame-p95": 33, budget: 3_000_000 },
+  string: ["views", "point", "document", "reference"],
+  default: { views: "room,inside,site", point: "", document: "crates/dt-runtime/documents/scan.json", "frame-p95": 33, budget: 2_000_000, "load-ms": 3000, "most-read": 1, contested: 20 },
 });
 const dir = String(args._[0] ?? "");
 const views = args.views.split(",").filter(Boolean);
@@ -23,10 +25,34 @@ const slack = (d: number) => 0.05 + 0.01 * d;
 const EDGE_SHARE = 0.05;
 /** Allowed median difference, of 255, between a pixel and the color of the point it names. */
 const COLOR_SLACK = 16;
+/** Bytes that a point takes in a .dtscan file with its share of the coarser levels, about. */
+const POINT_BYTES = 23;
 
 type Stats = { p50: number; p95: number; max: number };
-type ScanState = { id: string; state: string; disks: number; source_points: number; obstacle: boolean };
-type ScanReport = { scans: ScanState[]; drawn_disks: number; drawn_chunks: number; chunks: number };
+type ScanState = {
+  id: string;
+  state: string;
+  disks: number;
+  source_points: number;
+  chunks: number;
+  obstacle: boolean;
+};
+type ScanReport = {
+  scans: ScanState[];
+  drawn_disks: number;
+  drawn_chunks: number;
+  loaded_chunks: number;
+  slots: number;
+  wanted_chunks: number;
+  /** Pixels between neighbouring disks that the view asked for. */
+  spacing_px: number;
+  bytes_read: number;
+  load_ms: { before: number; after: number };
+  /** Frames that lacked a chunk and drew its parent. */
+  coarse_frames: number;
+  /** CPU time per frame to load and choose what is drawn. */
+  choose_ms: Stats;
+};
 type Probe = {
   pixel: [number, number];
   shown: "scan" | "part" | "none";
@@ -42,6 +68,8 @@ type Probe = {
   part_distance: number | null;
   /** Nearest scan point in the pixel, found on the CPU. */
   nearest_point: number | null;
+  /** Whether the run looked for that point. */
+  searched: boolean;
 };
 type Solver = {
   id: string;
@@ -75,6 +103,7 @@ function broken(p: Probe): string | null {
   return near === null && part === null ? null : "nothing shown where there is a surface";
 }
 
+const sum = (v: number[]) => v.reduce((a, b) => a + b, 0);
 const median = (v: number[]) => v.toSorted((a, b) => a - b)[Math.floor(v.length / 2)];
 
 type Entry = {
@@ -96,7 +125,7 @@ for (const view of views) {
   check(png.size > 10_000, `${view}.png is too small (${png.size} bytes)`);
 
   const scan = read<ScanReport>(`${view}-scan.json`);
-  check(scan.scans.length >= 2, `${view}: expected 2 scans, got ${scan.scans.length}`);
+  check(scan.scans.length === entries.length, `${view}: ${scan.scans.length} of ${entries.length} scans`);
   for (const s of scan.scans) {
     check(s.state === "ready", `${view}: scan ${s.id}: ${s.state}`);
     check(s.disks > 0.99 * s.source_points, `${view}: scan ${s.id} kept ${s.disks} of ${s.source_points} points`);
@@ -106,7 +135,23 @@ for (const view of views) {
     `${view}: ${scan.drawn_disks} disks drawn, budget ${args.budget}`,
   );
 
+  check(scan.wanted_chunks === 0, `${view}: ${scan.wanted_chunks} chunks were still missing in the shot`);
+  const wait = Math.max(scan.load_ms.before, scan.load_ms.after);
+  check(wait <= Number(args["load-ms"]), `${view}: the view took ${wait.toFixed(0)} ms to load`);
+  // Chunks that left the GPU and came back count again.
+  const share = scan.bytes_read / (POINT_BYTES * sum(scan.scans.map((s) => s.disks)));
+  check(share <= Number(args["most-read"]), `${view}: ${(share * 100).toFixed(0)}% of the scans read`);
+
   const probe = read<Probe[]>(`${view}-probe.json`);
+  if (probe.some((p) => !p.searched)) {
+    if (!args.reference) throw new Error(`${view}: this run did not search the scans; pass --reference`);
+    const reference: Probe[] = JSON.parse(Deno.readTextFileSync(`${args.reference}/${view}-probe.json`));
+    for (const [i, p] of probe.entries()) {
+      const r = reference[i];
+      if (!r?.searched || `${r.pixel}` !== `${p.pixel}`) throw new Error(`${view}: the reference has other pixels`);
+      p.nearest_point = r.nearest_point;
+    }
+  }
   const bad = probe.map((p) => ({ p, why: broken(p) })).filter((x) => x.why !== null);
   for (const { p, why } of bad) console.log(`  ${view} ${p.pixel}: ${why} ${JSON.stringify(p)}`);
   const involved = probe.filter((p) => p.shown === "scan" || p.nearest_point !== null).length;
@@ -134,7 +179,10 @@ for (const view of views) {
   const t = read<{ frames: number; frame_ms: Stats }>(`${view}-timing.json`);
   check(t.frame_ms.p95 <= Number(args["frame-p95"]), `${view}: frame p95 ${t.frame_ms.p95} ms`);
   console.log(
-    `${view}: ${scan.drawn_disks} disks in ${scan.drawn_chunks} of ${scan.chunks} chunks; ` +
+    `${view}: ${scan.drawn_disks} disks in ${scan.drawn_chunks} of ${sum(scan.scans.map((s) => s.chunks))} chunks, ` +
+      `${scan.loaded_chunks} loaded, ${scan.spacing_px.toFixed(2)} px apart; ` +
+      `loaded in ${wait.toFixed(0)} ms, chosen in ${scan.choose_ms.p95.toFixed(1)} ms, ${(scan.bytes_read / 1e6).toFixed(0)} MB read (${(share * 100).toFixed(0)}%), ` +
+      `${scan.coarse_frames} of ${t.frames} frames lacked a chunk; ` +
       `${bad.length} of ${involved} scan pixels wrong; ` +
       `frame p50 ${t.frame_ms.p50.toFixed(1)}, p95 ${t.frame_ms.p95.toFixed(1)} ms; ` +
       `${sim?.scan_cells} scan cells, clipped ${((m?.clipped_ratio ?? 0) * 100).toFixed(1)}%`,
@@ -147,7 +195,7 @@ if (colorOff.length > 0) {
   check(off <= COLOR_SLACK, `scan colors are off by ${off} of 255 (median of ${colorOff.length} pixels)`);
   console.log(`color: pixels differ from the named points by ${off} of 255 (median of ${colorOff.length})`);
 }
-check(contested >= 20, `only ${contested} probed pixels hold both a part and a scan point`);
+check(contested >= Number(args.contested), `only ${contested} probed pixels hold both a part and a scan point`);
 
 const line = Deno.readTextFileSync(`${dir}/events.jsonl`).split("\n").find((l) => l.includes("dt.scan.click"));
 if (!line) {

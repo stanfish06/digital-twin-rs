@@ -63,9 +63,15 @@ flowchart LR
 | `make hud-check` | `shots/hud-native/closeup.png` 显示直播信息栏（两组仪表对、T+ 时钟、事件时间轴）、发射轨迹图表以及含带状刻度和条形图的飞行器面板；check-hud 输出控件数量、帧时间与绘制时间 |
 | `make hud-check-web` | Chromium 生成同样的结果，位于 `shots/hud-web` |
 
-扫描（D45）与遍历全部扫描点的搜索结果对照检查。`make scan-check`（Chromium 为 `scan-check-web`）首次运行时下载两个公开扫描（77 MB：E57 格式的激光扫描房间和 LAZ 格式的激光雷达体育场，均为 CC BY 4.0），进行转换，提供 `documents/scan.json`，点击房间并将三个视图渲染到 `shots/scan-native`。使用 `--probe 20` 时，查看器在每个视图读取 20 x 20 像素网格，分别包含和不包含扫描，并在 CPU 上找出每个像素中最近的扫描点。`scripts/check-scan.ts` 的通过条件为：在含有扫描的像素中，最多 5% 显示了零件与扫描中较远的一个；房间像素与文件颜色之差的中位数不超过 16（满值 255）；`dt.scan.click` 中的坐标与 `scan-convert --point` 从 E57 文件读取的该点相差不超过 1 mm，其场景位置与根据文档算出的放置位置相差不超过 1 mm；扫描填充了气流网格单元，且位于障碍物内的采样粒子少于 2%；绘制的圆盘不超过 300 万个；帧时间 p95 不超过 33 ms。`make scan-viewer` 以交互方式打开同一场景。
+扫描（D45）与遍历全部扫描点的搜索结果对照检查。`make scan-check`（Chromium 为 `scan-check-web`）首次运行时下载两个公开扫描（77 MB：E57 格式的激光扫描房间和 LAZ 格式的激光雷达体育场，均为 CC BY 4.0），进行转换，提供 `documents/scan.json`，点击房间并将三个视图渲染到 `shots/scan-native`。使用 `--probe 20` 时，查看器在每个视图读取 20 x 20 像素网格，分别包含和不包含扫描，并在 CPU 上找出每个像素中最近的扫描点。`scripts/check-scan.ts` 的通过条件为：在含有扫描的像素中，最多 5% 显示了零件与扫描中较远的一个；房间像素与文件颜色之差的中位数不超过 16（满值 255）；`dt.scan.click` 中的坐标与 `scan-convert --point` 从 E57 文件读取的该点相差不超过 1 mm，其场景位置与根据文档算出的放置位置相差不超过 1 mm；扫描填充了气流网格单元，且位于障碍物内的采样粒子少于 2%；绘制的圆盘不超过 200 万个；帧时间 p95 不超过 33 ms。`make scan-viewer` 以交互方式打开同一场景。
+
+流式加载（D8）以 1 亿个点的扫描检查，`make hall-check` 无需下载即可生成：`scene-scan` 在生成的工厂中于 24 处模拟激光扫描仪，并写出 LAZ 文件。运行将四个视图渲染到 `shots/hall-native`，每个视图之前计时 600 帧；最后一个视图在这些帧中穿过大厅飞行 170 m。通过条件为上述规则（但同时含有零件和扫描点的像素只需 5 个），且任何视图的加载不超过 3 s，读取的文件不超过 60%。`<view>-scan.json` 还统计缺少数据块而绘制其父节点的帧数。`make hall-check-web` 在 Chromium 中通过 HTTP 范围请求执行相同检查；由于页面须读取整个文件，像素与原生运行找到的最近点比较。`--no-wait` 按最后一个计时帧的样子截图。
 
 泼溅（D9）与对全部泼溅的 CPU 渲染结果对照检查。`make splat-check`（Chromium 为 `splat-check-web`）首次运行时下载一个公开的海螺模型（4 MB，CC0），提供 `documents/splat.json`，点击海螺并将四个视图渲染到 `shots/splat-native`：远景、近景、紧贴其侧面，以及被地面截断的第二个海螺。使用 `--probe 24` 时，查看器在关闭 FXAA 的情况下于每个视图读取 24 x 24 像素网格，分别包含和不包含泼溅，并在 CPU 上将全部泼溅混合到这些像素。`scripts/check-splat.ts` 的通过条件为：在含有泼溅的像素中，最多 3% 违反规则，即颜色与 CPU 渲染相差不超过 6（满值 255）；仅当泼溅覆盖超过一半时像素才归其所有；深度误差不超过 2 cm 加 1%；所返回的泼溅的贡献至少为最强者的十分之一。此外，至少 80% 的拾取返回贡献最强的泼溅；每个视图至少 8 个像素含有泼溅；总计至少 20 个像素含有被场景遮挡的泼溅；被点击泼溅的场景位置与根据文档算出的放置位置相差不超过 1 mm；位于障碍物内的采样粒子少于 2%；帧时间 p95 不超过 33 ms。`cargo test -p dt-io` 检查三种文件格式得到相同的泼溅。`make splat-viewer` 以交互方式打开同一场景。
+
+实时图层（D41）与光线追踪结果对照检查。`make layers-check`（Chromium 为 `layers-check-web`）启动带渲染器的运行时和 `scripts/layer-agent.ts`，后者在不使用模型的情况下扮演 AI 智能体：在查看器加入前绘制每种形式的形状各一个，以 30 Hz 移动一个盒子并写入信号，收到点击后标记位置、为被点击的形状重新着色并移除另一个形状。查看器点击柜体并将三个视图渲染到 `shots/layers-native`，其中一个视图含有绕在厂房立柱上的电缆。`scripts/check-layers.ts` 根据 API 描述的形状，对每个视图 30 x 30 像素网格投射光线。通过条件为：含有形状的像素中最多 2% 有误（形状是否正确、距离误差不超过 2 cm 加 1%、颜色相差不超过 14，满值 255），距边缘 3 像素以内的像素不参与判断；每种形式都出现；至少 8 个像素含有被 CAD 遮挡的形状；智能体收到被点击的形状和位置；其黄色标记出现在下一张图像中；盒子发生移动；快照显示这些形状，关闭叠加层的快照则不显示；帧时间 p95 不超过 33 ms。`make layers-viewer` 将该智能体与交互式查看器一同运行。
+
+场地地图（D46）使用内容已知的地图检查。`make map-check`（Chromium 为 `map-check-web`）将生成的工厂写为带纹理地面的 `.glb`，提供 `documents/site.json`，点击地图上的 2 号产线并渲染到 `shots/map-native`；第二次运行在每一帧旋转地图。`scripts/check-map.ts` 的通过条件为：每条产线的地面至少 55% 显示其状态对应的色相；`dt.map.click` 事件指明点击处的产线，且位置与点击处相差不超过 1.5 px；之后主相机朝向该产线，且该产线的动作已运行；无人操作的地图在 120 帧内最多绘制 8 次，旋转的地图至少在 90% 的帧中绘制；帧时间 p95 不超过 33 ms。`make map-viewer` 和 `make site-viewer`（由航拍照片重建的矿场，7 MB，CC BY 4.0）打开可手动操作的地图。
 
 面板外观（D36）有像素检查。`make styles-check-web`（原生为 `styles-check`）用工厂信号提供 `documents/styles.json`，点击一台电机，并将 closeup 和 aisle 渲染到 `shots/styles-web`。`scripts/check-styles.ts` 的通过条件为：两个 Material 表面都是单一不透明颜色，在两个视图中相同，标题对比度不低于 4.5；抖动面板的内边距由完整单元组成，并随其后的场景变化；渐变面板含有渐变；拉丝仪器面板带水平纹理，喷漆面板带纹理，两者标题与面板每种颜色的对比度不低于 4.5；帧时间 p95 不超过 33 ms，UI 绘制时间 p95 不超过 16 ms。悬停、按下和打开动画通过 `make styles-viewer-web` 手动检查。
 
@@ -120,6 +126,7 @@ flowchart LR
 | 回退 | `requestAdapter` 返回 null 或 `requestDevice` 失败时元素使用 WebGL2 绘制；没有 WebGPU 时设置 `backend="webgpu"`，`ready` 以具体原因拒绝 |
 | 切换后端 | 将 `backend` 属性由 WebGL2 改为 WebGPU 再改回，孪生每次重启后点击仍能返回零件 |
 | 运行时 | 运行时页面成功连接，运行时的 line 面板显示信号值，点击事件到达页面（`shots/embed/runtime.png`） |
+| 场地地图 | 在 `/site.html` 上点击面板中的地图会产生 `dt.map.click` 事件并移动相机，拖动会旋转地图而相机不变，且没有持续达到 500 ms 的长任务 |
 
 ## 基准测试
 

@@ -126,6 +126,21 @@ const VIRIDIS: [[u8; 3]; 8] = [
     [253, 231, 37],
 ];
 
+/// Eight evenly spaced colors along a ramp, viridis when it is empty. Colors that do not parse are
+/// skipped.
+pub fn ramp_stops(ramp: &[String]) -> [[u8; 3]; 8] {
+    let given: Vec<[u8; 4]> = ramp.iter().filter_map(|c| parse_color(c)).collect();
+    if given.is_empty() {
+        return VIRIDIS;
+    }
+    std::array::from_fn(|i| {
+        let x = i as f32 / 7.0 * (given.len() - 1) as f32;
+        let (a, f) = (x as usize, x.fract());
+        let b = (a + 1).min(given.len() - 1);
+        std::array::from_fn(|c| (given[a][c] as f32 * (1.0 - f) + given[b][c] as f32 * f).round() as u8)
+    })
+}
+
 impl ScanSpec {
     /// (rotation, translation) that take a point given relative to `origin`, times `scale`, to the
     /// world.
@@ -133,18 +148,9 @@ impl ScanSpec {
         placement(self.at, self.pivot, self.yaw, self.up, self.scale, origin)
     }
 
-    /// Eight evenly spaced ramp colors. Colors that do not parse are skipped.
+    /// Eight evenly spaced ramp colors.
     pub fn stops(&self) -> [[u8; 3]; 8] {
-        let given: Vec<[u8; 4]> = self.ramp.iter().filter_map(|c| parse_color(c)).collect();
-        if given.is_empty() {
-            return VIRIDIS;
-        }
-        std::array::from_fn(|i| {
-            let x = i as f32 / 7.0 * (given.len() - 1) as f32;
-            let (a, f) = (x as usize, x.fract());
-            let b = (a + 1).min(given.len() - 1);
-            std::array::from_fn(|c| (given[a][c] as f32 * (1.0 - f) + given[b][c] as f32 * f).round() as u8)
-        })
+        ramp_stops(&self.ramp)
     }
 
     pub fn solid_color(&self) -> [u8; 3] {

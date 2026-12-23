@@ -211,6 +211,7 @@ make particles-check      # 四个视角的计时帧，输出到 shots/particles
 
 ```sh
 make scan-viewer                          # 运行 runtime 和原生查看器，显示两个扫描
+make hall-viewer                          # 工厂旁以 1 亿个点扫描的厅
 make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转为源文件旁的 .dtscan
 ```
 
@@ -225,7 +226,9 @@ make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转�
 }]
 ```
 
-`pivot` 是落在 `at` 处的源坐标点；带地理坐标的扫描需要在其中部附近指定一个。`color` 可为 `rgb`、`intensity`、`height`、`class` 或 `solid`。原生查看器直接读取源格式；浏览器需要 `target/web/scans/` 下的 `.dtscan` 文件。
+`pivot` 是落在 `at` 处的源坐标点；带地理坐标的扫描需要在其中部附近指定一个。`color` 可为 `rgb`、`intensity`、`height`、`class` 或 `solid`。原生查看器直接读取源格式，并抽稀至 2,000 万个点；浏览器需要 `target/web/scans/` 下的 `.dtscan` 文件。
+
+`.dtscan` 文件可以大于内存：查看器只读取相机所需的部分（D8）。它每点占 23 字节；转换超过 1,200 万个点的点云时，运行期间每点还需 25 字节磁盘空间。托管该文件的 Web 服务器必须支持 HTTP 范围请求；`python3 -m http.server` 不支持。`make hall-viewer` 首先在生成的工厂中模拟激光扫描仪并转换其点云：耗时 2 分钟，在 `assets/scans/hall` 中占 2.5 GB；使用 `HALL_POINTS=10000000` 可减小。
 
 ## 训练得到的泼溅
 
@@ -241,6 +244,38 @@ make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转�
 ```
 
 支持的格式为训练程序写出的 `.ply`、`.spz`，以及带 `KHR_gaussian_splatting` 的 `.glb`（不支持压缩扩展）。SPZ 和 glTF 使用 `"up": "y"`；训练程序写出的 PLY 文件大多需要 `"-y"` 才能直立。`scale` 为文件中每单位对应的米数，仅凭照片无法得到。
+
+## 实时图层
+
+程序（例如 AI 智能体）向运行时发送形状，即可在运行中的孪生里绘图（D41）。`make layers-viewer` 展示一个脚本智能体：点击形状后它会作出回应。在它或 `make runtime` 运行时，可发送自己的形状：
+
+```sh
+curl -X PUT http://127.0.0.1:8320/v1/layers/plan -H 'content-type: application/json' -d '{ "shapes": [
+  { "id": "zone", "form": { "box": { "size": [2, 2, 1.5] } }, "at": [102.5, 71, 0.8], "color": "#FF453A", "opacity": 0.2 },
+  { "id": "route", "form": { "tube": { "points": [[0, 0, 0], [2, 1, 0], [4, 0, 0]], "radius": 0.05, "smooth": true, "arrow": true } },
+    "at": [100, 71, 0.3], "color": "#0072BD" }
+] }'
+curl http://127.0.0.1:8320/v1/layers:schema        # 全部形式和字段，可用作智能体的工具定义
+curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
+```
+
+使用 `PATCH` 和 `{ "set": [...], "remove": ["zone"] }` 修改单个形状。对于运动，通过 `/v1/stream` 发送 `{ "type": "layer", "change": { "layer": "plan", "set": [...] } }`，`dt.layer.click` 事件也从该连接到达。颜色可跟随信号：`"values": { "of": [{ "signal": "line/temp" }], "range": [20, 90] }`。
+
+## 场地地图
+
+面板中的 `map` 节点显示整个场地的 `.glb` 网格（D46）。`make map-viewer` 打开生成工厂的地图，`make site-viewer` 打开由照片重建的场地（"Site minier d'Arenberg"，作者 nicolas-lissarrague，Zenodo 10235021，CC BY 4.0）。拖动旋转地图，右键拖动移动地图，滚轮缩放，点击使主相机飞到该处。
+
+```json
+{ "map": "map/factory.glb", "width": 480, "height": 330, "from": { "yaw": -115, "pitch": 42 },
+  "places": [
+    { "name": "Line 0", "nodes": "Line 0", "signal": "line/0/state",
+      "colors": { "thresholds": [[0.5, "#9A9EA3"], [1.5, "#77AC30"]], "else": "#FF453A" },
+      "do": [{ "open": "line" }] },
+    { "name": "Gate", "area": { "at": [12, 40], "size": [8, 5], "yaw": 0 } }
+  ] }
+```
+
+`nodes` 为文件中节点的名称；`area` 为地面上的矩形，单位为世界坐标中的米，用于没有单独建筑节点的文件。未给出 `at`、`pivot`、`yaw` 和 `scale` 时，文件使用世界坐标；`"fly": false` 使主相机保持不动。文件与扫描位于同一文件夹：原生为 `--scans`，浏览器查看器为 `target/web/scans/`，`<digital-twin>` 则使用 `assets` 属性。不支持 Draco 和 meshopt 压缩以及 KTX2 图像。
 
 ## Web 嵌入
 
@@ -261,10 +296,13 @@ make docs          # agentdoc：结构、语言镜像、声明、源码指针、
 make live-check    # 运行时、信号、原生查看器：点击、面板、叠加层（浏览器版 live-check-web）
 make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
 make scan-check    # 工厂中的扫描：遮挡、拾取点、粒子与预算（浏览器版 scan-check-web）
+make hall-check    # 1 亿个点的扫描：同上，另查加载时间与读取的文件比例（浏览器版 hall-check-web）
 make splat-check   # 训练得到的泼溅：像素与 CPU 渲染对照、拾取、粒子与预算（浏览器版 splat-check-web）
+make layers-check  # 脚本智能体发送的形状：像素与光线追踪对照、点击与回应、快照（浏览器版 layers-check-web）
+make map-check     # 面板中的场地地图：信号颜色、点击与飞行、重绘次数与预算（浏览器版 map-check-web）
 make styles-check  # 面板外观：颜色、对比度、抖动单元与预算（浏览器版 styles-check-web）
 make styles-page   # 重新渲染 docs/design-panel-styles.html 的面板图像
 make embed-test    # 元素和 React 组件在 Chromium 中的 Playwright 测试
 ```
 
-检查生成的截图和 UI 树保存在 `shots/`。浏览器检查在 Linux 上需要 Chromium/Vulkan，在 macOS 上需要 Google Chrome；`make embed-test` 需要 Linux。
+检查生成的截图和 UI 树保存在 `shots/`。浏览器检查在 Linux 上需要 Chromium/Vulkan，在 macOS 上需要 Google Chrome。
