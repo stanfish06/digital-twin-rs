@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh.md)
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D34 and D38 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, embedding, model walks and snapshots. The converter and CAD/point/splat loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
+Records D1 to D38 and D45 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, embedding, model walks and snapshots. The converter, CAD and splat loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
 
 ## Scope
 
@@ -76,21 +76,21 @@ flowchart LR
 
 ## Workspace
 
-One Cargo workspace holds every Rust crate. The table and dependency diagram below describe the intended split; `dt-core`, `dt-io`, `dt-adapters` and `dt-app` are planned.
+One Cargo workspace holds every Rust crate. The table and dependency diagram below describe the intended split; `dt-core`, `dt-adapters` and `dt-app` are planned, and `dt-io` holds the point cloud readers so far.
 
 | Crate | Responsibility | Builds for wasm32 |
 |---|---|---|
 | `dt-core` | Scene model, identifiers, f64 transforms, scene-file types, capability tiers | yes |
 | `dt-renderer` | wgpu renderer for meshes, points, splats, fields and labels; picking and outlines | yes |
 | `dt-ui` | Retained UI tree, layout, text shaping, glyph atlas, widgets, charts, 2D painter | yes |
-| `dt-io` | Pack reader and builder, glTF loader, COPC streaming, splat and field readers, file and HTTP-range fetch | reader yes, builder native |
+| `dt-io` | Point cloud readers, disk fit and packed scans (D45). Planned: pack reader and builder, glTF loader, COPC streaming, splat and field readers, file and HTTP-range fetch | reader yes, builder native |
 | `dt-data` | Signal catalog and store, derived signals, bindings, event bus | yes |
 | `dt-sim` | Fields, solver scheduler, compute solvers, rigid bodies | yes |
 | `dt-api` | Wire types, API client, API server behind the `server` feature | client yes, server no |
 | `dt-adapters` | MQTT and Sparkplug B, OPC UA, Modbus | no |
 | `dt-app` | App builder, frame loop, window and input integration | yes |
 
-In the current workspace, `dt-scenegen` generates factory scenes and carries their instance and group metadata. `dt-viewer` integrates `dt-data`, `dt-renderer`, `dt-ui`, `dt-sim` and the API client in the shared `Stage` used in native and browser views. `dt-runtime` also uses its scene preparation and renderer for snapshots.
+In the current workspace, `dt-scenegen` generates factory scenes and carries their instance and group metadata. `dt-viewer` integrates `dt-data`, `dt-io`, `dt-renderer`, `dt-ui`, `dt-sim` and the API client in the shared `Stage` used in native and browser views. `dt-runtime` also uses its scene preparation and renderer for snapshots.
 
 ```mermaid
 flowchart BT
@@ -223,9 +223,9 @@ flowchart LR
   VIS --> HIZ["Hi-Z pyramid for the next cull"]
   CULL --> SHD["Shadow cascades: cull and depth per cascade"]
   SHD --> SHADE
-  VIS --> PTS["Point clouds write ID and depth"]
-  PTS --> SHADE["Shade opaque, edge lines, ambient occlusion"]
-  SHADE --> PAN["World-space panels"]
+  VIS --> SHADE["Shade opaque, edge lines, ambient occlusion"]
+  SHADE --> PTS["Scans: ID and depth, then color"]
+  PTS --> PAN["World-space panels"]
   PAN --> FLD["Fields: water surface, particles, slices, volumes"]
   FLD --> OIT["Ghosted parts and section caps"]
   OIT --> TONE["Tone map"]
@@ -296,9 +296,11 @@ GPU memory is a set of fixed pools with least-recently-used eviction. Uploads st
 
 ## Point clouds and splats
 
-- **Points.** The runtime streams COPC: octree nodes are fetched by byte range, decoded on worker threads, and selected each frame by projected point spacing until a point budget is spent. Nodes draw as instanced quads that write ID and depth, followed by eye-dome lighting. A compute rasterizer is a `Native` fast path.
-- **Splats.** Readers accept PLY, SPZ and glTF `KHR_gaussian_splatting` and repack into one chunked GPU layout. A compute pass projects, culls and clips splats, a GPU radix sort orders them, and instanced quads blend back to front with depth test against opaque depth and no depth write. Splat color is display-referred, so splats blend in their own target and composite after tone mapping. Ordering between splats and ghosted parts is approximate.
-- **Picking.** Points resolve to a point index and the f64 source coordinate. Splats use a separate pass, run on demand, that writes splat ID and depth above an alpha threshold.
+- **Points (D45).** `dt-io` reads LAS, LAZ, E57 and PLY and fits each point with an oriented Gaussian disk. `scan-convert` writes the result as a packed `.dtscan` file, the only form the browser loads; the native viewer also converts when it loads. `Renderer::set_scans` takes the disks and their placements. Each frame the CPU culls chunks and picks how many disks of each to draw; one pass writes depth and disk id, one adds weighted colors near that depth, and one writes their mean into HDR.
+- **Scans in the viewer.** `ScanManager` follows the document's `scans`: it loads the files in the background, writes `scan/<id>/loaded` and `scan/<id>/points`, and gives `SimManager` the grid cells that scans fill.
+- **Streaming (D8, planned).** The runtime streams COPC: octree nodes are fetched by byte range, decoded on worker threads, and selected each frame by projected point spacing until a point budget is spent. A compute rasterizer is a `Native` fast path.
+- **Splats (D9, planned).** Readers accept PLY, SPZ and glTF `KHR_gaussian_splatting` and repack into one chunked GPU layout. A compute pass projects, culls and clips splats, a GPU radix sort orders them, and instanced quads blend back to front with depth test against opaque depth and no depth write. Splat color is display-referred, so splats blend in their own target and composite after tone mapping. Ordering between splats and ghosted parts is approximate.
+- **Picking.** Points resolve to the point's index in the source file and its f64 source coordinate. Splats use a separate pass, run on demand, that writes splat ID and depth above an alpha threshold.
 
 ## UI
 
@@ -452,6 +454,7 @@ flowchart LR
 | Event | Data |
 | --- | --- |
 | `dt.part.click` | `part_id` (null on empty space), `instance`, `position`, `pixel` |
+| `dt.scan.click` | `scan`, `source`, `point` (index in the source file), `source_position`, `position`, `normal`, and `rgb`, `intensity`, `class` where the scan has them |
 | `dt.part.hover` | `part_id`; sent when the hovered part changes |
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
 | `dt.ui.button` | `panel`, `node` (index path in the panel body), `label`, `part_id`, `instance` |

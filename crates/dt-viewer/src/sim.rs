@@ -5,6 +5,7 @@
 //! `Renderer::encode`, binds their GPU particle buffers to `Renderer::set_particle_clouds`, and
 //! writes async probe readbacks back into `Twin`'s local store.
 
+use crate::scan::ScanManager;
 use crate::twin::Twin;
 use dt_data::{ParticleColorBySpec, SimProvenance, SimSpec};
 use dt_renderer::{ParticleCloud, ParticleColorBy, RenderScene, Renderer};
@@ -19,6 +20,8 @@ use std::time::Duration;
 struct SimEntry {
     spec: SimSpec,
     solver: ParticleSolver,
+    /// Grid cells that scans fill.
+    scan_cells: usize,
     scheduler: Scheduler,
     warmed: bool,
 }
@@ -27,6 +30,8 @@ struct SimEntry {
 pub struct SimManager {
     obstacles: Vec<ObstacleBox>,
     specs: Vec<SimSpec>,
+    /// `ScanManager::revision` the solvers were built with.
+    scans: u64,
     entries: Vec<SimEntry>,
     had_clouds: bool,
     /// Time per frame for warming up solvers that run on the CPU, so opening a document does not
@@ -47,6 +52,7 @@ impl SimManager {
         Self {
             obstacles,
             specs: Vec::new(),
+            scans: 0,
             entries: Vec::new(),
             had_clouds: false,
             warm_budget: Duration::from_millis(8),
@@ -62,13 +68,16 @@ impl SimManager {
         self.entries.iter().any(|e| !e.scheduler.paused)
     }
 
-    /// Rebuilds solvers whenever `Document.sim` changes; no-op when specs match.
-    pub fn sync(&mut self, device: &wgpu::Device, twin: &mut Twin) {
+    /// Rebuilds solvers whenever `Document.sim` or the scans that block particles change; no-op
+    /// otherwise. Waits for scans that still load, so that solvers start once.
+    pub fn sync(&mut self, device: &wgpu::Device, twin: &mut Twin, scans: &ScanManager) {
         let specs = &twin.world.document.sim;
-        if self.specs == *specs {
+        if (self.specs == *specs && self.scans == scans.revision()) || (!specs.is_empty() && scans.obstacles_loading())
+        {
             return;
         }
         self.specs = specs.clone();
+        self.scans = scans.revision();
         self.entries.clear();
 
         let now = unix_now_ns();
@@ -95,7 +104,13 @@ impl SimManager {
                     })
                     .collect(),
             };
-            let solver = ParticleSolver::new(device, cfg, &self.obstacles);
+            let mut obstacles = scans.obstacles(cfg.domain_min, cfg.domain_max, cfg.grid);
+            let scan_cells = obstacles.len();
+            if scan_cells > 0 {
+                log::info!("sim '{}': scans fill {scan_cells} grid cells", spec.id);
+            }
+            obstacles.extend_from_slice(&self.obstacles);
+            let solver = ParticleSolver::new(device, cfg, &obstacles);
             let mut scheduler = Scheduler::new(spec.dt, spec.max_substeps);
             if let Some(p) = &spec.paused {
                 scheduler.paused = p.eval(&twin.world.catalog, &twin.world.store) >= 0.5;
@@ -128,6 +143,7 @@ impl SimManager {
             self.entries.push(SimEntry {
                 spec: spec.clone(),
                 solver,
+                scan_cells,
                 scheduler,
                 warmed: false,
             });
@@ -360,6 +376,7 @@ impl SimManager {
                 "particle_count": stats.particle_count,
                 "grid": stats.grid,
                 "solid_voxels": stats.solid_voxels,
+                "scan_cells": entry.scan_cells,
                 "total_voxels": total_voxels,
                 "steps_run": stats.steps_run,
                 "sim_time": stats.sim_time,
@@ -558,7 +575,7 @@ fn extract_obstacles(scene: &RenderScene) -> Vec<ObstacleBox> {
     boxes
 }
 
-fn unix_now_ns() -> i64 {
+pub(crate) fn unix_now_ns() -> i64 {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i64)

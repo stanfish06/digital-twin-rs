@@ -98,11 +98,13 @@ CHECK_HUD := $(RUN) deno run --allow-read scripts/check-hud.ts
 CHECK_SCIFI := $(RUN) deno run --allow-read scripts/check-scifi.ts
 CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
 CHECK_STYLES := $(RUN) deno run --allow-read scripts/check-styles.ts
+CHECK_SCAN := $(RUN) deno run --allow-read scripts/check-scan.ts
 COMPARE_SHOTS := $(RUN) deno run --allow-read scripts/compare-shots.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
 PARTICLES := crates/dt-runtime/documents/particles.json
 STYLES := crates/dt-runtime/documents/styles.json
+SCAN := crates/dt-runtime/documents/scan.json
 STYLES_WIDGETS := crates/dt-runtime/documents/styles-widgets.json
 # The live checks: the closeup with a click, then the aisle with the AGVs; timed frames fill charts.
 LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 60 --connect $(STREAM) --pick $(PICK)
@@ -139,10 +141,20 @@ PARTICLES_VIEWS ?= closeup,aisle,mezzanine,overview
 PARTICLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views $(PARTICLES_VIEWS) --frames 90 --connect $(STREAM)
 # The panel style presets (D36): one panel in every look, and a click on a motor.
 STYLES_GEN = --mode factory --hz 30 --seconds 60
-# Test scans: a room (E57) and a site model (LAZ).
+# Two scans in the factory: a room (E57) on the free floor and a site model (LAZ) beside it.
+SCAN_VIEWS ?= room,inside,site
+SCAN_CAMERAS = --camera room:93.5,59,3.4,102.5,69,0.9 --camera inside:97.2,65.8,1.7,104,70,1.0 --camera site:113,76,6,120,69,0.5
+SCAN_PICK ?= 735,512
+SCAN_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(SCAN_CAMERAS) --views $(SCAN_VIEWS) --frames 90 --probe 20 --connect $(STREAM) --pick $(SCAN_PICK)
 SCAN_ROOM := assets/scans/tls-smf/stage2_no_wall
 SCAN_SITE := assets/scans/pdal/stadium-utm
 SCAN_CONVERT = $(CARGO) run -q --release -p dt-io --features convert --bin scan-convert --
+# Reads the clicked point of events.jsonl in shots/$(1) from the source file and checks the run.
+define scan_verdict
+	p=$$(sed -n 's/.*"point":\([0-9]*\).*/\1/p' shots/$(1)/events.jsonl | head -1); \
+	at=$$($(SCAN_CONVERT) $(SCAN_ROOM).e57 --point $$p); \
+	$(CHECK_SCAN) shots/$(1) --document $(SCAN) --views $(SCAN_VIEWS) --point "$$at"
+endef
 STYLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 120 --connect $(STREAM) --pick $(PICK)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
@@ -426,6 +438,41 @@ scan-convert: ## Fit a point cloud with disks for the browser: SRC=file.e57|.las
 scan-ready: scan-assets
 	$(SCAN_CONVERT) $(SCAN_ROOM).e57
 	$(SCAN_CONVERT) $(SCAN_SITE).laz
+
+.PHONY: scan-check
+scan-check: scan-ready ## Scans in the factory: runtime with documents/scan.json, native shots with a click; passes when CAD and scan hide each other, the click names the right source point, particles avoid the scan and frames stay in budget (shots/scan-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/scan-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCAN) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.scan.click --count 1 --seconds 120 > shots/scan-native/events.jsonl & ev=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(SCAN_ARGS) --shots shots/scan-native $(ARGS); \
+	wait $$ev; \
+	$(call scan_verdict,scan-native)
+
+.PHONY: scan-check-web
+scan-check-web: scan-ready web-viewer ## scan-check with the viewer in Chromium (shots/scan-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/scan-web $(WEB)/scans/tls-smf $(WEB)/scans/pdal
+	@ln -f $(SCAN_ROOM).dtscan $(WEB)/scans/tls-smf/ && ln -f $(SCAN_SITE).dtscan $(WEB)/scans/pdal/
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCAN) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.scan.click --count 1 --seconds 240 > shots/scan-web/events.jsonl & ev=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(SCAN_ARGS) --shots scan-web $(ARGS)"; \
+	wait $$ev; \
+	$(call scan_verdict,scan-web)
+
+.PHONY: scan-viewer
+scan-viewer: scan-ready ## Interactive viewer with the two scans: starts runtime and native viewer (click a scan point, hide the room with the panel button)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCAN) & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(SCAN_CAMERAS) --view room --connect $(STREAM) $(ARGS)
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000

@@ -12,6 +12,7 @@ bytemuck.workspace = true
 clap.workspace = true
 dt-api.workspace = true
 dt-data.workspace = true
+dt-io.workspace = true
 dt-ui.workspace = true
 dt-renderer.workspace = true
 dt-scenegen.workspace = true
@@ -26,6 +27,8 @@ wgpu.workspace = true
 winit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Reads LAS, LAZ, E57 and PLY; the browser build loads packed files only.
+dt-io = { workspace = true, features = ["convert"] }
 env_logger.workspace = true
 pollster.workspace = true
 

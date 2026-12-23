@@ -205,6 +205,28 @@ make particles-viewer     # runtime, signal-gen --mode particles and the native 
 make particles-check      # four views with timed frames to shots/particles-native
 ```
 
+## Point clouds
+
+`documents/scan.json` places a laser-scanned room and a lidar stadium in the factory (D45). `make scan-viewer` downloads and converts them on the first run (77 MB).
+
+```sh
+make scan-viewer                          # runtime and native viewer with the two scans
+make scan-convert SRC=path/to/cloud.e57   # .e57, .las, .laz or .ply to .dtscan, beside the source
+```
+
+To show your own scan, put the file under `assets/scans/` (or pass the viewer `--scans DIR`) and name it in a document:
+
+```json
+"scans": [{
+  "id": "hall", "source": "hall/ground-floor.dtscan",
+  "at": [102.0, 68.5, 0.0], "pivot": [1.8, 0.25, -1.0], "yaw": 90.0,
+  "color": "rgb", "obstacle": true,
+  "visible": { "signal": "local/scan/hidden", "scale": -1.0, "offset": 1.0 }
+}]
+```
+
+`pivot` is the source point that lands on `at`; a georeferenced scan needs one near its middle. `color` is `rgb`, `intensity`, `height`, `class` or `solid`. The native viewer reads the source formats directly; the browser needs the `.dtscan` file under `target/web/scans/`.
+
 ## Web embedding
 
 `packages/web` is the `<digital-twin>` element and `packages/react` the React component; `docs/architecture.md` (Web embedding) lists their API.
@@ -224,6 +246,7 @@ make check         # rustfmt, clippy, oxfmt, oxlint, unit tests; run before each
 make docs          # agentdoc: structure, mirrors, claims, code pointers, route budgets
 make live-check    # runtime, signals, native viewer: click, panels, overlays (live-check-web in Chromium)
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
+make scan-check    # scans in the factory: occlusion, picked point, particles, budgets (scan-check-web in Chromium)
 make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
 make styles-page   # render the panel images of docs/design-panel-styles.html again
 make embed-test    # Playwright tests of the element and React component in Chromium

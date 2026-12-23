@@ -25,6 +25,44 @@ impl ObstacleBox {
     }
 }
 
+/// Boxes over the cells of a `dims` grid on `[domain_min, domain_max]` that hold at least
+/// `min_points` of `points`: scanned surfaces as obstacles for an `ObstacleSdf` with that domain and
+/// grid. A scan has no inside, so walls come out one cell thick.
+pub fn occupied_cells(
+    domain_min: Vec3,
+    domain_max: Vec3,
+    dims: [u32; 3],
+    points: impl Iterator<Item = Vec3>,
+    min_points: u32,
+) -> Vec<ObstacleBox> {
+    let dims = dims.map(|d| d.max(2));
+    let cell = (domain_max - domain_min).max(Vec3::splat(1e-3)) / Vec3::from(dims.map(|d| d as f32));
+    let mut counts = vec![0u32; dims.iter().map(|d| *d as usize).product()];
+    let size = glam::UVec3::from(dims);
+    for p in points {
+        let q = (p - domain_min) / cell;
+        // Also false for NaN.
+        if !(q.cmpge(Vec3::ZERO).all() && q.cmplt(size.as_vec3()).all()) {
+            continue;
+        }
+        let i = q.as_uvec3();
+        counts[((i.z * dims[1] + i.y) * dims[0] + i.x) as usize] += 1;
+    }
+    // Slightly smaller than the cell, so that rounding cannot reach into the next one.
+    let inset = cell * 1e-3;
+    counts
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n >= min_points.max(1))
+        .map(|(i, _)| {
+            let i = i as u32;
+            let at = glam::UVec3::new(i % dims[0], i / dims[0] % dims[1], i / dims[0] / dims[1]).as_vec3();
+            let lo = domain_min + at * cell;
+            ObstacleBox::new(lo + inset, lo + cell - inset)
+        })
+        .collect()
+}
+
 /// 3D signed-distance field `(nx, ny, nz, signed_dist_m)` over `[domain_min, domain_max]`.
 /// Positive outside obstacles, negative inside.
 #[derive(Clone, Debug)]
@@ -294,6 +332,27 @@ fn edt_3d(grid: &mut [f32], nx: usize, ny: usize, nz: usize, cell: Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanned_wall_blocks_and_strays_do_not() {
+        let (lo, hi, dims) = (Vec3::ZERO, Vec3::splat(10.0), [20, 20, 20]);
+        // A wall at x = 5.2, sampled every 5 cm, one stray point and points outside the domain.
+        let wall = (0..200).flat_map(|i| (0..200).map(move |j| Vec3::new(5.2, i as f32 * 0.05, j as f32 * 0.05)));
+        let points = wall.chain([
+            Vec3::new(2.2, 5.0, 5.0),
+            Vec3::splat(-0.1),
+            Vec3::splat(10.0),
+            Vec3::splat(f32::NAN),
+        ]);
+        let boxes = occupied_cells(lo, hi, dims, points, 5);
+        assert_eq!(boxes.len(), 400);
+        let sdf = ObstacleSdf::bake(lo, hi, dims, &boxes);
+        // One cell thick: no box reaches into its neighbours.
+        assert_eq!(sdf.solid_voxels, 400);
+        assert!(sdf.sample(Vec3::new(5.25, 5.0, 5.0)).1 < 0.0);
+        let (n, d) = sdf.sample(Vec3::new(2.25, 5.0, 5.0));
+        assert!(d > 2.0 && n.x < -0.95, "{d} {n}");
+    }
 
     #[test]
     fn obstacle_sdf_exact_distances_and_normals() {

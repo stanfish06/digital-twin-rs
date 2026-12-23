@@ -19,6 +19,7 @@ mod force;
 mod model;
 mod motion;
 mod physics;
+mod scan;
 mod signal;
 mod sim;
 mod state;
@@ -36,6 +37,7 @@ pub use physics::{
     Body as PhysicsBody, BodyKind, BodySpec, CONTACTS_SIGNAL, FORCE_SIGNAL, IgnoreSpec, KindSpec, MAX_IGNORE,
     POSE_SIGNAL, PhysicsSpec, Resolved as PhysicsBodies,
 };
+pub use scan::{ScanColorSpec, ScanSpec, UpAxis};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use sim::{
     EmitterSpec, ParamValue, ParticleColorBySpec, ParticleStyleSpec, ProbeSpec, SimParamsSpec, SimProvenance,

@@ -63,6 +63,8 @@ flowchart LR
 | `make hud-check` | `shots/hud-native/closeup.png` 显示直播信息栏（两组仪表对、T+ 时钟、事件时间轴）、发射轨迹图表以及含带状刻度和条形图的飞行器面板；check-hud 输出控件数量、帧时间与绘制时间 |
 | `make hud-check-web` | Chromium 生成同样的结果，位于 `shots/hud-web` |
 
+扫描（D45）与遍历全部扫描点的搜索结果对照检查。`make scan-check`（Chromium 为 `scan-check-web`）首次运行时下载两个公开扫描（77 MB：E57 格式的激光扫描房间和 LAZ 格式的激光雷达体育场，均为 CC BY 4.0），进行转换，提供 `documents/scan.json`，点击房间并将三个视图渲染到 `shots/scan-native`。使用 `--probe 20` 时，查看器在每个视图读取 20 x 20 像素网格，分别包含和不包含扫描，并在 CPU 上找出每个像素中最近的扫描点。`scripts/check-scan.ts` 的通过条件为：在含有扫描的像素中，最多 5% 显示了零件与扫描中较远的一个；房间像素与文件颜色之差的中位数不超过 16（满值 255）；`dt.scan.click` 中的坐标与 `scan-convert --point` 从 E57 文件读取的该点相差不超过 1 mm，其场景位置与根据文档算出的放置位置相差不超过 1 mm；扫描填充了气流网格单元，且位于障碍物内的采样粒子少于 2%；绘制的圆盘不超过 300 万个；帧时间 p95 不超过 33 ms。`make scan-viewer` 以交互方式打开同一场景。
+
 面板外观（D36）有像素检查。`make styles-check-web`（原生为 `styles-check`）用工厂信号提供 `documents/styles.json`，点击一台电机，并将 closeup 和 aisle 渲染到 `shots/styles-web`。`scripts/check-styles.ts` 的通过条件为：两个 Material 表面都是单一不透明颜色，在两个视图中相同，标题对比度不低于 4.5；抖动面板的内边距由完整单元组成，并随其后的场景变化；渐变面板含有渐变；拉丝仪器面板带水平纹理，喷漆面板带纹理，两者标题与面板每种颜色的对比度不低于 4.5；帧时间 p95 不超过 33 ms，UI 绘制时间 p95 不超过 16 ms。悬停、按下和打开动画通过 `make styles-viewer-web` 手动检查。
 
 运动（D31）具有独立的脚本检查。`make motion-check`（Chromium 中为 motion-check-web）提供含运动定义的 `factory.json`，以 30 Hz 运行 signal-gen（机器人关节、门状态、传送带速度），间隔约一秒渲染 aisle 和 closeup 视图。`dt-viewer --shots` 写入 `<shot>-motion.json`，包含每个运动部件的静止和当前变换以及运动读取的信号值。`scripts/check-motion.ts` 的通过条件为各随动部件保持相对于父级的静止偏移，至少 90% 的机器人关节、底座和门与对应信号的角度误差不超过 10 度，且至少 90% 的滚轮和机器人连杆在两次截图之间发生移动。
