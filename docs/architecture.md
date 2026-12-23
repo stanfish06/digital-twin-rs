@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh.md)
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D38 and D45 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
+Records D1 to D38, D41, D45 and D46 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
 
 ## Scope
 
@@ -33,7 +33,7 @@ Records D1 to D38 and D45 in `design.md` give the reason for each choice. `resea
 - 10k to 1M signals at 1 Hz to 1 kHz.
 - "Simple physics" means signal-driven fields for visualization and what-if exploration, not certified analysis.
 
-**Out of the first version.** Geospatial reference systems and terrain, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
+**Out of the first version.** Geospatial reference systems and terrain beyond the map of one site (D46), a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
 
 ## Processes
 
@@ -51,14 +51,14 @@ The target processes share one set of library crates. Today `dt-viewer` owns the
 
 | Executable | Target | Role |
 |---|---|---|
-| `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
+| `dt-convert` | native CLI | Converts source assets into packs and packed scans. It is the only process that links a CAD kernel. |
 | `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model, rigid-body contacts and offscreen rendering. Protocol adapters are planned. |
 | `dt-web` | wasm32 + WebGPU or WebGL2 | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
 flowchart LR
   SRC["CAD files, scans, splat files"] --> CONV["dt-convert"]
-  CONV --> STORE[("Packs, COPC, splats")]
+  CONV --> STORE[("Packs, scans, splats")]
   PLC["PLCs, brokers"] --> AD
   subgraph RT["dt-runtime, native"]
     AD["Adapters"] --> SIG["Signal store"]
@@ -83,7 +83,7 @@ One Cargo workspace holds every Rust crate. The table and dependency diagram bel
 | `dt-core` | Scene model, identifiers, f64 transforms, scene-file types, capability tiers | yes |
 | `dt-renderer` | wgpu renderer for meshes, points, splats, fields and labels; picking and outlines | yes |
 | `dt-ui` | Retained UI tree, layout, text shaping, glyph atlas, widgets, charts, 2D painter | yes |
-| `dt-io` | Point cloud readers, disk fit and packed scans (D45), splat readers (D9). Planned: pack reader and builder, glTF loader, COPC streaming, field readers, file and HTTP-range fetch | reader yes, builder native |
+| `dt-io` | Point cloud readers, disk fit and packed scans (D8, D45), splat readers (D9), glTF meshes for site maps (D46). Planned: pack reader and builder, glTF loader, field readers, file and HTTP-range fetch | reader yes, builder native |
 | `dt-data` | Signal catalog and store, derived signals, bindings, event bus | yes |
 | `dt-sim` | Fields, solver scheduler, compute solvers, rigid bodies | yes |
 | `dt-api` | Wire types, API client, API server behind the `server` feature | client yes, server no |
@@ -251,7 +251,7 @@ flowchart LR
 
 ## Assets
 
-`dt-convert` turns every source format into one intermediate and then into a pack. The runtime loads packs, COPC files, splat files and plain glTF. On native, a scene file may name a STEP or IFC file directly: the runtime calls `dt-convert` and caches the pack by content hash.
+`dt-convert` turns every source format into one intermediate and then into a pack. The runtime loads packs, packed scans, splat files and plain glTF. On native, a scene file may name a STEP or IFC file directly: the runtime calls `dt-convert` and caches the pack by content hash.
 
 ```mermaid
 flowchart LR
@@ -264,7 +264,7 @@ flowchart LR
   G --> P["Pack builder: instancing, clusters, LOD, spatial chunks"]
   P --> K[".dtpack"]
   P --> RB["Rebind report against the previous pack"]
-  L["LAS, LAZ, E57, PCD, PLY"] --> CO["COPC writer"]
+  L["LAS, LAZ, E57, PCD, PLY"] --> CO["scan-convert"]
 ```
 
 A pack is one file with a chunk directory, readable through HTTP range requests:
@@ -296,11 +296,12 @@ GPU memory is a set of fixed pools with least-recently-used eviction. Uploads st
 
 ## Point clouds and splats
 
-- **Points (D45).** `dt-io` reads LAS, LAZ, E57 and PLY and fits each point with an oriented Gaussian disk. `scan-convert` writes the result as a packed `.dtscan` file, the only form the browser loads; the native viewer also converts when it loads. `Renderer::set_scans` takes the disks and their placements. Each frame the CPU culls chunks and picks how many disks of each to draw; one pass writes depth and disk id, one adds weighted colors near that depth, and one writes their mean into HDR.
+- **Points (D45).** `dt-io` reads LAS, LAZ, E57 and PLY and fits each point with an oriented Gaussian disk. `scan-convert` writes the result as a packed `.dtscan` file, the only form the browser loads; the native viewer also converts when it loads, in memory and thinned to 20M points. `Renderer::set_scans` takes the disks and their placements. Each frame the CPU culls chunks and picks how many disks of each to draw; one pass writes depth and disk id, one adds weighted colors near that depth, and one writes their mean into HDR.
 - **Scans in the viewer.** `ScanManager` follows the document's `scans`: it loads the files in the background, writes `scan/<id>/loaded` and `scan/<id>/points`, and gives `SimManager` the grid cells that scans fill.
-- **Streaming (D8, planned).** The runtime streams COPC: octree nodes are fetched by byte range, decoded on worker threads, and selected each frame by projected point spacing until a point budget is spent. A compute rasterizer is a `Native` fast path.
+- **Streaming (D8).** A `.dtscan` file is a tree of chunks from coarse to fine. Each frame `dt-renderer` picks the chunks that the view needs within a disk budget, draws the parents of those it lacks and lists the missing ones. `ScanManager` reads them by byte range, from the file on a thread or over HTTP in the browser, uploads up to 48 a frame and keeps the copies that picks read. Not built: a compute rasterizer as a `Native` fast path.
 - **Splats (D9).** `dt-io` reads PLY, SPZ and glTF `KHR_gaussian_splatting` into one chunked GPU layout, natively and in the browser. `Renderer::set_splats` takes the buffers and their placements. Each frame the CPU culls chunks, a compute pass projects their splats, a GPU radix sort orders them over all placements, and indexed quads blend back to front, hidden by the depth of parts and scans. The result is composited into HDR, and where splats cover most of a pixel their mean depth is written.
 - **Splats in the viewer.** `SplatManager` follows the document's `splats` as `ScanManager` does its scans, and writes `splat/<id>/loaded` and `splat/<id>/count`. `Assets` holds both.
+- **Live layers (D41).** `dt_data::Layers` holds the shapes that programs send; the hub and each viewer's `World` have one and pass changes on. `LayerManager` turns shapes into splats, a limited number per frame, and draws them all as the last placement of `set_splats`. The runtime's snapshots do the same without the limit.
 - **Picking.** Points resolve to the point's index in the source file and its f64 source coordinate. Where splats cover most of the pixel, a pass that runs only for picks lists the splats over it and names the one that adds the most light.
 
 ## UI
@@ -315,6 +316,7 @@ section "UI"
   depends D29
   depends D32
   depends D36
+  depends D46
   conclude panel_content(widget_tree)
   conclude ui_backend(paint, vello)
   conclude world_panel_occlusion(fade)
@@ -346,6 +348,7 @@ flowchart TD
 - **Widgets.** Container (flex, grid), scroll, text, value readout, gauge, bar, time-series chart, table, image, button, toggle, slider, select. Charts reduce history to one min and max per pixel column.
 - **Labels.** Labels are a renderer pass: instanced glyph quads from a coverage atlas at device pixel size, anchored to nodes, depth-tested or always on top. A screen-space grid drops overlapping labels by priority.
 - **Input.** Hit order is screen UI, then world-space panels (pointer mapped to panel coordinates), then the scene pick. A click on a panel button emits `dt.ui.button`.
+- **Site maps (D46).** A `map` node shows a mesh file. `MapManager` in `dt-viewer` loads it, turns pointer input into the map's own view, draws it with `MapPass` into a texture when something on it changed, and hands `dt-ui` the names and the mark of the main camera to paint over it.
 - **Inspector.** A developer overlay (scene tree, properties, frame timings) uses egui behind a feature flag.
 
 ## Data
@@ -457,6 +460,8 @@ flowchart LR
 | `dt.part.click` | `part_id` (null on empty space), `instance`, `position`, `pixel` |
 | `dt.scan.click` | `scan`, `source`, `point` (index in the source file), `source_position`, `position`, `normal`, and `rgb`, `intensity`, `class` where the scan has them |
 | `dt.splat.click` | `splats`, `source`, `splat` (index in the source file), `source_position`, `position` (its center), `hit` (the clicked place), `opacity`, `rgb` |
+| `dt.layer.click` | `layer`, `shape`, `position` (D41) |
+| `dt.map.click` | `panel`, `node`, `map` (the file), `place` and `place_index`, `object` (name of the clicked node), `position`, `source_position` (in the file) (D46) |
 | `dt.part.hover` | `part_id`; sent when the hovered part changes |
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
 | `dt.ui.button` | `panel`, `node` (index path in the panel body), `label`, `part_id`, `instance` |
@@ -499,6 +504,7 @@ The control plane is REST with JSON. The implemented routes are marked built in 
 | `/v1/model/meshes`, `/v1/model/meshes/{name}` | Built: the mesh list with counts and boxes, and one mesh as binary glTF |
 | `/v1/snapshots` | Built: `POST` renders a PNG of a named view, a fitted subsystem or a given camera with live state; `GET` lists the views and the renderer's status (D34, runtime started with `--render`) |
 | `/v1/physics`, `/v1/physics/contacts` | Built: simulation status and the pairs touching now with their forces; `POST /v1/physics:impulse` and `:reset` act on dynamic bodies (D35) |
+| `/v1/layers`, `/v1/layers/{id}`, `/v1/layers:schema` | Built: layers of shapes that a program draws in every viewer: read, replace, change and remove, and the JSON Schema of a shape (D41) |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
 | `/v1/stream` | Built: WebSocket upgrade for the data plane |
@@ -507,7 +513,7 @@ The data plane is one WebSocket per client.
 
 | Frame | Encoding | Content |
 |---|---|---|
-| Control | Text, JSON | `hello` with role, signal filter, event patterns and maximum rate; `write`, `catalog`, `document`, `error` |
+| Control | Text, JSON | `hello` with role, signal filter, event patterns and maximum rate; `write`, `layer` (a change), `catalog`, `document`, `layers` (changes, to viewers), `error` |
 | Signal batch | Binary: 1-byte opcode, u32 stream id, Arrow IPC message | Columns `signal_id: u32`, `time_ns: i64`, `quality: u8` and `value: f64` |
 | Event | Text, JSON | `id`, `source`, `type`, `time`, `data` |
 
@@ -682,7 +688,7 @@ Web applications embed the twin with the `<digital-twin>` element (`packages/web
 
 | Direction | Element API |
 |---|---|
-| Scene and look | attributes `scene` (scene file URL), `view`, `hdr`, `exposure`, `wasm` (module URL override), `backend` (`auto`, `webgpu`, `webgl`) |
+| Scene and look | attributes `scene` (scene file URL), `assets` (URL of the folder with the document's scan, splat and map files), `view`, `hdr`, `exposure`, `wasm` (module URL override), `backend` (`auto`, `webgpu`, `webgl`) |
 | Data in, from the app | `load(document)`, `write({path: value}, time?)` |
 | Data in, from a runtime | attribute `runtime` (stream URL); the runtime sends the document and signals |
 | Commands | `select(partId)`, `focusPart(partId)`, `goTo(view)`, `emit(type, data)` |
@@ -780,7 +786,7 @@ GPU memory on the reference card is 6 GB. The pools for meshes, points, splats, 
 2. **Reference hardware.** The G1 measurements and scripted development checks cover specific development machines. The proposed reference GPU and 4K target still need separate measurements.
 3. **Unproven draw scheme.** D3 has no shipped wgpu precedent.
 4. **STEP identity.** Bindings on STEP models depend on synthesized IDs.
-5. **Young dependencies.** vello_gpu 0.5 (experimental glyph cache), copc-streaming 0.2, async-opcua 0.19 (no PubSub, OpenSSL), srad 0.7, rumqttc (last release 2025-11-21).
+5. **Young dependencies.** vello_gpu 0.5 (experimental glyph cache), async-opcua 0.19 (no PubSub, OpenSSL), srad 0.7, rumqttc (last release 2025-11-21).
 6. **wgpu churn.** A breaking release every 3 to 5 months, with UI crates trailing.
 7. **Simulation read as CFD.** See D17.
 

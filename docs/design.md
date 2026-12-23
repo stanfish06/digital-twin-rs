@@ -15,7 +15,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D5 | Dense scene tables, no ECS | Bevy ECS |
 | D6 | Offline converter, packs at runtime | A CAD kernel inside the runtime |
 | D7 | Part identity synthesized by the converter | Source-system IDs |
-| D8 | COPC point streaming, one point path first | A compute point rasterizer first |
+| D8 | Large scans streamed as fitted disks by byte range | COPC streaming, or a compute point rasterizer |
 | D9 | Splat passes written in-house | Existing Rust splat renderers |
 | D10 | Own retained UI layer | egui, Slint or Masonry |
 | D11 | The scene file is the control-plane document | None recorded |
@@ -47,7 +47,9 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 | D39 | Presses as driven slides, and parts that yield to a mesh per stage | Deforming the mesh from the contact |
+| D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
+| D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
 | D47 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
 
 ## D1. Custom renderer on wgpu, not Bevy
@@ -231,23 +233,39 @@ Consequences: renaming or reordering a STEP assembly breaks bindings to it. Each
 
 Sources: [research/io-cad-ingest.md](research/io-cad-ingest.md).
 
-## D8. COPC point streaming, one point path first
+## D8. Large scans streamed as fitted disks by byte range
 
 Context:
 
 - COPC is one LAZ 1.4 file with an octree, readable by byte range. `copc-streaming` 0.2.0 fetches hierarchy pages and chunks asynchronously and builds for wasm.
 - The compute rasterizer of Schuetz et al. draws 1B points in 1.9 ms with LOD on an RTX 3090 at 2560x1140. It needs 64-bit atomic min, which wgpu offers on native only. No 4K or mid-range figure exists.
 - Scans are context in a factory scene.
+- D45 draws disks, and a disk takes a fit over the 16 nearest neighbours of its point: about 1.5M points a second on an Apple M1 Pro with all cores.
 
-Decision: stream COPC and draw octree nodes with a point budget, on both targets, through the disk passes of D45. D45 came first and loads whole scans; it replaced the squares with eye-dome lighting planned here. COPC streaming is not built yet.
+Decision: `scan-convert` fits a scan once and writes a tree of disks into one `.dtscan` file, and the viewer reads the parts of that file which the camera needs, on both targets, through the disk passes of D45. The first plan was to stream COPC and fit its nodes in the viewer.
+
+- **Tree.** Leaves hold runs of up to 4,096 disks along a Z-order curve. Every 8 neighbours merge into one coarser chunk of at most 4,096 disks, one per filled cell of the finest grid that allows it, up to one root. A merged disk stands on a measured point, so a click names one from afar too. Children replace their parent, and the coarser levels add about 14% to the file.
+- **File.** The index is at the end; a chunk is 16 bytes a disk and 4 bytes for its point's number in the source. The viewer reads the head, the index and then chunks, neighbours in one request.
+- **Converter.** Up to 12M points are fitted in memory. A larger cloud is read twice: once for its box and density, once to sort the points into tiles on disk, which are fitted one after the other with the points around them.
+- **Choice.** Each frame the CPU walks from the roots to the chunks whose disks project to at most 1.5 pixels, or coarser ones when the view needs more than 2M disks. A parent is drawn until all its children in view have arrived, so detail appears without holes. Chunks live in a pool of 256 MB, and those unseen the longest make room.
+- **Particles.** A simulation loads the level with 10 points across a grid cell, whatever the camera sees.
 
 Alternatives:
 
+- COPC, as first planned: the viewer would decode LAZ and fit disks for each node while the camera moves, in the browser on one thread (D18). COPC files are LAZ files, so `scan-convert` reads them.
 - The compute rasterizer first on native, as the research note recommends: it runs on native only, and a second point renderer doubles the test matrix.
 
-Consequences: one point path to test on both targets. Octree nodes need disks, fitted when a node loads or stored beside the file. Reverse if gate G2 shows the quad path cannot hold a usable point budget.
+Consequences: one point path to test on both targets. Measured on an Apple M1 Pro with a simulated scan of 100M points: `scan-convert` takes 68 s and 4.7 GB of memory; a view inside the hall loads in 0.4 s, reads 7% of the file and draws 2M disks at 25 ms a frame (p95). The file is large: 23 bytes a point, 2.3 GB where the LAZ file has 0.2 GB. A web server must answer range requests; from one that does not, only files up to 512 MB load. Sources have at most 2^32 points. Reverse if gate G2 shows the quad path cannot hold a usable point budget.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
+
+```claim
+decision D8
+  at crates/dt-io/src/tree.rs "fn merge"
+  at crates/dt-io/src/convert.rs "fn fit_tiles"
+  at crates/dt-renderer/src/scan.rs "fn choose"
+  at crates/dt-viewer/src/stream.rs "async fn read_run"
+```
 
 ## D9. Splat passes written in-house
 
@@ -1097,6 +1115,38 @@ decision D39
   at crates/dt-viewer/src/twin.rs "fn reshape(&mut self)"
 ```
 
+## D41. Live layers: shapes that a program sends, drawn as splats
+
+Context: an AI agent should be able to add graphics to a running twin, change them, and learn what the user clicked. It writes JSON well. It should not be able to stop the viewer or run code in it, and it does not know the scene's meshes and materials.
+
+Decision: a layer is a named set of shapes that any program sends over the API. The runtime checks and keeps them, and each viewer turns them into Gaussian splats.
+
+- **Shape.** An id, one form, a place (`at`, `turn`) and a look (`color` or `values`, `opacity`, `shade`, `visible`). The forms are `sphere`, `box`, `cylinder` (also cones), `tube` (pipes, routes, arrows), `sheet` (heat maps, height fields), `mesh`, `cloud` and `points`. A shape is data only; no field holds code.
+- **Values.** `values` maps numbers to a color ramp. Each number is a constant or a signal, so a shape follows live data after the program that sent it has gone.
+- **Changes.** `PUT /v1/layers/{id}` replaces a layer, `PATCH` sets and removes shapes by id, `DELETE` empties it, and the stream takes the same changes as `layer` messages for motion. A change applies whole or not at all, and the error names the shape and the field. `GET /v1/layers:schema` returns a JSON Schema with descriptions, which an agent can use as a tool definition.
+- **Limits.** 64 layers, 4,000 shapes, 1,000,000 list elements (a point of a tube counts 10, a dot 5, a cloud 400), 256 signals per shape and 10,000 in all, 256 colors in a ramp, 8 MB per request. The runtime checks them; viewers follow what it accepted without counting again, as one layer can grow before another shrinks.
+- **Drawing.** A surface becomes flat splats, one per cell of about 1/20,000 of its area, but no smaller than its edges or curvature need; long, thin shapes get long cells. Past 1M splats all shapes get coarser. All layers share one buffer; a change rewrites only the chunks that held or get the shape. A frame makes about 20,000 splats and leaves the rest to the next frames, oldest change first, so a large layer fills in while the twin keeps running. Shapes hold still for the frame or two in which a click waits for its answer; otherwise a shape that always moves could not be clicked.
+- **Answers.** A click on a shape emits `dt.layer.click` with the layer, the shape and the place. A snapshot (D34) shows the layers, so an agent can look at what it drew.
+
+Alternatives:
+
+- Shader or script code from the agent: it could stall the GPU of every viewer, and needs a sandbox and a review of each piece.
+- Triangles in the visibility buffer: cluster builds and material slots for shapes that change 30 times a second, and no soft or translucent ones. Splats give both, and hiding, picking and compositing with CAD exist already (D9).
+- Shapes in the document: a `PUT` of the document resolves all bindings and panels again and drops an agent's shapes when a person edits it.
+- Splats made in the runtime: a tube of 200 bytes of JSON would travel as 1 MB, on every change.
+
+Consequences: on an Apple M1 Pro at 1600 x 900, a scene of 13 shapes (170,000 splats) with one moving and one following signals at 30 Hz adds 1 to 3 ms to the median frame, and 1,000 more spheres (600,000 splats) another 0.5 ms. Edges are as soft as a cell is wide (0.6 cm or more), which shows from up close. Shapes cast and take no shadows; `shade` darkens faces that look away from the sun. Shapes have no text, which stays in panels, and do not follow moving parts. Layers end with the runtime. WebGL2 draws no splats (D38) and so no layers. Anyone who reaches the API can change them, as the rest of it (D12).
+
+```claim
+decision D41
+  at crates/dt-data/src/layer.rs "pub fn apply"
+  at crates/dt-data/src/layer.schema.json "One thing to draw in the 3D scene"
+  at crates/dt-viewer/src/shape.rs "pub fn splats"
+  at crates/dt-viewer/src/layer.rs "pub const PER_FRAME"
+  at crates/dt-viewer/tests/clicks.rs "fn a_click_finds_a_shape_that_changes_in_every_frame"
+  at crates/dt-api/tests/layers.rs "fn changes_reach_viewers_and_bad_shapes_do_not"
+```
+
 ## D45. Point clouds as oriented Gaussian disks, drawn without sorting
 
 Context: a twin has to show laser scans next to the CAD model: they hide each other, a click returns the scanned point, and particles go around scanned objects. Scans arrive as LAS, LAZ, E57 or PLY: points without a surface. Trained Gaussian splats come from photos and need a sort per frame (D9).
@@ -1104,7 +1154,7 @@ Context: a twin has to show laser scans next to the CAD model: they hide each ot
 Decision: `dt-io` fits each point with a flat Gaussian disk and `dt-renderer` draws the disks in two passes that need no order.
 
 - **Fit.** The 16 nearest neighbours of a point give a plane, a long axis and the local point spacing. The disk lies in that plane with a standard deviation of 0.6 spacings. Points whose spacing is over 4 times that of their neighbours are dropped, and no disk is over 8 times the median. A disk takes 16 bytes; a chunk holds 4,096 of them, coarse to fine, with the length of the prefix that fills each cell size.
-- **Draw.** The first pass writes depth and a disk id. The second moves the disks one radius toward the eye, tests them against that depth and adds weight * color and weight; a full-screen pass divides the two (Botsch et al. 2005). Per chunk the CPU picks the prefix whose cells project to at most 1.5 pixels; past 3M disks all chunks get coarser.
+- **Draw.** The first pass writes depth and a disk id. The second moves the disks one radius toward the eye, tests them against that depth and adds weight * color and weight; a full-screen pass divides the two (Botsch et al. 2005). Per chunk the CPU picks the prefix whose cells project to at most 1.5 pixels; past 2M disks all chunks get coarser (D8).
 - **Color.** Scan colors are photos of a lit room. The resolve pass inverts the exposure and the tone curve (D22), so that they show as captured. Intensity, height, class and a solid color are shaded by the disk normal instead.
 - **Document.** `scans` lists a file, a placement (`at`, `pivot`, `yaw`, `up`, `scale`), what colors it, a `visible` value or signal, and `obstacle`. The placement is computed in f64, as georeferenced scans lie millions of meters from their origin. The document only names files below the viewer's own scan folder; names that lead out of it are refused.
 - **Pick.** `dt.scan.click` carries the point's index and coordinates in the source file. The part click of the same press reports no part, so it clears the selection as empty space does.
@@ -1117,7 +1167,7 @@ Alternatives:
 - Mesh reconstruction: it closes openings that the scan left open and drops thin parts such as cables.
 - Automatic alignment with the CAD model: left for later; the placement in the document is set by hand.
 
-Consequences: on an Apple M1 Pro at 1600 x 900, 5.6M points in two scans add 1.9 ms to the median frame seen from outside and 4.7 ms from inside the room. The whole scan is in GPU memory at 16 bytes a point, and the viewer keeps a copy for picks; COPC streaming (D8) is for scans that do not fit. Scans cast no shadows and take no ambient occlusion. A surface that the scanner missed stays open. WebGL2 (D38) draws no scans, as the disks are read from storage buffers. The embedded viewer (`dt-web`) and the runtime's snapshots do not draw scans yet.
+Consequences: on an Apple M1 Pro at 1600 x 900, 5.6M points in two scans add 1.9 ms to the median frame seen from outside and 4.7 ms from inside the room. The viewer keeps a copy of the chunks in GPU memory for picks; D8 says which are loaded. Scans cast no shadows and take no ambient occlusion. A surface that the scanner missed stays open. WebGL2 (D38) draws no scans, as the disks are read from storage buffers. The embedded viewer loads them from the folder that its `assets` names; the runtime's snapshots do not draw scans yet.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
 
@@ -1129,6 +1179,37 @@ decision D45
   at crates/dt-data/src/scan.rs "pub fn placement"
   at crates/dt-sim/src/obstacle.rs "pub fn occupied_cells"
   at crates/dt-viewer/src/assets.rs "fn check_name"
+```
+
+## D46. Site maps: a mesh file drawn inside a panel
+
+Context: a panel should show the whole site in 3D from a mesh, such as the export of a planning tool or a model made from aerial photos, and lead the user around the twin. The main scene holds the CAD model in full detail; the site around it is coarse, textured and often in another frame.
+
+Decision: `{ "map": "site.glb" }` is a widget. It draws a glTF file into the panel with its own small pass, apart from the scene.
+
+- **File.** `dt_io::mesh` reads `.glb`: triangles, node names, instances, colors, PNG and JPEG images, unlit materials, quantized positions. It refuses files that need an extension it does not know, and files over 4M vertices, 8M triangles or 268M pixels of images (1 GB decoded), counted before it reserves memory for them. Y up becomes Z up, and positions are kept relative to the middle of the file, so georeferenced files stay exact in f32.
+- **Frame.** `at`, `pivot`, `yaw` and `scale` stand the file in the world, as for scans. With none of them the file is in world coordinates.
+- **Places.** A place is a set of nodes by name, or a rectangle on the ground where the file has no nodes for its buildings. It has a name on the map, a color from a signal (the mappings of bindings) and actions.
+- **Pointer.** Left drag turns the map, right drag moves it, the wheel zooms towards the pointer. The map under the press keeps the drag. A click on a place or its name runs the actions of the place, emits `dt.map.click` and flies the main camera there in 0.9 s, unless `fly` is false. A click beside the site shows all of it again.
+- **Main camera.** A dot and a cone mark where the main camera stands and looks; it is hidden when the camera is not over the site.
+- **Drawing.** `dt_renderer::MapPass`: one vertex and index buffer, 4x multisampling, one light, a texture of colors by object, a uniform list of up to 64 rectangles. It writes sRGB with premultiplied alpha into a texture that vello paints as an image. A map is drawn again only when its view, size or colors change. It uses no storage buffers.
+
+Alternatives:
+
+- The site in the main scene, with a second camera: the renderer would run its culling, shadows and material passes twice, and the scene has no image textures.
+- A picture of the site from above: no depth, no turning, and places have to be drawn over it by hand.
+- A web map library over the canvas: only in the browser, and outside of panels in the 3D scene.
+- 3D Tiles and earth coordinates: needed for cities, not for a site that fits in one file.
+
+Consequences: on an Apple M1 Pro at 1600 x 900, a map of 1.4M triangles at 480 x 330 pixels adds about 1.5 ms to the median frame while it turns and nothing while it stands still. The first map compiles its shaders on a thread, which takes half a second on a machine that has not done so before. Browsers read the file on the page's thread: 0.2 s for that map. The whole file is in memory. A snapshot (D34) shows a note in place of the map, as the runtime has no folder of files. WebGL2 draws no panels (D38), so it shows no maps.
+
+```claim
+decision D46
+  at crates/dt-io/src/mesh.rs "pub fn from_bytes"
+  at crates/dt-data/src/map.rs "pub struct MapSpec"
+  at crates/dt-renderer/src/map.rs "pub struct MapPass"
+  at crates/dt-viewer/src/map.rs "pub fn click"
+  at crates/dt-ui/src/lib.rs "pub fn set_map"
 ```
 
 ## D47. Belts as moving surfaces and grippers as compliant holds with a limit

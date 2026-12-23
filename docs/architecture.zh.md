@@ -4,7 +4,7 @@
 
 本框架用于渲染三维数字孪生。场景包含 CAD 模型生成的网格、点云和高斯泼溅，并在其上绘制屏幕空间和世界空间 UI（标签、面板、仪表盘）。声明式绑定将外部系统的实时信号映射到场景与 UI 属性。UI 事件回传给这些系统。仿真模块计算风、水及刚体运动。
 
-各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D38 及 D45。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、训练得到的泼溅、嵌入、模型遍历和截图。转换器与 CAD 加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
+各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D38、D41、D45 及 D46。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、训练得到的泼溅、嵌入、模型遍历和截图。转换器与 CAD 加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
 
 ## 范围
 
@@ -33,7 +33,7 @@
 - 信号规模为 1 万至 100 万条，频率 1 Hz 至 1 kHz。
 - “简单物理”指用于可视化和假设情景探索的信号驱动场，暂不用于须认证的分析。
 
-**首版范围之外。** 地理空间参考系统和地形、场景编辑器、浏览器内 CAD 导入、三维自由液面、XR、服务端像素流。
+**首版范围之外。** 单个场地地图（D46）以外的地理空间参考系统和地形、场景编辑器、浏览器内 CAD 导入、三维自由液面、XR、服务端像素流。
 
 ## 进程
 
@@ -41,14 +41,14 @@
 
 | 可执行程序 | 目标 | 职责 |
 |---|---|---|
-| `dt-convert` | 原生 CLI | 将源资产转换为资产包及 COPC 文件。只有该进程链接 CAD 内核。 |
+| `dt-convert` | 原生 CLI | 将源资产转换为资产包及打包扫描。只有该进程链接 CAD 内核。 |
 | `dt-runtime` | 原生 | 提供文档、信号与事件，可选工厂零件模型、刚体接触和离屏渲染。协议适配器尚在规划中。 |
 | `dt-web` | wasm32 + WebGPU 或 WebGL2 | 在 Web 应用的浏览器画布中渲染，作为 `dt-runtime` 服务端的客户端或由应用直接提供数据（Web 嵌入）。 |
 
 ```mermaid
 flowchart LR
   SRC["CAD 文件、扫描数据、泼溅文件"] --> CONV["dt-convert"]
-  CONV --> STORE[("资产包、COPC、泼溅")]
+  CONV --> STORE[("资产包、扫描、泼溅")]
   PLC["PLC、消息代理"] --> AD
   subgraph RT["dt-runtime，原生"]
     AD["适配器"] --> SIG["信号存储"]
@@ -73,7 +73,7 @@ flowchart LR
 | `dt-core` | 场景模型、标识符、f64 变换、场景文件类型、能力级别 | 是 |
 | `dt-renderer` | 用于网格、点、泼溅、场和标签的 wgpu 渲染器，支持拾取及轮廓线 | 是 |
 | `dt-ui` | 保留式 UI 树、布局、文本塑形、字形图集、控件、图表及二维绘制 | 是 |
-| `dt-io` | 点云读取器、圆盘拟合和打包扫描（D45）、泼溅读取器（D9）。规划：资产包读写、glTF 加载器、COPC 流式加载、场读取器、文件与 HTTP Range 获取 | 读取器是，构建器仅原生 |
+| `dt-io` | 点云读取器、圆盘拟合和打包扫描（D8、D45）、泼溅读取器（D9）、用于场地地图的 glTF 网格（D46）。规划：资产包读写、glTF 加载器、场读取器、文件与 HTTP Range 获取 | 读取器是，构建器仅原生 |
 | `dt-data` | 信号目录和存储、派生信号、绑定、事件总线 | 是 |
 | `dt-sim` | 场、求解器调度器、计算求解器、刚体 | 是 |
 | `dt-api` | 传输类型、API 客户端及 `server` feature 下的 API 服务端 | 客户端是，服务端否 |
@@ -196,7 +196,7 @@ flowchart LR
 
 ## 资产
 
-`dt-convert` 将各种源格式转换为统一的中间格式，再生成资产包。运行时加载资产包、COPC 文件、泼溅文件以及普通 glTF。在原生平台上，场景文件可直接指定 STEP 或 IFC 文件，由运行时调用 `dt-convert` 并按内容哈希缓存结果。
+`dt-convert` 将各种源格式转换为统一的中间格式，再生成资产包。运行时加载资产包、打包扫描、泼溅文件以及普通 glTF。在原生平台上，场景文件可直接指定 STEP 或 IFC 文件，由运行时调用 `dt-convert` 并按内容哈希缓存结果。
 
 ```mermaid
 flowchart LR
@@ -209,7 +209,7 @@ flowchart LR
   G --> P["资产包构建器：实例化、簇、LOD、空间分块"]
   P --> K[".dtpack"]
   P --> RB["与上一个资产包比较的重新绑定报告"]
-  L["LAS、LAZ、E57、PCD、PLY"] --> CO["COPC 写入器"]
+  L["LAS、LAZ、E57、PCD、PLY"] --> CO["scan-convert"]
 ```
 
 资产包为一个带数据块目录的文件，可通过 HTTP Range 请求读取：
@@ -241,11 +241,12 @@ GPU 内存采用多个固定大小的内存池，实行最近最少使用（LRU�
 
 ## 点云与高斯泼溅
 
-- **点（D45）。** `dt-io` 读取 LAS、LAZ、E57 和 PLY，并为每个点拟合一个有向高斯圆盘。`scan-convert` 将结果写为打包的 `.dtscan` 文件，浏览器只加载此格式；原生查看器也可在加载时转换。`Renderer::set_scans` 接收圆盘及其放置方式。CPU 每帧剔除数据块并决定每块绘制多少圆盘；一个通道写入深度和圆盘 ID，一个通道累加该深度附近的加权颜色，最后将均值写入 HDR。
+- **点（D45）。** `dt-io` 读取 LAS、LAZ、E57 和 PLY，并为每个点拟合一个有向高斯圆盘。`scan-convert` 将结果写为打包的 `.dtscan` 文件，浏览器只加载此格式；原生查看器也可在加载时于内存中转换，并抽稀至 2,000 万个点。`Renderer::set_scans` 接收圆盘及其放置方式。CPU 每帧剔除数据块并决定每块绘制多少圆盘；一个通道写入深度和圆盘 ID，一个通道累加该深度附近的加权颜色，最后将均值写入 HDR。
 - **查看器中的扫描。** `ScanManager` 跟随文档的 `scans`：在后台加载文件，写入 `scan/<id>/loaded` 和 `scan/<id>/points`，并向 `SimManager` 提供扫描所填充的网格单元。
-- **流式加载（D8，规划）。** 运行时采用 COPC 流式加载：按字节范围获取八叉树节点，由工作线程解码，每帧根据投影点间距选择节点直至达到点数预算。计算光栅化是 `Native` 级别的快速路径。
+- **流式加载（D8）。** `.dtscan` 文件是由粗到细的数据块树。`dt-renderer` 每帧在圆盘预算内选出视图所需的数据块，对缺少的数据块绘制其父节点，并列出缺少的数据块。`ScanManager` 按字节范围读取它们：原生平台由线程读取文件，浏览器通过 HTTP；每帧至多上传 48 个，并保留供拾取读取的副本。尚未实现：作为 `Native` 快速路径的计算光栅化。
 - **泼溅（D9）。** `dt-io` 在原生平台和浏览器中将 PLY、SPZ 和 glTF `KHR_gaussian_splatting` 读入统一的分块 GPU 布局。`Renderer::set_splats` 接收缓冲区及其放置方式。CPU 每帧剔除数据块，计算通道投影其中的泼溅，GPU 基数排序对所有放置实例统一排序，再以索引四边形从远至近混合，并被零件和扫描的深度遮挡。结果合成到 HDR，泼溅覆盖像素大部分时写入其平均深度。
 - **查看器中的泼溅。** `SplatManager` 跟随文档的 `splats`，方式与 `ScanManager` 处理扫描相同，并写入 `splat/<id>/loaded` 和 `splat/<id>/count`。二者均由 `Assets` 持有。
+- **实时图层（D41）。** `dt_data::Layers` 保存程序发送的形状；Hub 和每个查看器的 `World` 各持有一份并传递修改。`LayerManager` 每帧将数量有限的形状转换为泼溅，并作为 `set_splats` 的最后一个放置实例统一绘制。运行时快照以同样方式处理，但没有数量限制。
 - **拾取。** 点云拾取返回该点在源文件中的索引及其 f64 源坐标。泼溅覆盖像素大部分时，一个只在拾取时运行的通道列出该像素上的泼溅，并返回贡献光线最多的一个。
 
 ## UI
@@ -271,6 +272,7 @@ flowchart TD
 - **控件。** 容器（flex、grid）、滚动、文字、数值显示、仪表、条形图、时间序列图、表格、图像、按钮、切换开关、滑块、选择器。图表将历史数据缩减为每列像素的最小值和最大值。
 - **标签。** 标签由渲染器通道绘制，从覆盖率图集中以设备像素大小实例化字形四边形，锚定至节点，支持深度测试或始终置顶。屏幕空间网格根据优先级丢弃重叠标签。
 - **输入。** 命中检测顺序为屏幕 UI、世界空间面板（将指针映射到面板坐标），最后为场景拾取。点击面板按钮发出 `dt.ui.button`。
+- **场地地图（D46）。** `map` 节点显示网格文件。`dt-viewer` 中的 `MapManager` 负责加载文件，将指针输入转换为地图自身的视图，在内容变化时用 `MapPass` 将其绘制到纹理，并将名称和主相机标记交给 `dt-ui` 绘制在其上。
 - **检查器。** 在 feature 开关下使用 egui 提供开发者浮层，展示场景树、属性及帧耗时。
 
 ## 数据
@@ -344,6 +346,8 @@ flowchart LR
 | `dt.part.click` | `part_id`（空白区域为 null）、`instance`、`position`、`pixel` |
 | `dt.scan.click` | `scan`、`source`、`point`（源文件中的索引）、`source_position`、`position`、`normal`，以及扫描包含时的 `rgb`、`intensity`、`class` |
 | `dt.splat.click` | `splats`、`source`、`splat`（源文件中的索引）、`source_position`、`position`（其中心）、`hit`（点击位置）、`opacity`、`rgb` |
+| `dt.layer.click` | `layer`、`shape`、`position`（D41） |
+| `dt.map.click` | `panel`、`node`、`map`（文件）、`place` 和 `place_index`、`object`（被点击节点的名称）、`position`、`source_position`（文件中的位置）（D46） |
 | `dt.part.hover` | `part_id`，悬停零件变化时发送 |
 | `dt.camera.move` | `eye`、`target`，每秒最多 10 次 |
 | `dt.ui.button` | `panel`、`node`（面板主体中的索引路径）、`label`、`part_id`、`instance` |
@@ -370,6 +374,7 @@ flowchart LR
 | `/v1/model/meshes`、`/v1/model/meshes/{name}` | 已实现：带数量和包围盒的网格列表，以及二进制 glTF 格式的单个网格 |
 | `/v1/snapshots` | 已实现：`POST` 渲染带实时状态的命名视角、自适应取景的子系统或指定相机的 PNG，`GET` 列出视角及渲染器状态（D34，运行时以 `--render` 启动） |
 | `/v1/physics`、`/v1/physics/contacts` | 已实现：仿真状态和当前接触的对及其力；`POST /v1/physics:impulse` 和 `:reset` 作用于动态刚体（D35） |
+| `/v1/layers`、`/v1/layers/{id}`、`/v1/layers:schema` | 已实现：由程序绘制到每个查看器的形状图层，可读取、替换、修改和移除，并提供形状的 JSON Schema（D41） |
 | `/v1/sinks/{id}` | 事件接收端 |
 | `/v1/commands` | 回写许可列表和请求 |
 | `/v1/stream` | 已实现：为数据面升级为 WebSocket |
@@ -378,7 +383,7 @@ flowchart LR
 
 | 帧 | 编码 | 内容 |
 |---|---|---|
-| 控制 | 文本，JSON | 含角色、信号筛选器、事件模式、最大速率的 `hello`，以及 `write`、`catalog`、`document`、`error` |
+| 控制 | 文本，JSON | 含角色、信号筛选器、事件模式、最大速率的 `hello`，以及 `write`、`layer`（一次修改）、`catalog`、`document`、`layers`（发给查看器的修改）、`error` |
 | 信号批 | 二进制：1 字节操作码、u32 流 ID、Arrow IPC 消息 | `signal_id: u32`、`time_ns: i64`、`quality: u8` 以及 `value: f64` |
 | 事件 | 文本，JSON | `id`、`source`、`type`、`time`、`data` |
 
@@ -509,7 +514,7 @@ Web 应用通过 `<digital-twin>` 元素（`packages/web`）或 `<DigitalTwin>` 
 
 | 用途 | 元素 API |
 |---|---|
-| 场景及外观 | 属性 `scene`（场景文件 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL）、`backend`（`auto`、`webgpu`、`webgl`） |
+| 场景及外观 | 属性 `scene`（场景文件 URL）、`assets`（文档的扫描、泼溅和地图文件所在文件夹的 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL）、`backend`（`auto`、`webgpu`、`webgl`） |
 | 应用数据输入 | `load(document)`、`write({path: value}, time?)` |
 | 运行时数据输入 | 属性 `runtime`（流 URL），由运行时发送文档及信号 |
 | 指令 | `select(partId)`、`focusPart(partId)`、`goTo(view)`、`emit(type, data)` |
@@ -607,7 +612,7 @@ app.run()
 2. **参考硬件。** G1 测量及开发检查脚本覆盖特定开发机器。拟定的参考 GPU 与 4K 目标仍需另行测量。
 3. **待验证的绘制方案。** D3 在 wgpu 中尚无已发布的先例。
 4. **STEP 标识。** STEP 模型上的绑定依赖合成 ID。
-5. **较新的依赖。** vello_gpu 0.5（实验性字形缓存）、copc-streaming 0.2、async-opcua 0.19（无 PubSub，依赖 OpenSSL）、srad 0.7、rumqttc（最近一次发布 2025-11-21）。
+5. **较新的依赖。** vello_gpu 0.5（实验性字形缓存）、async-opcua 0.19（无 PubSub，依赖 OpenSSL）、srad 0.7、rumqttc（最近一次发布 2025-11-21）。
 6. **wgpu 更新频繁。** 每 3 至 5 个月一次破坏性更新，UI crate 跟进滞后。
 7. **仿真被误认为 CFD。** 见 D17。
 
