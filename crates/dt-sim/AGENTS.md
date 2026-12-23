@@ -1,6 +1,6 @@
 # crates/dt-sim
 
-Field-based simulation module: fixed-step solver scheduler, obstacle signed-distance field bake, and WebGPU compute particle advection with curl turbulence, thermal buoyancy, obstacle deflection and probe readback; behind the `rigid` feature, rapier3d rigid bodies with contact reports. Read `docs/architecture.md` (Simulation, Rigid bodies) and records D17, D35, D37 and D38 in `docs/design.md`.
+Field-based simulation module: fixed-step solver scheduler, obstacle signed-distance field bake, and WebGPU compute particle advection with curl turbulence, thermal buoyancy, obstacle deflection and probe readback; behind the `rigid` feature, rapier3d rigid bodies with contact reports. Read `docs/architecture.md` (Simulation, Rigid bodies) and records D17, D35, D37 and D47 in `docs/design.md`.
 
 ## Layout
 
@@ -9,7 +9,7 @@ Field-based simulation module: fixed-step solver scheduler, obstacle signed-dist
 - `src/scheduler.rs`: `Scheduler` fixed-dt accumulator with sub-step cap, pause, single-step, time scale and step budget.
 - `src/obstacle.rs`: `ObstacleBox` and `ObstacleSdf` (exact 3-pass Felzenszwalb-Huttenlocher 3D Euclidean distance transform plus central-difference normals packed into `vec4<f32>` for WebGPU core storage reads).
 - `src/particles.rs`: `ParticleSolver`, `ParticleConfig`, `ParticleRecord` (48-byte GPU layout), `Emitter`, `WindParams`, `ParticleStats`, CPU field evaluator and async GPU probe readback.
-- `src/rigid.rs` (feature `rigid`): `RigidWorld` on rapier3d (`PhysicsWorld`): convex hull shapes (`add_hull`, a box for flat meshes), static, kinematic and dynamic bodies, ignore rules and mounted pairs (`Hooks`), impulses and resets, `apply_forces` (`Force`: push, spring, drag; D37) with `spring_load` for the stability limit, `set_surface`, `hold` and `release` with `held` for the load (D38), `step` with the exact touch test (`BEGIN_DIST`, `END_DIST`, `END_STEPS`) returning `ContactEvent`s, `touching`, `loads` (contact force per body), `moved` (dynamic poses to report).
+- `src/rigid.rs` (feature `rigid`): `RigidWorld` on rapier3d (`PhysicsWorld`): convex hull shapes (`add_hull`, a box for flat meshes), static, kinematic and dynamic bodies, ignore rules and mounted pairs (`Hooks`), impulses and resets, `apply_forces` (`Force`: push, spring, drag; D37) with `spring_load` for the stability limit, `set_surface`, `hold` and `release` with `held` for the load (D47), `step` with the exact touch test (`BEGIN_DIST`, `END_DIST`, `END_STEPS`) returning `ContactEvent`s, `touching`, `loads` (contact force per body), `moved` (dynamic poses to report).
 - `src/shaders/advect.wgsl`, `src/shaders/probe.wgsl`: WebGPU core compute shaders for particle advection and probe sampling.
 
 ## Rules

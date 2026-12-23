@@ -22,7 +22,7 @@
 //!
 //! `set_surface` gives a static or kinematic body a moving surface: friction carries what touches
 //! it, as on a belt. `hold` joins a dynamic body to another as they are, until `release`, and
-//! `held` reports the force it carries (record D38).
+//! `held` reports the force it carries (record D47).
 
 use glam::{Affine3A, Quat, Vec3};
 use rapier3d::dynamics::SpringCoefficients;

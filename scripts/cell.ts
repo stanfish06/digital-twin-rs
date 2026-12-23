@@ -1,5 +1,5 @@
 // Runs the handling cell of a dt-runtime started with --cell, --render and documents/physics.json
-// (record D38) over the API, as a line controller would: it starts and stops the belt, moves the
+// (record D47) over the API, as a line controller would: it starts and stops the belt, moves the
 // robot through its joint signals and switches the gripper. The runtime decides what the belt
 // carries, what the gripper holds and what it drops.
 //
