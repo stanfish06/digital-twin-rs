@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh.md)
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D38, D45 and D46 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
+Records D1 to D38, D41, D45 and D46 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
 
 ## Scope
 
@@ -301,6 +301,7 @@ GPU memory is a set of fixed pools with least-recently-used eviction. Uploads st
 - **Streaming (D8, planned).** The runtime streams COPC: octree nodes are fetched by byte range, decoded on worker threads, and selected each frame by projected point spacing until a point budget is spent. A compute rasterizer is a `Native` fast path.
 - **Splats (D9).** `dt-io` reads PLY, SPZ and glTF `KHR_gaussian_splatting` into one chunked GPU layout, natively and in the browser. `Renderer::set_splats` takes the buffers and their placements. Each frame the CPU culls chunks, a compute pass projects their splats, a GPU radix sort orders them over all placements, and indexed quads blend back to front, hidden by the depth of parts and scans. The result is composited into HDR, and where splats cover most of a pixel their mean depth is written.
 - **Splats in the viewer.** `SplatManager` follows the document's `splats` as `ScanManager` does its scans, and writes `splat/<id>/loaded` and `splat/<id>/count`. `Assets` holds both.
+- **Live layers (D41).** `dt_data::Layers` holds the shapes that programs send; the hub and each viewer's `World` have one and pass changes on. `LayerManager` turns shapes into splats, a limited number per frame, and draws them all as the last placement of `set_splats`. The runtime's snapshots do the same without the limit.
 - **Picking.** Points resolve to the point's index in the source file and its f64 source coordinate. Where splats cover most of the pixel, a pass that runs only for picks lists the splats over it and names the one that adds the most light.
 
 ## UI
@@ -459,6 +460,7 @@ flowchart LR
 | `dt.part.click` | `part_id` (null on empty space), `instance`, `position`, `pixel` |
 | `dt.scan.click` | `scan`, `source`, `point` (index in the source file), `source_position`, `position`, `normal`, and `rgb`, `intensity`, `class` where the scan has them |
 | `dt.splat.click` | `splats`, `source`, `splat` (index in the source file), `source_position`, `position` (its center), `hit` (the clicked place), `opacity`, `rgb` |
+| `dt.layer.click` | `layer`, `shape`, `position` (D41) |
 | `dt.map.click` | `panel`, `node`, `map` (the file), `place` and `place_index`, `object` (name of the clicked node), `position`, `source_position` (in the file) (D46) |
 | `dt.part.hover` | `part_id`; sent when the hovered part changes |
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
@@ -500,6 +502,7 @@ The control plane is REST with JSON. The implemented routes are marked built in 
 | `/v1/model/meshes`, `/v1/model/meshes/{name}` | Built: the mesh list with counts and boxes, and one mesh as binary glTF |
 | `/v1/snapshots` | Built: `POST` renders a PNG of a named view, a fitted subsystem or a given camera with live state; `GET` lists the views and the renderer's status (D34, runtime started with `--render`) |
 | `/v1/physics`, `/v1/physics/contacts` | Built: simulation status and the pairs touching now with their forces; `POST /v1/physics:impulse` and `:reset` act on dynamic bodies (D35) |
+| `/v1/layers`, `/v1/layers/{id}`, `/v1/layers:schema` | Built: layers of shapes that a program draws in every viewer: read, replace, change and remove, and the JSON Schema of a shape (D41) |
 | `/v1/sinks/{id}` | Event sinks |
 | `/v1/commands` | Write-back allow list and requests |
 | `/v1/stream` | Built: WebSocket upgrade for the data plane |
@@ -508,7 +511,7 @@ The data plane is one WebSocket per client.
 
 | Frame | Encoding | Content |
 |---|---|---|
-| Control | Text, JSON | `hello` with role, signal filter, event patterns and maximum rate; `write`, `catalog`, `document`, `error` |
+| Control | Text, JSON | `hello` with role, signal filter, event patterns and maximum rate; `write`, `layer` (a change), `catalog`, `document`, `layers` (changes, to viewers), `error` |
 | Signal batch | Binary: 1-byte opcode, u32 stream id, Arrow IPC message | Columns `signal_id: u32`, `time_ns: i64`, `quality: u8` and `value: f64` |
 | Event | Text, JSON | `id`, `source`, `type`, `time`, `data` |
 

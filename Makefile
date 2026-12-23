@@ -100,6 +100,7 @@ CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
 CHECK_STYLES := $(RUN) deno run --allow-read scripts/check-styles.ts
 CHECK_SCAN := $(RUN) deno run --allow-read scripts/check-scan.ts
 CHECK_SPLAT := $(RUN) deno run --allow-read scripts/check-splat.ts
+CHECK_LAYERS := $(RUN) deno run --allow-read --allow-net --allow-write scripts/check-layers.ts
 COMPARE_SHOTS := $(RUN) deno run --allow-read scripts/compare-shots.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
@@ -165,6 +166,20 @@ SPLAT_CAMERAS = --camera front:97.5,62.5,2.4,102.5,68.3,1.2 --camera close:100.9
 SPLAT_PICK ?= 760,480
 SPLAT_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(SPLAT_CAMERAS) --views $(SPLAT_VIEWS) --frames 90 --probe 24 --connect $(STREAM) --pick $(SPLAT_PICK)
 SPLAT_SHELL := assets/scans/seashell/seashell_v4.spz
+# Live layers (record D41): shapes that scripts/layer-agent.ts draws, seen from above, from the side and
+# from behind a column.
+LAYERS_VIEWS ?= scene,low,behind
+LAYERS_CAMERAS = --camera scene:99.7,64.4,2.7,102.6,68.1,0.8 --camera low:102.4,64.4,1.3,102.4,68.2,0.9 --camera behind:94.6,73.5,1.6,99.5,69.04,1.1
+LAYERS_PICK ?= 850,430
+LAYERS_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(LAYERS_CAMERAS) --views $(LAYERS_VIEWS) --frames 90 --probe 30 --connect $(STREAM) --pick $(LAYERS_PICK)
+# Runtime that also renders snapshots, and the agent, which draws before a viewer joins.
+define layers_agent
+	./target/release/dt-runtime --listen $(API) --parts $(VIEW_PARTS) --render & rt=$$!; \
+	trap 'kill $$ag $$rt 2>/dev/null || true' EXIT; \
+	$(CHECK_SNAPSHOT) --url http://$(API) --wait; \
+	$(DENO) --allow-write scripts/layer-agent.ts --api http://$(API) $(1) & ag=$$!; \
+	sleep 2
+endef
 # Runtime, signals and event log of a map run into shots/$(1).
 define map_run
 	./target/release/dt-runtime --listen $(API) --document $(MAP) & rt=$$!; \
@@ -543,6 +558,31 @@ splat-viewer: splat-assets ## Interactive viewer with the two seashells: starts 
 	./target/release/dt-runtime --listen $(API) --document $(SPLAT) & rt=$$!; \
 	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(SPLAT_CAMERAS) --view front --connect $(STREAM) $(ARGS)
+
+.PHONY: layers-check
+layers-check: ## Shapes that an agent draws in the running twin (D41): runtime, scripts/layer-agent.ts as the agent, native shots with a click; passes when pixels show the shapes that a ray tracer finds, CAD and shapes hide each other, the agent answers the click, a snapshot shows the shapes and frames stay in budget (shots/layers-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/layers-native
+	@set -e; \
+	$(call layers_agent,--log shots/layers-native/agent.jsonl); \
+	$(RUN) ./target/release/dt-viewer $(LAYERS_ARGS) --shots shots/layers-native $(ARGS); \
+	$(CHECK_LAYERS) shots/layers-native --api http://$(API) --views $(LAYERS_VIEWS) --pick $(LAYERS_PICK)
+
+.PHONY: layers-check-web
+layers-check-web: web-viewer ## layers-check with the viewer in Chromium (shots/layers-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/layers-web
+	@set -e; \
+	$(call layers_agent,--log shots/layers-web/agent.jsonl); \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(LAYERS_ARGS) --shots layers-web $(ARGS)"; \
+	$(CHECK_LAYERS) shots/layers-web --api http://$(API) --views $(LAYERS_VIEWS) --pick $(LAYERS_PICK)
+
+.PHONY: layers-viewer
+layers-viewer: ## Interactive viewer in which a scripted agent draws: click a shape and the agent answers (send your own shapes to http://127.0.0.1:8320/v1/layers, described at /v1/layers:schema)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(call layers_agent); \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(LAYERS_CAMERAS) --view scene --connect $(STREAM) $(ARGS)
 
 .PHONY: map-ready
 map-ready: ## Write the generated factory as a textured site map (assets/scans/map/factory.glb), the test data of the map targets

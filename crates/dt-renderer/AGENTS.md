@@ -27,7 +27,7 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - Materials are object-space procedural patterns with no UVs (D19). Pattern detail fades with the pixel footprint and its lost slope variance goes into roughness; keep that when adding a pattern.
 - Shadow cascades reuse the cluster cull path in orthographic mode (`camera.proj.x = 1`) with their own, smaller list set (D20).
 - `Renderer` keeps a CPU copy of the instance buffer for hidden-bit uploads. Write instance records only through `set_instances` and `set_styles`, which keep the copy in sync.
-- `undo_pbr_neutral` in `tone.wgsl` inverts `pbr_neutral` beside it. Change both together.
+- `undo_pbr_neutral` in `tone.wgsl` inverts `pbr_neutral` beside it. Change both together. Bright, saturated splat and scan colors are negative channels in HDR.
 - `splat.wgsl` converts 16-bit floats by hand: `unpack2x16float` and `pack2x16float` are missing on some Vulkan drivers, and the shader test refuses them.
 - The splat pick lists the splats under the pixel before splats write their depth, since the scene can hide some of them only by the depth from before.
 - A rendering change is handed over with viewer screenshots of the affected views, native and Chromium (`docs/testing.md` (Rules)).

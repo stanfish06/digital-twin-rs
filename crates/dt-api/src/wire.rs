@@ -1,6 +1,6 @@
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, UInt8Array, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
-use dt_data::{Document, Event, Quality, Sample};
+use dt_data::{Document, Event, LayerChange, Quality, Sample};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -53,6 +53,11 @@ pub enum ClientMsg {
     Event {
         event: Event,
     },
+    /// Draws, changes or removes shapes of a live layer (record D41). The server answers a change it
+    /// refuses with `ServerMsg::Error`.
+    Layer {
+        change: LayerChange,
+    },
 }
 
 fn default_rate() -> f32 {
@@ -69,6 +74,10 @@ pub enum ServerMsg {
     /// The current document (bindings, panels, rules); replaces any earlier one.
     Document {
         document: Box<Document>,
+    },
+    /// What changed in the live layers since the last such frame; all of them in the first one.
+    Layers {
+        changes: Vec<LayerChange>,
     },
     Event {
         event: Event,

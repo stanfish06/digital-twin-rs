@@ -2900,6 +2900,12 @@ impl Renderer {
         true
     }
 
+    /// A pick was drawn and its answer is on the way. Replacing splats or scans now makes the next
+    /// frame draw it again.
+    pub fn reading_pick(&self) -> bool {
+        matches!(self.pick_state, PickState::Mapping(..))
+    }
+
     /// Call after submitting the encoder from `encode`: starts the pick readback, if any.
     pub fn after_submit(&mut self) {
         let PickState::Requested(x, y) = self.pick_state else {
