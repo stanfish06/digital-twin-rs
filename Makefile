@@ -139,6 +139,10 @@ PARTICLES_VIEWS ?= closeup,aisle,mezzanine,overview
 PARTICLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views $(PARTICLES_VIEWS) --frames 90 --connect $(STREAM)
 # The panel style presets (D36): one panel in every look, and a click on a motor.
 STYLES_GEN = --mode factory --hz 30 --seconds 60
+# Test scans: a room (E57) and a site model (LAZ).
+SCAN_ROOM := assets/scans/tls-smf/stage2_no_wall
+SCAN_SITE := assets/scans/pdal/stadium-utm
+SCAN_CONVERT = $(CARGO) run -q --release -p dt-io --features convert --bin scan-convert --
 STYLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 120 --connect $(STREAM) --pick $(PICK)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
@@ -400,6 +404,28 @@ particles-viewer: ## Interactive GPU particle simulation: starts runtime, signal
 	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode particles --hz 30 > /dev/null & gen=$$!; \
 	sleep 1; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --connect $(STREAM) $(ARGS)
+
+# Point clouds (record D45). Downloads land in assets/scans (gitignored).
+$(SCAN_ROOM).e57:
+	@mkdir -p $(@D)
+	curl -fL --retry 3 -o $@.part "https://zenodo.org/records/22590752/files/stage2_no_wall.e57?download=1" && mv $@.part $@
+
+$(SCAN_SITE).laz:
+	@mkdir -p $(@D)
+	curl -fL --retry 3 -o $@.part https://media.githubusercontent.com/media/PDAL/data/main/autzen/stadium-utm.laz && mv $@.part $@
+
+.PHONY: scan-assets
+scan-assets: $(SCAN_ROOM).e57 $(SCAN_SITE).laz ## Download the test scans into assets/scans: a laser-scanned room (74 MB, Zenodo 22590752) and a lidar stadium (3 MB, PDAL), both CC BY 4.0
+
+.PHONY: scan-convert
+scan-convert: ## Fit a point cloud with disks for the browser: SRC=file.e57|.las|.laz|.ply [ARGS="--spacing 0.005"]; writes a .dtscan beside it
+	@test -n "$(SRC)" || { echo 'usage: make scan-convert SRC=path/to/cloud.e57'; exit 2; }
+	$(SCAN_CONVERT) $(SRC) $(ARGS)
+
+.PHONY: scan-ready
+scan-ready: scan-assets
+	$(SCAN_CONVERT) $(SCAN_ROOM).e57
+	$(SCAN_CONVERT) $(SCAN_SITE).laz
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000

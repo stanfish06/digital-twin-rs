@@ -1062,6 +1062,7 @@ Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-sp
 
 ```claim
 decision D45
+  at crates/dt-io/src/fit.rs "fn frame"
   at crates/dt-renderer/src/scan.rs "fn keep"
   at crates/dt-renderer/src/shaders/scan.wgsl "fn undo_pbr_neutral"
 ```
