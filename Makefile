@@ -131,6 +131,11 @@ PHYSICS_API ?= 127.0.0.1:8323
 PHYSICS_DOC ?= crates/dt-runtime/documents/physics.json
 CHECK_PHYSICS := $(RUN) deno run --allow-net --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
 CHECK_PHYSICS_VIEWER := $(RUN) deno run --allow-net --allow-read --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
+CELL_API ?= 127.0.0.1:8324
+CELL := $(RUN) deno run --allow-net --allow-write scripts/cell.ts --url http://$(CELL_API)
+CELL_VIEWER := $(RUN) deno run --allow-net --allow-read --allow-write scripts/cell.ts --url http://$(CELL_API)
+CELL_VIEW = --parts $(PHYSICS_PARTS) --cell --connect ws://$(CELL_API)/v1/stream
+CELL_SHOT = --width 1280 --height 720 --views look --pick 640,360 --frames 30
 PHYSICS_VIEW = --parts $(PHYSICS_PARTS) --connect ws://$(PHYSICS_API)/v1/stream
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
@@ -306,6 +311,35 @@ physics-viewer: ## Interactive rigid bodies: runtime with documents/physics.json
 	$(CHECK_PHYSICS) --wait; \
 	look=$$($(CHECK_PHYSICS) --look); \
 	$(RUN) ./target/release/dt-viewer $(PHYSICS_VIEW) --look="$$look" $(ARGS)
+
+.PHONY: cell-check
+cell-check: ## Handling cell run: runtime with documents/physics.json and a PHYSICS_PARTS factory with --cell, driven over the API; passes when the belt brings a crate at its speed, the robot puts it on the pallet and its gripper reads the weight, and a crate over the gripper's limit stays on the belt or drops, and a viewer's panel buttons open the gripper and start the belt (shots/cell)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/cell/robot shots/cell/belt
+	@set -e; \
+	$(CELL) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(CELL_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --cell --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(CELL) --wait; \
+	kill -0 $$rt; \
+	$(CELL) --out shots/cell $(ARGS); \
+	look=$$($(CELL) --look robot); \
+	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(CELL_SHOT) --press gripper:2.2 --shots shots/cell/robot; \
+	look=$$($(CELL) --look belt); \
+	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(CELL_SHOT) --press belt:1.2 --shots shots/cell/belt; \
+	$(CELL_VIEWER) --viewer --out shots/cell
+
+.PHONY: cell-viewer
+cell-viewer: ## Interactive handling cell: the cycle repeats in a viewer window; click the robot's base for its gripper's load and limit, a roller for the belt's speed
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(CELL) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(CELL_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --cell --render & rt=$$!; \
+	trap 'kill $$rt $$play 2>/dev/null || true' EXIT; \
+	$(CELL) --wait; \
+	look=$$($(CELL) --look robot); \
+	$(CELL) --play & play=$$!; \
+	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(ARGS)
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)

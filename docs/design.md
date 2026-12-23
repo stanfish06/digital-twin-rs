@@ -49,6 +49,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
+| D47 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -634,7 +635,7 @@ Alternatives:
 
 - Callbacks owned by each widget: behavior would live in code only, the runtime could not change it, and a value one widget produces would have no path to another widget or to a binding.
 
-Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events. The runtime's physics thread is one such reader: it runs the actions of a pressed button that set an input of its own forces (D37).
+Consequences: one place sees every event, in order, for both local behavior and the outside sinks. Rules cover the common cases without code; anything else is a Rust hook. Values written by actions stay in the viewer: they are not sent to the runtime as signal writes, which keeps D16 (no write-back by default). External systems learn about them from the `dt.ui.button` events. The runtime's physics thread is one such reader: it runs the actions of a pressed button that set an input of its own forces, surfaces and holds (D37, D47).
 
 Sources: [research/ui-layer.md](research/ui-layer.md) (section 8).
 
@@ -1010,7 +1011,7 @@ Decision: a document's `physics` entry lists `forces` on dynamic bodies, evaluat
 - **Stability.** Forces are held constant over a step, so a stiff spring gains energy each step. An entry whose springs exceed `MAX_SPRING_LOAD` on a body is refused with the ratio. At 60 Hz a spring at the center of mass may reach 3 600 N/m per kg. Drag too strong for the step is scaled down to approach its balance without passing it. Stiffer ties belong in the solver as joints.
 - **Sleep.** A body wakes when its total force changes, so a crate held by friction under a steady push sleeps. A body that nothing carries stays awake until its forces balance within 0.01 m/s² and its torques within 0.01 rad/s².
 - **Readings.** `force` on `dt.contact.begin` and in `/v1/physics/contacts`, and their sum per body as `physics/{part}/force`: the weight of a crate at rest. A body entry's `force_limit` emits `dt.force.over`, and `dt.force.clear` below 90% of it; `physics.rules` run on both.
-- **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force. No other signal is written, so D16 holds.
+- **Control.** Viewers send `dt.ui.button` but keep what the button writes (D23). The physics thread looks the button up in its own document and runs only the actions that set an input of a force, a surface or a hold (D47). No other signal is written, so D16 holds.
 
 Alternatives:
 
@@ -1171,4 +1172,39 @@ decision D46
   at crates/dt-renderer/src/map.rs "pub struct MapPass"
   at crates/dt-viewer/src/map.rs "pub fn click"
   at crates/dt-ui/src/lib.rs "pub fn set_map"
+```
+
+## D47. Belts as moving surfaces and grippers as compliant holds with a limit
+
+Context: a line moves parts with conveyors and grippers. Turning every roller as a kinematic body would carry a crate, but a step visits each moving body (D35), so every roller in the hall would count. A gripper that is too weak has to lose its load, so the twin must know the force it carries.
+
+Decision: two more fields of the `physics` entry, evaluated by the runtime before each step.
+
+- **Surfaces.** A body entry's `surface` is a velocity in m/s in the part's axes. The body stays where it is and its contacts drag what touches them at that speed, up to the friction limit. Only static and kinematic bodies take one.
+- **Holds.** A `holds` entry names the holders (`by`), what they may take, a `when` signal, a `reach` and optionally a `limit` in N. When the signal goes on, a holder ties the nearest free body within reach to itself with a fixed joint where it is. It lets go when the signal goes off, and when its load passes the limit; then it takes nothing until the signal has gone off.
+- **Give.** The joint is a critically damped 10 Hz spring, like pads or suction cups. A held body sags 7 mm under its weight.
+- **Load.** The force comes from the balance of the held body: change of momentum less weight, applied forces and contact normal forces. The limit and the `load` signal use its average over 0.1 s.
+- **Events.** `dt.hold.begin` and `dt.hold.end` name both parts; the end gives its `reason` (`release`, `over`, `reset`) and the load. `physics.rules` run on both.
+
+Alternatives:
+
+- Attaching a held part by setting its parent, as viewers draw mounts: it could not be too heavy, swing, or be knocked off.
+- A rigid joint: a crate still on the belt, pressed 0.1 mm down by the arm, read hundreds of newtons and was dropped at once.
+- The joint's own impulse as the reading: the solver keeps only the last substep's, which misses the holder's change of speed.
+- The limit on single steps: a controller writes joint signals by its own clock, so some steps get no new target and the next gets two. With 2 of 20 writes late, a 162 N crate peaked at 427 N in one step and 226 N averaged.
+
+Consequences: bodies on a moving surface and held bodies stay awake. The load counts friction on what a held body still touches. An arm does not feel its load; it goes where its signals say. `{root.n}` works in hold signals but not in panels, so a robot's panel opens from its base. The generated factory has a cell to try this on: `--cell` adds two crates and a pallet at robot 0 of line 0, off by default so part ids stay as they were.
+
+```claim
+fun hold_owner() -> process
+decision D47
+  infer hold_owner(runtime)
+  infer hold_joint(compliant)
+  infer hold_load(averaged)
+  infer belt_motion(contact_surface)
+  require hold_owner(?p) => physics_owner(?p)
+  at crates/dt-data/src/handling.rs "pub struct HoldSpec"
+  at crates/dt-sim/src/rigid.rs "fn modify_solver_contacts("
+  at crates/dt-sim/src/rigid.rs "const HOLD_HZ: f32 = 10.0;"
+  at crates/dt-runtime/src/physics.rs "const GRIP_AVERAGE_S: f32 = 0.1;"
 ```

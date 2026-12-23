@@ -1,15 +1,16 @@
 //! Rigid-body simulation of the document's `physics` entry (record D35) on its own thread.
 //!
 //! The thread copies the hub's signals, evaluates the document's motions to pose kinematic
-//! bodies and its `forces` (record D37) on dynamic ones, steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
+//! bodies, its `forces` (record D37) on dynamic ones and its belts and `holds` (record D47), steps a `dt_sim::rigid::RigidWorld` at the entry's fixed rate in real time, and
 //! - publishes `dt.contact.begin` and `dt.contact.end` on the hub's event stream, and
 //!   `dt.force.over` and `dt.force.clear` for bodies with a `force_limit`,
+//! - publishes `dt.hold.begin` and `dt.hold.end` and writes the force each hold carries,
 //! - runs the entry's rules on them, writing signals in the hub,
 //! - writes each moved dynamic body's pose (`physics/<part>/x` ... `/qw`, which viewers read
 //!   through a motion `pose` step), each body's count of touching bodies
 //!   (`physics/<part>/contacts`) and the sum of its contact forces (`physics/<part>/force`),
 //! - runs the `set` and `toggle` actions of buttons pressed in viewers whose signal is an input
-//!   of a force; a viewer writes its own store only,
+//!   of a force, belt or hold; a viewer writes its own store only,
 //! - answers the impulse and reset commands of `dt_api::physics` between steps and publishes its
 //!   status and contact list there.
 //!
@@ -22,8 +23,8 @@ use dt_api::physics::{
 use dt_api::server::Hub;
 use dt_data::{
     Action, BodyKind, CONTACTS_SIGNAL, Catalog, Document, EndNow, Event, FORCE_SIGNAL, ForceNow, Forces, Frame,
-    KindSpec, Model, MotionPart, Motions, Node, POSE_FIELDS, PanelSpec, PhysicsSpec, Rule, Sample, SignalId, Store,
-    Subject, expand,
+    HoldNow, Holds, KindSpec, Model, MotionPart, Motions, Node, POSE_FIELDS, PanelSpec, PhysicsSpec, Rule, Sample,
+    SignalId, Store, Subject, Surfaces, expand,
 };
 use dt_sim::Scheduler;
 use dt_sim::rigid::{
@@ -66,6 +67,22 @@ struct Part {
     name: String,
 }
 
+/// Time constant of a grip's load, s. Controllers write joint signals by their own clock, so some
+/// steps see no new target and the next sees two; the arm's jerk loads single steps with several
+/// times the weight of what it carries.
+const GRIP_AVERAGE_S: f32 = 0.1;
+
+/// A holder of the entry's `holds` between steps.
+struct Grip {
+    body: Option<BodyId>,
+    /// It lost its body to the limit and waits for its signal to go off.
+    spent: bool,
+    /// Force it carries, N, averaged over `GRIP_AVERAGE_S`.
+    load: f32,
+    /// Force last written, N.
+    written: f32,
+}
+
 /// A world built from one physics entry.
 struct Running {
     spec: PhysicsSpec,
@@ -77,7 +94,10 @@ struct Running {
     body_of: HashMap<usize, BodyId>,
     kinematic: Vec<BodyId>,
     forces: Forces,
-    /// Paths of the signals the forces read, which viewer buttons may set.
+    surfaces: Surfaces,
+    holds: Holds,
+    grips: Vec<Grip>,
+    /// Paths of the signals the forces, surfaces and holds read, which viewer buttons may set.
     inputs: HashSet<String>,
     /// Bodies with a `force_limit`: the limit in N and whether the force is over it.
     limits: Vec<(BodyId, f32, bool)>,
@@ -257,6 +277,11 @@ impl Sim {
                 write_pose(id, &self.model.rest()[part], &mut writes);
             }
         }
+        for (h, grip) in old.grips.iter().enumerate() {
+            if grip.written != 0.0 {
+                writes.push(sample(old.holds.load(h).to_string(), 0.0));
+            }
+        }
         if !writes.is_empty() {
             self.hub.write(&writes);
         }
@@ -281,9 +306,11 @@ impl Sim {
         }
         let resolved = spec.resolve(&parts, &moved)?;
         let forces = Forces::resolve(&spec.forces, &parts, &resolved, &mut self.catalog)?;
-        let inputs = forces
-            .signals()
-            .into_iter()
+        let surfaces = Surfaces::resolve(&spec, &parts, &resolved, &mut self.catalog)?;
+        let holds = Holds::resolve(&spec.holds, &parts, &resolved, &mut self.catalog)?;
+        let inputs = (forces.signals().into_iter())
+            .chain(surfaces.signals())
+            .chain(holds.signals())
             .filter_map(|id| self.catalog.path(id).map(str::to_owned))
             .collect();
         let mut problems: Vec<String> = resolved
@@ -295,6 +322,12 @@ impl Sim {
                     .empty
                     .iter()
                     .map(|id| format!("force entry {id:?} selects no part")),
+            )
+            .chain(
+                holds
+                    .empty
+                    .iter()
+                    .map(|id| format!("hold entry {id:?} has no part to hold or be held")),
             )
             .collect();
         let mut world = RigidWorld::new(RigidConfig {
@@ -349,6 +382,14 @@ impl Sim {
             problems.push("some kinematic bodies have no motion and stay at rest".into());
         }
         let n = bodies.len();
+        let grips = (0..holds.len())
+            .map(|_| Grip {
+                body: None,
+                spent: false,
+                load: 0.0,
+                written: 0.0,
+            })
+            .collect();
         Ok(Running {
             scheduler: Scheduler::new(1.0 / spec.rate_hz, MAX_SUBSTEPS),
             spec,
@@ -359,6 +400,9 @@ impl Sim {
             body_of,
             kinematic,
             forces,
+            surfaces,
+            holds,
+            grips,
             inputs,
             limits,
             counts: vec![0; n],
@@ -419,7 +463,7 @@ impl Sim {
         Ok(())
     }
 
-    /// Runs the actions of buttons pressed in viewers that set an input of a force. Viewers keep
+    /// Runs the actions of buttons pressed in viewers that set an input of a force, belt or hold. Viewers keep
     /// what their buttons write to themselves, so other signals stay as they are.
     fn buttons(&mut self) {
         use tokio::sync::broadcast::error::TryRecvError;
@@ -501,13 +545,41 @@ impl Sim {
                 .into_iter()
                 .map(|(_, b, f)| (BodyId(b as u32), force(&r.world, BodyId(b as u32), f)))
                 .collect();
+            for (b, v) in r.surfaces.evaluate(t, dt as f64, &self.store) {
+                r.world.set_surface(BodyId(b as u32), v.into());
+            }
             let t0 = Instant::now();
+            let on = r.holds.evaluate(t, dt as f64, &self.store);
+            let mut handled = grip(r, &on);
             r.world.apply_forces(&now);
             let events = r.world.step();
             if r.times.len() == TIMES {
                 r.times.pop_front();
             }
+            handled.extend(check_grips(r, &on, dt));
             r.times.push_back(t0.elapsed().as_secs_f32() * 1e3);
+            for g in handled {
+                let by = BodyId(r.holds.by(g.holder) as u32);
+                let mut data = serde_json::json!({
+                    "by": body_ref(&self.parts, r, by),
+                    "body": body_ref(&self.parts, r, g.body),
+                    "limit": on[g.holder].limit,
+                    "sim_time": r.world.time(),
+                });
+                let kind = match g.end {
+                    None => "dt.hold.begin",
+                    Some((reason, force)) => {
+                        data["reason"] = reason.into();
+                        data["force"] = force.into();
+                        "dt.hold.end"
+                    }
+                };
+                let event = Event::now(SOURCE, self.seq, kind, data);
+                self.seq += 1;
+                let parts = [by, g.body].map(|b| r.bodies[b.0 as usize].0);
+                run_rules(&r.spec.rules, &event, &parts, &self.parts, &self.hub, &mut writes);
+                self.hub.publish(event);
+            }
             for e in events {
                 let (kind, a, b, data) = match e {
                     ContactEvent::Begin(c) => (
@@ -581,10 +653,15 @@ impl Sim {
         let loads = r.world.loads();
         for (b, was) in r.loads.iter_mut().enumerate() {
             let now = loads.get(&BodyId(b as u32)).copied().unwrap_or(0.0);
-            // Back to 0 is always written: nothing carries the body any more.
-            if (now - *was).abs() > FORCE_EPS.max(FORCE_REL * was.abs()) || (now == 0.0 && *was != 0.0) {
+            if force_changed(now, *was) {
                 *was = now;
                 writes.push(sample(part_path(FORCE_SIGNAL, &self.parts[r.bodies[b].0]), now as f64));
+            }
+        }
+        for (h, g) in r.grips.iter_mut().enumerate() {
+            if force_changed(g.load, g.written) {
+                g.written = g.load;
+                writes.push(sample(r.holds.load(h).to_owned(), g.load as f64));
             }
         }
         for (b, (c, w)) in r.counts.iter().zip(r.written.iter_mut()).enumerate() {
@@ -674,6 +751,89 @@ impl Sim {
             None => log::debug!("physics: off"),
         }
     }
+}
+
+/// Whether a force signal at `was` is written again. Back to 0 always is: nothing carries the
+/// body any more.
+fn force_changed(now: f32, was: f32) -> bool {
+    (now - was).abs() > FORCE_EPS.max(FORCE_REL * was.abs()) || (now == 0.0 && was != 0.0)
+}
+
+/// A body a holder took or, with the reason and the force it carried, let go.
+struct Handled {
+    holder: usize,
+    body: BodyId,
+    end: Option<(&'static str, f32)>,
+}
+
+/// Lets go where a holder's signal went off, and takes the nearest free body in reach where it is on.
+fn grip(r: &mut Running, now: &[HoldNow]) -> Vec<Handled> {
+    let mut out = Vec::new();
+    let held: HashSet<BodyId> = r.world.held().map(|h| h.body).collect();
+    let mut taken = held.clone();
+    for (holder, (g, now)) in r.grips.iter_mut().zip(now).enumerate() {
+        match g.body {
+            // A reset let go of it.
+            Some(body) if !held.contains(&body) => {
+                g.body = None;
+                let end = Some(("reset", 0.0));
+                out.push(Handled { holder, body, end });
+            }
+            Some(body) if !now.on => {
+                r.world.release(body);
+                g.body = None;
+                let end = Some(("release", g.load));
+                out.push(Handled { holder, body, end });
+            }
+            _ => {}
+        }
+        g.spent &= now.on;
+        if !now.on || g.spent || g.body.is_some() {
+            continue;
+        }
+        let by = BodyId(r.holds.by(holder) as u32);
+        let near = (r.holds.takes(holder).iter())
+            .map(|&b| BodyId(b as u32))
+            .filter(|b| !taken.contains(b))
+            .filter_map(|b| Some((r.world.distance(by, b, r.holds.reach(holder))?, b)))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, body)) = near
+            && r.world.hold(by, body)
+        {
+            g.body = Some(body);
+            g.load = 0.0;
+            taken.insert(body);
+            out.push(Handled {
+                holder,
+                body,
+                end: None,
+            });
+        }
+    }
+    out
+}
+
+/// Updates each grip's load with the step of `dt` just taken and lets go of bodies over the limit.
+fn check_grips(r: &mut Running, now: &[HoldNow], dt: f32) -> Vec<Handled> {
+    let held: HashMap<BodyId, f32> = r.world.held().map(|h| (h.body, h.force)).collect();
+    let mut out = Vec::new();
+    for (holder, (g, now)) in r.grips.iter_mut().zip(now).enumerate() {
+        let Some(body) = g.body else {
+            g.load = 0.0;
+            continue;
+        };
+        let force = held.get(&body).copied().unwrap_or(0.0);
+        g.load += (force - g.load) * (1.0 - (-dt / GRIP_AVERAGE_S).exp());
+        if now.limit.is_some_and(|limit| g.load > limit) {
+            r.world.release(body);
+            g.body = None;
+            g.spent = true;
+            let end = Some(("over", g.load));
+            g.load = 0.0;
+            out.push(Handled { holder, body, end });
+        }
+    }
+    out
 }
 
 fn sample(path: String, value: f64) -> WriteSample {
@@ -862,9 +1022,13 @@ mod tests {
     use glam::Vec3A;
 
     fn setup() -> (Sim, Hub) {
+        setup_with(false)
+    }
+
+    fn setup_with(cell: bool) -> (Sim, Hub) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("documents/physics.json");
         let doc: Document = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let scene = crate::factory::scene(20000, 1, 8);
+        let scene = crate::factory::scene(20000, 1, 8, cell);
         let model = Model::new(crate::factory::model(scene)).unwrap();
         let hub = Hub::with_model(doc, model).unwrap();
         let (p, link) = dt_api::physics::link();
@@ -900,10 +1064,14 @@ mod tests {
         hub.value(&format!("physics/{part_id}/z"))
     }
 
-    /// Joint angles in degrees that turn robot `base`'s links level and point them along the
-    /// horizontal `dir`. Each link turns about its own y axis, the same axis for the whole arm,
-    /// so a link's tilt from vertical is the sum of the bends above it.
     pub(super) fn level_arm(model: &Model, base: usize, dir: Vec3) -> [f64; 6] {
+        arm(model, base, dir, [90.0; 5])
+    }
+
+    /// Joint angles in degrees that point robot `base` along the horizontal `dir` with its links
+    /// at `tilts` from vertical. Each link turns about its own y axis, the same axis for the whole
+    /// arm, so a link's tilt is the sum of the bends above it.
+    fn arm(model: &Model, base: usize, dir: Vec3, tilts: [f64; 5]) -> [f64; 6] {
         let mut links = Vec::new();
         let mut at = base;
         while let Some(next) = (0..model.parts()).find(|&i| model.mount(i) == Some(at) && model.family(i) == "robot") {
@@ -922,8 +1090,8 @@ mod tests {
         let mut above = 0.0;
         for (k, &l) in links.iter().enumerate() {
             let t = tilt(l);
-            j[k + 1] = if k == 0 { 90.0 - t } else { -(t - above) };
-            above = t;
+            j[k + 1] = tilts[k] - t - above;
+            above = tilts[k] - t;
         }
         let dir = Vec3A::from(dir);
         j[0] = d.cross(dir).z.atan2(d.dot(dir)).to_degrees() as f64;
@@ -1262,6 +1430,171 @@ mod tests {
         press(&hub, "nowhere", &[2, 0], id);
         run(&mut sim, 0.1);
         assert_eq!(hub.value(&format!("force/{id}/push")), Some(400.0));
+    }
+
+    /// Tilts that put a robot's gripper level, its tip `r` meters out and `h` above its first
+    /// joint: links 2 and 3 in line, the elbow up.
+    fn reach(r: f64, h: f64) -> [f64; 5] {
+        let (a, b) = (0.8, 0.9 + 0.7);
+        // The last two links and the gripper plates.
+        let r = r - (0.3 + 0.15 + 0.12);
+        let d = r.hypot(h);
+        assert!(d < a + b && d > b - a, "{r} {h} is out of reach");
+        let first = r.atan2(h) - ((a * a + d * d - b * b) / (2.0 * a * d)).acos();
+        let second = (r - a * first.sin()).atan2(h - a * first.cos());
+        [first, second, second, 90f64.to_radians(), 90f64.to_radians()].map(f64::to_degrees)
+    }
+
+    #[test]
+    fn a_belt_brings_crates_and_a_gripper_moves_one_and_drops_one_over_its_limit() {
+        let (mut sim, hub) = setup_with(true);
+        let mut rx = hub.subscribe_events();
+        let model = hub.model().unwrap();
+        let cell: Vec<usize> = (0..sim.parts.len())
+            .filter(|&i| sim.parts[i].name.starts_with("Line 0 handling cell"))
+            .collect();
+        let [small, large, pallet] = cell[..] else {
+            panic!("{cell:?}")
+        };
+        let base = (0..sim.parts.len())
+            .find(|&i| sim.parts[i].family == "robotbase")
+            .unwrap();
+        let n = sim.parts[base].n;
+        let link = (0..sim.parts.len()).find(|&i| model.mount(i) == Some(base) && model.family(i) == "robot");
+        let shoulder = model.rest()[link.unwrap()].translation;
+        let id = |i: usize| sim.parts[i].part_id;
+        let (small_id, large_id) = (id(small), id(large));
+        let write = |path: &str, v: f64| hub.write(&[sample(path.into(), v)]);
+        let pose = |i: usize, k: &str| hub.value(&format!("physics/{}/{k}", model.part_id(i)));
+        let grip = |what: &str| format!("gripper/{n}/{what}");
+        let joints = |j: [f64; 6]| {
+            let w: Vec<WriteSample> = j
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| sample(format!("robot/{n}/j{k}"), v))
+                .collect();
+            hub.write(&w);
+        };
+        // The gripper's tip along `dir`, `r` from the robot's axis at world height `z`.
+        let to = |dir: Vec3, r: f64, z: f64| arm(&model, base, dir, reach(r, z - shoulder.z as f64));
+        // Eased from one arm pose to the next, without a jump in speed.
+        let travel = |sim: &mut Sim, a: [f64; 6], mut b: [f64; 6], seconds: f64| {
+            b[0] = a[0] + (b[0] - a[0] + 180.0).rem_euclid(360.0) - 180.0;
+            let steps = (seconds * 60.0) as usize;
+            for i in 1..=steps {
+                let s = i as f64 / steps as f64;
+                let s = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s);
+                // Two writes in 20 come late, as from a controller with its own clock.
+                if i % 20 >= 2 || i == steps {
+                    joints(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * s));
+                }
+                run(sim, 1.0 / 60.0);
+            }
+            // The document smooths joint signals over 0.1 s.
+            run(sim, 0.7);
+            b
+        };
+        let (belt, side) = (Vec3::Y, Vec3::NEG_X);
+        let top = model.rest()[small].translation.z as f64;
+        let wait = to(belt, 1.5, top + 0.2);
+        joints(wait);
+        run(&mut sim, 3.0);
+
+        // The belt carries both; it stops when the small one is in front of the robot.
+        write("belt/speed", 0.5);
+        let bring = |sim: &mut Sim, i: usize| {
+            for _ in 0..60 * 20 {
+                run(sim, 1.0 / 60.0);
+                if pose(i, "x").is_some_and(|x| x >= shoulder.x as f64) {
+                    write("belt/speed", 0.0);
+                    run(sim, 1.5);
+                    return;
+                }
+            }
+            panic!("the belt did not bring part {i}: x {:?}", pose(i, "x"));
+        };
+        let from = pose(small, "x").unwrap_or(model.rest()[small].translation.x as f64);
+        write("belt/speed", 0.5);
+        run(&mut sim, 1.0);
+        let a = pose(small, "x").unwrap();
+        run(&mut sim, 2.0);
+        assert!((pose(small, "x").unwrap() - a - 1.0).abs() < 0.02, "2 s at 0.5 m/s");
+        assert!(a > from);
+        bring(&mut sim, small);
+        events(&mut rx);
+
+        // The small crate, 0.2 m from its middle to its side, goes to the pallet.
+        let out = (model.rest()[small].translation.y - shoulder.y) as f64;
+        let at = to(belt, out - 0.204 - 0.01, top + 0.2);
+        let mut arm_at = travel(&mut sim, wait, at, 1.0);
+        write(&grip("limit"), 300.0);
+        write(&grip("on"), 1.0);
+        run(&mut sim, 0.5);
+        let r = sim.running.as_ref().unwrap();
+        let weight = r.world.mass(r.body_of[&small]) as f64 * 9.81;
+        arm_at = travel(&mut sim, arm_at, to(belt, out - 0.214, top + 0.5), 1.5);
+        let load = hub.value(&grip("load")).unwrap();
+        assert!((load / weight - 1.0).abs() < 0.03, "{load} N of {weight} N");
+        assert!(pose(small, "z").unwrap() > top + 0.28);
+        // Over the conveyor's rail first, then down.
+        arm_at = travel(&mut sim, arm_at, to(side, out - 0.214, top + 0.5), 3.0);
+        let low = model.rest()[pallet].translation.z as f64 + 0.122 + 0.2;
+        arm_at = travel(&mut sim, arm_at, to(side, out - 0.214, low + 0.005), 2.5);
+        write(&grip("on"), 0.0);
+        run(&mut sim, 1.0);
+        assert_eq!(hub.value(&grip("load")), Some(0.0));
+        let on_pallet = |sim: &Sim| {
+            let r = sim.running.as_ref().unwrap();
+            let pair = (r.body_of[&small], r.body_of[&pallet]);
+            let hit = r
+                .world
+                .touching()
+                .find(|(c, _)| (c.a, c.b) == pair || (c.b, c.a) == pair);
+            hit.map_or(0.0, |(c, _)| c.force as f64)
+        };
+        assert!((on_pallet(&sim) / weight - 1.0).abs() < 0.05, "{} N", on_pallet(&sim));
+        let holds = |rx: &mut _| -> Vec<(String, u64, String)> {
+            events(rx)
+                .into_iter()
+                .filter(|e| e.kind.starts_with("dt.hold."))
+                .map(|e| {
+                    let reason = e.data["reason"].as_str().unwrap_or("").to_owned();
+                    (e.kind.clone(), e.data["body"]["part_id"].as_u64().unwrap(), reason)
+                })
+                .collect()
+        };
+        let begin = |id| ("dt.hold.begin".to_owned(), id, String::new());
+        let end = |id, why: &str| ("dt.hold.end".to_owned(), id, why.to_owned());
+        assert_eq!(holds(&mut rx), [begin(small_id), end(small_id, "release")]);
+        arm_at = travel(&mut sim, arm_at, to(side, 1.5, 0.9), 1.0);
+        arm_at = travel(&mut sim, arm_at, wait, 2.0);
+
+        // The large crate weighs more than the limit: it stays on the belt.
+        write("belt/speed", 0.5);
+        bring(&mut sim, large);
+        let at = to(belt, out - 0.306 - 0.01, top + 0.3);
+        arm_at = travel(&mut sim, arm_at, at, 1.0);
+        write(&grip("on"), 1.0);
+        run(&mut sim, 0.5);
+        let up = to(belt, out - 0.316, top + 0.6);
+        travel(&mut sim, arm_at, up, 1.5);
+        assert_eq!(holds(&mut rx), [begin(large_id), end(large_id, "over")]);
+        assert!((pose(large, "z").unwrap() - top).abs() < 0.02);
+        // With a higher limit it goes up, and falls once the limit drops under its weight.
+        arm_at = travel(&mut sim, up, at, 1.5);
+        write(&grip("on"), 0.0);
+        write(&grip("limit"), 800.0);
+        run(&mut sim, 0.2);
+        write(&grip("on"), 1.0);
+        run(&mut sim, 0.2);
+        arm_at = travel(&mut sim, arm_at, up, 1.5);
+        assert!(pose(large, "z").unwrap() > top + 0.28);
+        travel(&mut sim, arm_at, to(Vec3::new(-1.0, 1.0, 0.0), 1.9, top + 0.6), 1.5);
+        write(&grip("limit"), 400.0);
+        run(&mut sim, 3.0);
+        assert_eq!(holds(&mut rx), [begin(large_id), end(large_id, "over")]);
+        assert_eq!(hub.value(&grip("load")), Some(0.0));
+        assert!(pose(large, "z").unwrap() < top - 0.3, "it fell: {:?}", pose(large, "z"));
     }
 
     #[test]

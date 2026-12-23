@@ -18,6 +18,9 @@ struct Args {
     /// Dimension variants per part family.
     #[arg(long, default_value_t = 8)]
     variety: u32,
+    /// Add the handling cell to line 0.
+    #[arg(long)]
+    cell: bool,
 }
 
 fn main() {
@@ -28,6 +31,7 @@ fn main() {
         seed: a.seed,
         detail: a.detail,
         variety: a.variety,
+        cell: a.cell,
     });
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let size = s.bounds.1 - s.bounds.0;
