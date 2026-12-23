@@ -29,8 +29,6 @@ pub struct Prepared {
     meta: Meta,
     /// Mesh-space box of each mesh: min, max.
     mesh_boxes: Vec<(Vec3, Vec3)>,
-    /// Mesh of each instance.
-    instance_mesh: Vec<u32>,
 }
 
 impl Prepared {
@@ -46,7 +44,6 @@ impl Prepared {
             })
             .collect();
         Self {
-            instance_mesh: scene.instances.iter().map(|i| i.mesh).collect(),
             scene: render,
             meta,
             mesh_boxes,
@@ -118,7 +115,6 @@ struct Render {
     views: Vec<View>,
     instance_of: HashMap<u64, usize>,
     mesh_boxes: Vec<(Vec3, Vec3)>,
-    instance_mesh: Vec<u32>,
     /// The shot texture, kept while the size stays.
     target: Option<wgpu::Texture>,
     /// Hub catalog entries and store epoch copied so far.
@@ -166,7 +162,6 @@ impl Render {
             views: p.meta.views,
             instance_of,
             mesh_boxes: p.mesh_boxes,
-            instance_mesh: p.instance_mesh,
             target: None,
             catalog_seen: 0,
             epoch: 0,
@@ -304,7 +299,7 @@ impl Render {
     /// Writes every instance's style: its bindings' style, with the subject highlighted and the
     /// other parts faded or hidden as the shot asks. Without a subject, the bindings' style.
     fn restyle(&mut self, subject: Option<&[usize]>, others: Others, highlight: bool) {
-        let n = self.instance_mesh.len();
+        let n = self.twin.world.poses.len();
         let mut inside = vec![subject.is_none(); n];
         for &i in subject.unwrap_or(&[]) {
             inside[i] = true;
@@ -333,9 +328,9 @@ impl Render {
         self.renderer.set_styles(&self.queue, 0, &styles);
     }
 
-    /// Corners of instance `i`'s mesh box at its current pose.
+    /// Corners of the box of the mesh instance `i` has now, at its current pose.
     fn corners(&self, i: usize) -> [Vec3; 8] {
-        let (lo, hi) = self.mesh_boxes[self.instance_mesh[i] as usize];
+        let (lo, hi) = self.mesh_boxes[self.twin.world.mesh(i)];
         let pose = self.twin.world.poses[i];
         std::array::from_fn(|k| {
             let p = Vec3::new(

@@ -38,7 +38,10 @@ pub fn prepare(scene: &dt_scenegen::Scene) -> (RenderScene, Meta) {
         })
         .collect();
     let g = dt_renderer::build(&meshes, &instances, mats, &PrepOptions::default());
+    let parents: Vec<Option<u32>> = scene.instances.iter().map(|i| i.parent).collect();
+    let groups = (scene.groups.iter()).map(|g| (g.key.as_str(), g.groups.as_slice(), g.parts.as_slice()));
     let meta = Meta {
+        groups: dt_data::GroupKeys::new(&parents, groups),
         views: scene.views.clone(),
         families: scene
             .meshes
@@ -46,7 +49,7 @@ pub fn prepare(scene: &dt_scenegen::Scene) -> (RenderScene, Meta) {
             .map(|m| dt_scenegen::family(&m.name).to_owned())
             .collect(),
         meshes: scene.meshes.iter().map(|m| m.name.clone()).collect(),
-        parents: scene.instances.iter().map(|i| i.parent).collect(),
+        parents,
     };
     (g, meta)
 }

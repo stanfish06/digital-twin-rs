@@ -140,6 +140,22 @@ PHYSICS_API ?= 127.0.0.1:8323
 PHYSICS_DOC ?= crates/dt-runtime/documents/physics.json
 CHECK_PHYSICS := $(RUN) deno run --allow-net --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
 CHECK_PHYSICS_VIEWER := $(RUN) deno run --allow-net --allow-read --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
+CELL_API ?= 127.0.0.1:8324
+CELL := $(RUN) deno run --allow-net --allow-write scripts/cell.ts --url http://$(CELL_API)
+CELL_VIEWER := $(RUN) deno run --allow-net --allow-read --allow-write scripts/cell.ts --url http://$(CELL_API)
+CELL_VIEW = --parts $(PHYSICS_PARTS) --cell --connect ws://$(CELL_API)/v1/stream
+LINE_API ?= 127.0.0.1:8325
+LINE_DOC ?= crates/dt-runtime/documents/line.json
+# Crates in the stock of line 0, for the line runs.
+LINE_STOCK ?= 24
+LINE := $(RUN) deno run --allow-net --allow-read --allow-write scripts/line.ts --url http://$(LINE_API)
+LINE_SCENE = --parts $(PHYSICS_PARTS) --stock $(LINE_STOCK)
+# Variants the line study compares, the hours each run simulates (the file's when empty) and its folder.
+LINE_STUDY ?= crates/dt-runtime/documents/line-study.json
+LINE_HOURS ?=
+LINE_OUT ?= shots/line-study
+LINE_VIEW = $(LINE_SCENE) --connect ws://$(LINE_API)/v1/stream
+CELL_SHOT = --width 1280 --height 720 --views look --pick 640,360 --frames 30
 PHYSICS_VIEW = --parts $(PHYSICS_PARTS) --connect ws://$(PHYSICS_API)/v1/stream
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
@@ -326,6 +342,71 @@ physics-viewer: ## Interactive rigid bodies: runtime with documents/physics.json
 	$(CHECK_PHYSICS) --wait; \
 	look=$$($(CHECK_PHYSICS) --look); \
 	$(RUN) ./target/release/dt-viewer $(PHYSICS_VIEW) --look="$$look" $(ARGS)
+
+.PHONY: cell-check
+cell-check: ## Handling cell run: runtime with documents/physics.json and a PHYSICS_PARTS factory with --cell, driven over the API; passes when the belt brings a crate at its speed, the robot puts it on the pallet and its gripper reads the weight, a crate over the gripper's limit stays on the belt or drops, the press flattens a crate only over its force limit, and a viewer's panel buttons open the gripper, start the belt and drive the press (shots/cell)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/cell/robot shots/cell/belt shots/cell/press
+	@set -e; \
+	$(CELL) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(CELL_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --cell --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(CELL) --wait; \
+	kill -0 $$rt; \
+	$(CELL) --out shots/cell $(ARGS); \
+	look=$$($(CELL) --look robot); \
+	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(CELL_SHOT) --press gripper:2.2 --shots shots/cell/robot; \
+	look=$$($(CELL) --look belt); \
+	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(CELL_SHOT) --press belt:1.2 --shots shots/cell/belt; \
+	look=$$($(CELL) --look press); \
+	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(CELL_SHOT) --press press:2.2 --shots shots/cell/press; \
+	$(CELL_VIEWER) --viewer --out shots/cell
+
+.PHONY: cell-viewer
+cell-viewer: ## Interactive handling cell: the cycle repeats in a viewer window; click the robot's base for its gripper's load and limit, a roller for the belt's speed, the press's grey ram for its force
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(CELL) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(CELL_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --cell --render & rt=$$!; \
+	trap 'kill $$rt $$play 2>/dev/null || true' EXIT; \
+	$(CELL) --wait; \
+	look=$$($(CELL) --look robot); \
+	$(CELL) --play & play=$$!; \
+	$(RUN) ./target/release/dt-viewer $(CELL_VIEW) --look="$$look" $(ARGS)
+
+.PHONY: line-check
+line-check: ## Self-running line: runtime with documents/line.json and a PHYSICS_PARTS factory with a LINE_STOCK of crates; passes when crates come in at the set interval, the press flattens them, robots put them in their bins, a breakdown stops the press for its repair, a reset puts all back, and a viewer's buttons stop the infeed and a robot (shots/line)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/line/infeed shots/line/robot
+	@set -e; \
+	$(LINE) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(LINE_API) --document $(LINE_DOC) $(LINE_SCENE) --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(LINE) --wait; \
+	kill -0 $$rt; \
+	$(LINE) --out shots/line $(ARGS); \
+	look=$$($(LINE) --look infeed); \
+	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(CELL_SHOT) --press infeed:2.0 --shots shots/line/infeed; \
+	look=$$($(LINE) --look robot); \
+	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(CELL_SHOT) --press robot:2.0 --shots shots/line/robot; \
+	$(LINE) --viewer --out shots/line
+
+.PHONY: line-viewer
+line-viewer: ## Interactive line: it runs by itself in a viewer window; click a hood for its count and the infeed's rate, a roller for the belt's speed, the press's grey ram or a robot's base for what it did and its buttons
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(LINE) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(LINE_API) --document $(LINE_DOC) $(LINE_SCENE) --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(LINE) --wait; \
+	look=$$($(LINE) --look infeed); \
+	$(RUN) ./target/release/dt-viewer $(LINE_VIEW) --look="$$look" $(ARGS)
+
+.PHONY: line-study
+line-study: ## Compare variants of the line without a window: LINE_STUDY's scenarios over LINE_HOURS simulated hours each; prints parts per hour and where each station's time went, writes runs.csv and stations.csv to LINE_OUT, and passes when a run repeats exactly and only the change at the busiest station raises output
+	$(CARGO) build --release -p dt-runtime
+	$(RUN) ./target/release/dt-runtime --document $(LINE_DOC) $(LINE_SCENE) --study $(LINE_STUDY) $(if $(LINE_HOURS),--hours $(LINE_HOURS)) --repeat --out $(LINE_OUT)
+	$(if $(filter crates/dt-runtime/documents/line-study.json,$(LINE_STUDY)),deno run --allow-read scripts/check-study.ts --dir $(LINE_OUT))
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)

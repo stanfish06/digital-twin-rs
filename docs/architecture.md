@@ -42,9 +42,11 @@ section "Processes"
   depends D1
   depends D30
   depends D34
+  depends D42
   conclude frame_driver(native, stage)
   conclude frame_driver(browser, stage)
   conclude snapshot_owner(runtime)
+  conclude study_clock(unpaced)
 ```
 
 The target processes share one set of library crates. Today `dt-viewer` owns the native window, `dt-runtime` is the API server with optional offscreen snapshots and rigid-body contacts, and `dt-web` is the browser library; `dt-convert` is planned. A Rust application can also link the crates directly and skip `dt-runtime`.
@@ -52,7 +54,7 @@ The target processes share one set of library crates. Today `dt-viewer` owns the
 | Executable | Target | Role |
 |---|---|---|
 | `dt-convert` | native CLI | Converts source assets into packs and packed scans. It is the only process that links a CAD kernel. |
-| `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model, rigid-body contacts and offscreen rendering. Protocol adapters are planned. |
+| `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model, rigid-body contacts and offscreen rendering. With `--study` it compares variants of the document's line and ends (D42). Protocol adapters are planned. |
 | `dt-web` | wasm32 + WebGPU or WebGL2 | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
@@ -469,6 +471,10 @@ flowchart LR
 | `dt.contact.begin` | From the runtime (D35): `a`, `b` (part id, name, family, `n`, kind, mass of dynamic bodies), `point`, `normal` (a to b), `depth`, `speed`, `force` (N), `sim_time` |
 | `dt.contact.end` | From the runtime: `a`, `b`, `duration`, `sim_time` |
 | `dt.force.over`, `dt.force.clear` | From the runtime (D37): `body`, `force` and `limit` in N, `sim_time` |
+| `dt.hold.begin`, `dt.hold.end` | From the runtime (D47): `by`, `body`, `limit`, `sim_time`; the end adds `reason` (`release`, `over`, `reset`) and `force` |
+| `dt.flow.in`, `dt.flow.out` | From the runtime (D40): `at` (the gate or exit), `body`, `count`, `sim_time`; the way out adds `stay` (s) |
+| `dt.station.down`, `dt.station.up` | From the runtime (D48): `station`, `failures`, `sim_time`; a breakdown adds `repair` (s) |
+| `dt.shape.change` | From the runtime (D39): `body`, `stage` (0 is the part's own shape), `mesh`, `force`, `reason` (`yield`, `reset`), `sim_time` |
 | `dt.agent.report` | From an agent (D44), source `agent/<name>`: `agent`, `text`, and what woke it |
 
 ### API
@@ -642,25 +648,41 @@ section "Rigid bodies"
   depends D31
   depends D35
   depends D37
+  depends D47
+  depends D39
+  depends D40
+  depends D48
   conclude physics_owner(runtime)
   conclude contact_report(event_bus)
   conclude contact_test(exact_query)
   conclude free_body_pose(signals)
   conclude force_owner(runtime)
   conclude force_reading(solved_impulse)
+  conclude hold_owner(runtime)
+  conclude belt_motion(contact_surface)
+  conclude shape_owner(runtime)
+  conclude shape_state(stage_signal)
+  conclude flow_owner(runtime)
+  conclude flow_clock(simulation_time)
+  conclude line_control(runtime)
+  conclude station_link(signals)
+  at crates/dt-runtime/src/physics.rs "fn stations_run_the_line_break_down_and_repeat"
+  at crates/dt-runtime/src/physics.rs "fn crates_enter_the_line_at_their_interval_leave_at_its_end_and_enter_again"
+  at crates/dt-runtime/src/physics.rs "fn a_press_leaves_a_crate_whole_under_its_limit_and_flattens_it_in_stages_over_it"
+  at crates/dt-runtime/src/physics.rs "fn a_belt_brings_crates_and_a_gripper_moves_one_and_drops_one_over_its_limit"
   at crates/dt-runtime/src/physics.rs "fn an_arm_swung_through_the_fence_begins_and_ends_contacts_and_latches_the_fence_alarm"
 ```
 
-With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses and `forces` on dynamic bodies (D37), steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns pairs that start or stop touching and forces over a limit into events, rule writes and signals. No GPU; the browser build does not link rapier.
+With `--parts` and a document `physics` entry, `dt-runtime` runs a physics thread (D35). It evaluates motions into kinematic poses and `forces` on dynamic bodies (D37), moves belt surfaces, opens or closes `holds` (D47) and drives `slides` (D39), lets parts in at `sources` and out at `exits` (D40), reads `sensors` and runs `stations` (D48), steps `dt_sim::rigid::RigidWorld` at a fixed rate, and turns changes of contact and forces over a limit into events, rule writes and signals. A part squeezed past a stage of its `yields` entry takes that stage's mesh in every viewer too. The browser build does not link rapier.
 
 ```mermaid
 flowchart LR
   SIG["Hub signals"] --> W["RigidWorld.step"]
   CMD["impulse, reset"] --> W
-  BTN["dt.ui.button"] -->|"force inputs"| SIG
-  W --> EV["dt.contact.*, dt.force.*"]
+  BTN["dt.ui.button"] -->|"force, belt, hold, slide, source and station inputs"| SIG
+  W --> EV["dt.contact.*, dt.force.*, dt.hold.*, dt.shape.*, dt.flow.*, dt.station.*"]
   EV --> RU["rules"]
-  W --> OUT["contacts, forces, poses"]
+  W --> OUT["contacts, forces, poses, shapes"]
   RU --> SIG
   OUT --> SIG
 ```
@@ -668,12 +690,22 @@ flowchart LR
 | `physics` field | Meaning |
 |---|---|
 | `rate_hz`, `gravity` | Default 60 Hz (at most 1000) and `[0, 0, -9.81]` m/s² |
-| `bodies` | `id`, `select` (family, mesh glob, part ids), `kind` (`auto`, `static`, `kinematic`, `dynamic`), `density`, `friction`, `restitution`, `force_limit` (N) |
+| `bodies` | `id`, `select` (family, mesh glob, part ids, `group` key glob), `kind` (`auto`, `static`, `kinematic`, `dynamic`), `density`, `friction`, `restitution`, `force_limit` (N), `surface` (three amounts, m/s in the part's axes) |
 | `forces` | `id`, `select` (dynamic bodies) and one of `push` (`force`, `frame`, `at`), `spring` (`to` a `point` or `part`, `at`, `length`, `stiffness`, `damping`), `drag` (`flow`, `area`, `cd`, `density`) |
+| `holds` | `id`, `by` (holders), `take` (dynamic bodies), `when`, `reach` (m, default 0.02), `limit` (N), `load` (signal path, default `physics/{part}/hold`) |
+| `slides` | `id`, `select` (dynamic bodies), `axis`, `range` (m from rest), `to` (m), `speed` (m/s), `force` (N) |
+| `yields` | `id`, `select` (dynamic bodies), `axis` (default `z`), `stages` of `over` (N, rising) and `mesh` (name) |
+| `sources` | `id`, `take` (the pool, dynamic bodies), `by` (gates), `at`, `every` (s), `gap` (m, default 0.05), `when` |
+| `exits` | `id`, `by`, `zone` (`min`, `max` in the part's axes, m), `after` (s in the zone, default 0) |
+| `sensors` | `id`, `by`, `take` (dynamic bodies), `zone`, `signal` (path of the count) |
+| `stations` | `id`, `each` (sets of values for `{name}`), `when`, `steps`, `fails` (`after` busy s, `for` s) |
+| `steps` | One of `set` (signals), `until` (`signal` with `at_least` or `below`, `any`, `all`; `blocked_while`), `move` (pose) with `over` (s), `for` (s); `as`: `waiting`, `busy`, `blocked` |
+| `poses` | Signal values by pose name |
+| `defaults`, `seed` | Signals to write if they have no value; the start of random draws |
 | `ignore` | Up to 64 selection pairs that never touch |
 | `rules` | `on`, optional `select` (the subject side), `do` with `set` or `toggle` |
 
-Signals: `physics/{part_id}/contacts`, `physics/{part_id}/force` (sum of its contacts' normal forces, N), and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
+Signals: `physics/{part_id}/contacts`, `physics/{part_id}/force` (sum of its contacts' normal forces, N), each hold's `load` (N), `physics/{part_id}/shape` (stage of a yielding part), `physics/{part_id}/count` (parts through a gate or exit), `station/{id}/state` (0 waiting, 1 busy, 2 blocked, 3 down, 4 off), `station/{id}/cycles` and `station/{id}/failures`, and `physics/{part_id}/{x,y,z,qx,qy,qz,qw}` for dynamic bodies, which `Document::all_motions` turns into `pose` motions.
 
 ## Web embedding
 

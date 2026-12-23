@@ -78,6 +78,40 @@ pub struct GpuCluster {
     pub class: u32,
 }
 
+/// Clusters one or more instances can put into the cull lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClusterCost {
+    /// Clusters to test.
+    pub work: u64,
+    /// Visible clusters per size class.
+    pub classes: [u64; 4],
+}
+
+impl ClusterCost {
+    pub fn add(&mut self, o: &Self) {
+        self.work += o.work;
+        for (t, n) in self.classes.iter_mut().zip(o.classes) {
+            *t += n;
+        }
+    }
+
+    pub fn remove(&mut self, o: &Self) {
+        self.work -= o.work;
+        for (t, n) in self.classes.iter_mut().zip(o.classes) {
+            *t -= n;
+        }
+    }
+
+    /// An eighth more, so lists that grow do not grow again for each further instance.
+    pub fn with_room(&self) -> Self {
+        let more = |n: u64| n + n.div_ceil(8);
+        Self {
+            work: more(self.work),
+            classes: self.classes.map(more),
+        }
+    }
+}
+
 /// Everything the renderer uploads.
 #[derive(Default)]
 pub struct RenderScene {
@@ -95,37 +129,25 @@ pub struct RenderScene {
 }
 
 impl RenderScene {
-    /// Upper bound on visible clusters per size class: every instance in view, each at the LOD
-    /// with the most clusters of that class. Coarse LODs can have more small clusters than LOD 0.
-    pub fn worst_case_per_class(&self) -> [u64; 4] {
-        let mut per_mesh = vec![[0u64; 4]; self.meshes.len()];
-        for (m, out) in self.meshes.iter().zip(&mut per_mesh) {
-            for lod in self.mesh_lods(m) {
-                let mut n = [0u64; 4];
-                for c in &self.clusters[lod.cluster_offset as usize..][..lod.cluster_count as usize] {
-                    n[c.class as usize] += 1;
+    /// Upper bound on what drawing one instance of each mesh takes from the cull lists, at any LOD.
+    pub fn mesh_costs(&self) -> Vec<ClusterCost> {
+        (self.meshes.iter())
+            .map(|m| {
+                let mut out = ClusterCost::default();
+                for lod in self.mesh_lods(m) {
+                    // Coarse LODs can have more small clusters than LOD 0.
+                    let mut n = [0u64; 4];
+                    for c in &self.clusters[lod.cluster_offset as usize..][..lod.cluster_count as usize] {
+                        n[c.class as usize] += 1;
+                    }
+                    out.work = out.work.max(lod.cluster_count as u64);
+                    for (o, k) in out.classes.iter_mut().zip(n) {
+                        *o = (*o).max(k);
+                    }
                 }
-                for (o, k) in out.iter_mut().zip(n) {
-                    *o = (*o).max(k);
-                }
-            }
-        }
-        let mut total = [0u64; 4];
-        for i in &self.instances {
-            for (t, n) in total.iter_mut().zip(per_mesh[i.mesh as usize]) {
-                *t += n;
-            }
-        }
-        total
-    }
-
-    pub fn worst_case_work(&self) -> u64 {
-        let per_mesh: Vec<u64> = self
-            .meshes
-            .iter()
-            .map(|m| self.mesh_lods(m).map(|l| l.cluster_count as u64).max().unwrap_or(0))
-            .collect();
-        self.instances.iter().map(|i| per_mesh[i.mesh as usize]).sum()
+                out
+            })
+            .collect()
     }
 
     fn mesh_lods(&self, m: &GpuMesh) -> impl Iterator<Item = &GpuLod> {

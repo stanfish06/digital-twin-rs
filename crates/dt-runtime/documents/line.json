@@ -1,0 +1,1773 @@
+{
+  "bindings": [],
+  "panels": [
+    {
+      "id": "infeed",
+      "title": "Infeed",
+      "rows": [
+        {
+          "label": "Crates in",
+          "signal": "physics/{part}/count",
+          "digits": 0
+        },
+        {
+          "label": "One every",
+          "signal": "infeed/every",
+          "unit": "s",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "Stop",
+              "do": [
+                {
+                  "set": {
+                    "signal": "infeed/on",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "5 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "infeed/every",
+                    "value": 5
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "infeed/on",
+                    "value": 1
+                  }
+                }
+              ]
+            },
+            {
+              "button": "10 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "infeed/every",
+                    "value": 10
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "infeed/on",
+                    "value": 1
+                  }
+                }
+              ]
+            },
+            {
+              "button": "20 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "infeed/every",
+                    "value": 20
+                  }
+                },
+                {
+                  "set": {
+                    "signal": "infeed/on",
+                    "value": 1
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    },
+    {
+      "id": "outfeed",
+      "title": "Outfeed",
+      "rows": [
+        {
+          "label": "Crates out",
+          "signal": "physics/{part}/count",
+          "digits": 0
+        }
+      ]
+    },
+    {
+      "id": "belt",
+      "title": "Conveyor",
+      "rows": [
+        {
+          "label": "Speed",
+          "signal": "belt/speed",
+          "unit": "m/s",
+          "digits": 2
+        },
+        {
+          "row": [
+            {
+              "button": "Stop",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "0.25 m/s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0.25
+                  }
+                }
+              ]
+            },
+            {
+              "button": "0.5 m/s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "belt/speed",
+                    "value": 0.5
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    },
+    {
+      "id": "press",
+      "title": "Press",
+      "rows": [
+        {
+          "label": "Crates pressed",
+          "signal": "station/press/cycles",
+          "digits": 0
+        },
+        {
+          "label": "Breakdowns",
+          "signal": "station/press/failures",
+          "digits": 0
+        },
+        {
+          "label": "Hold time",
+          "signal": "press/0/dwell",
+          "unit": "s",
+          "digits": 1
+        },
+        {
+          "row": [
+            {
+              "button": "0.5 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/0/dwell",
+                    "value": 0.5
+                  }
+                }
+              ]
+            },
+            {
+              "button": "1 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/0/dwell",
+                    "value": 1
+                  }
+                }
+              ]
+            },
+            {
+              "button": "3 s",
+              "do": [
+                {
+                  "set": {
+                    "signal": "press/0/dwell",
+                    "value": 3
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    },
+    {
+      "id": "robot",
+      "title": "Robot {n}",
+      "rows": [
+        {
+          "label": "Crates moved",
+          "signal": "station/robot-{n}/cycles",
+          "digits": 0
+        },
+        {
+          "label": "Breakdowns",
+          "signal": "station/robot-{n}/failures",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "Stop",
+              "do": [
+                {
+                  "set": {
+                    "signal": "robot/{n}/on",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "Start",
+              "do": [
+                {
+                  "set": {
+                    "signal": "robot/{n}/on",
+                    "value": 1
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "infeed"
+      },
+      "do": [
+        {
+          "open": "infeed"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "outfeed"
+      },
+      "do": [
+        {
+          "open": "outfeed"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "roller"
+      },
+      "do": [
+        {
+          "open": "belt"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "ram"
+      },
+      "do": [
+        {
+          "open": "press"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "robotbase"
+      },
+      "do": [
+        {
+          "open": "robot"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
+    }
+  ],
+  "motions": [
+    {
+      "id": "robot-base",
+      "select": {
+        "family": "robotbase",
+        "group": "line/0"
+      },
+      "motion": [
+        {
+          "rotate": "z",
+          "angle": {
+            "signal": "robot/{n}/j0"
+          }
+        }
+      ],
+      "smooth": 0
+    },
+    {
+      "id": "robot-joints",
+      "select": {
+        "family": "robot",
+        "group": "line/0"
+      },
+      "motion": [
+        {
+          "rotate": "y",
+          "angle": {
+            "signal": "robot/{root.n}/j{depth}"
+          }
+        }
+      ],
+      "smooth": 0
+    }
+  ],
+  "physics": {
+    "rate_hz": 60,
+    "seed": 1,
+    "defaults": {
+      "belt/speed": 0.5,
+      "infeed/on": 1,
+      "infeed/every": 5,
+      "press/0/force": 3000,
+      "press/0/speed": 0.4,
+      "press/0/dwell": 1,
+      "press/0/mtbf": 1800,
+      "press/0/repair": 120,
+      "robot/1/on": 1,
+      "robot/2/on": 0,
+      "robot/cycle": 8,
+      "robot/mtbf": 2700,
+      "robot/repair": 90,
+      "robot/1/j0": 67.091,
+      "robot/1/j1": -87.701,
+      "robot/1/j2": 184.425,
+      "robot/1/j3": -56.148,
+      "robot/1/j4": 42.557,
+      "robot/1/j5": -21.77,
+      "robot/2/j0": 88.092,
+      "robot/2/j1": -85.037,
+      "robot/2/j2": 191.803,
+      "robot/2/j3": -51.948,
+      "robot/2/j4": 45.115,
+      "robot/2/j5": -17.57
+    },
+    "bodies": [
+      {
+        "id": "floor",
+        "select": {
+          "mesh": "plate_10000x10000x200"
+        }
+      },
+      {
+        "id": "conveyor-rails",
+        "select": {
+          "mesh": "channel_3000x*",
+          "group": "line/0"
+        }
+      },
+      {
+        "id": "rollers-0",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/0"
+        },
+        "surface": [
+          {
+            "signal": "belt/feed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-1",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/1"
+        },
+        "surface": [
+          {
+            "signal": "belt/feed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-2",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/2"
+        },
+        "surface": [
+          {
+            "signal": "belt/feed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-3",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/3"
+        },
+        "surface": [
+          {
+            "signal": "belt/buffer"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-4",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/4"
+        },
+        "surface": [
+          {
+            "signal": "belt/press"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-5",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/5"
+        },
+        "surface": [
+          {
+            "signal": "belt/store-1"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-6",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/6"
+        },
+        "surface": [
+          {
+            "signal": "belt/store-1"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-7",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/7"
+        },
+        "surface": [
+          {
+            "signal": "belt/robot-1"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-8",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/8"
+        },
+        "surface": [
+          {
+            "signal": "belt/store-2"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-9",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/9"
+        },
+        "surface": [
+          {
+            "signal": "belt/store-2"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-10",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/10"
+        },
+        "surface": [
+          {
+            "signal": "belt/store-2"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-11",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/11"
+        },
+        "surface": [
+          {
+            "signal": "belt/robot-2"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-12",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/12"
+        },
+        "surface": [
+          {
+            "signal": "belt/speed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-13",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/13"
+        },
+        "surface": [
+          {
+            "signal": "belt/speed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-14",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/14"
+        },
+        "surface": [
+          {
+            "signal": "belt/speed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "rollers-15",
+        "select": {
+          "family": "roller",
+          "group": "line/0/conveyor/15"
+        },
+        "surface": [
+          {
+            "signal": "belt/speed"
+          },
+          0,
+          0
+        ]
+      },
+      {
+        "id": "press-frame",
+        "select": {
+          "family": "press",
+          "group": "line/0"
+        }
+      },
+      {
+        "id": "press-ram",
+        "select": {
+          "family": "ram",
+          "group": "line/0"
+        },
+        "kind": "dynamic",
+        "density": 2700
+      },
+      {
+        "id": "crates",
+        "select": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "kind": "dynamic",
+        "density": 250,
+        "friction": 0.5,
+        "restitution": 0.05
+      },
+      {
+        "id": "bins",
+        "select": {
+          "family": "pallet",
+          "group": "line/0/bin/*"
+        }
+      },
+      {
+        "id": "robot-1",
+        "select": {
+          "family": "robot",
+          "group": "line/0/robot/1"
+        }
+      },
+      {
+        "id": "robot-2",
+        "select": {
+          "family": "robot",
+          "group": "line/0/robot/2"
+        }
+      }
+    ],
+    "sources": [
+      {
+        "id": "infeed",
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "by": {
+          "family": "infeed"
+        },
+        "every": {
+          "signal": "infeed/every"
+        },
+        "when": {
+          "signal": "infeed/on"
+        },
+        "gap": 0.35
+      }
+    ],
+    "exits": [
+      {
+        "id": "bins",
+        "by": {
+          "family": "pallet",
+          "group": "line/0/bin/*"
+        },
+        "zone": {
+          "min": [
+            -0.6,
+            -0.6,
+            0.1
+          ],
+          "max": [
+            0.6,
+            0.6,
+            0.5
+          ]
+        },
+        "after": 3
+      },
+      {
+        "id": "outfeed",
+        "by": {
+          "family": "outfeed"
+        },
+        "zone": {
+          "min": [
+            -0.1,
+            -0.7,
+            -0.1
+          ],
+          "max": [
+            0.6,
+            0.7,
+            0.8
+          ]
+        }
+      }
+    ],
+    "holds": [
+      {
+        "id": "gripper-1",
+        "by": {
+          "mesh": "robot_link_150_*",
+          "group": "line/0/robot/1"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "when": {
+          "signal": "gripper/{root.n}/on"
+        },
+        "reach": 0.1,
+        "load": "gripper/{root.n}/load"
+      },
+      {
+        "id": "gripper-2",
+        "by": {
+          "mesh": "robot_link_150_*",
+          "group": "line/0/robot/2"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "when": {
+          "signal": "gripper/{root.n}/on"
+        },
+        "reach": 0.1,
+        "load": "gripper/{root.n}/load"
+      }
+    ],
+    "slides": [
+      {
+        "id": "press-ram",
+        "select": {
+          "family": "ram"
+        },
+        "axis": "z",
+        "range": [
+          -0.7,
+          0
+        ],
+        "to": {
+          "signal": "press/{n}/to"
+        },
+        "speed": {
+          "signal": "press/{n}/speed"
+        },
+        "force": {
+          "signal": "press/{n}/force"
+        }
+      }
+    ],
+    "yields": [
+      {
+        "id": "small-crates",
+        "select": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "stages": [
+          {
+            "over": 2000,
+            "mesh": "crate_400_p300"
+          },
+          {
+            "over": 4500,
+            "mesh": "crate_400_p200"
+          }
+        ]
+      }
+    ],
+    "sensors": [
+      {
+        "id": "entry/buffer",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            8,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            8.7,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "entry/buffer"
+      },
+      {
+        "id": "entry/press",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            11,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            11.7,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "entry/press"
+      },
+      {
+        "id": "entry/store-1",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            14,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            14.7,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "entry/store-1"
+      },
+      {
+        "id": "entry/robot-1",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            20,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            20.7,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "entry/robot-1"
+      },
+      {
+        "id": "entry/store-2",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            23,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            23.7,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "entry/store-2"
+      },
+      {
+        "id": "entry/robot-2",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            32,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            32.7,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "entry/robot-2"
+      },
+      {
+        "id": "end/feed",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            7.6,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            8.25,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "end/feed"
+      },
+      {
+        "id": "end/buffer",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            10.6,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            11.25,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "end/buffer"
+      },
+      {
+        "id": "end/store-1",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            19.6,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            20.25,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "end/store-1"
+      },
+      {
+        "id": "end/store-2",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            31.6,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            32.25,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "end/store-2"
+      },
+      {
+        "id": "load/press",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            11,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            12.9,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "load/press"
+      },
+      {
+        "id": "exit/press",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            12.9,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            14.25,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "exit/press"
+      },
+      {
+        "id": "exit/robot-1",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            21.4,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            23.25,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "exit/robot-1"
+      },
+      {
+        "id": "pick/press",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            12.5,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            12.9,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "pick/press"
+      },
+      {
+        "id": "pick/robot-1",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            21,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            21.4,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "pick/robot-1"
+      },
+      {
+        "id": "pick/robot-2",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "crate",
+          "group": "line/0/stock"
+        },
+        "zone": {
+          "min": [
+            34,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            34.4,
+            0.6,
+            0.4
+          ]
+        },
+        "signal": "pick/robot-2"
+      },
+      {
+        "id": "ram-low",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "ram",
+          "group": "line/0"
+        },
+        "zone": {
+          "min": [
+            12,
+            -0.6,
+            -0.1
+          ],
+          "max": [
+            13,
+            0.6,
+            0.38
+          ]
+        },
+        "signal": "press/0/low"
+      },
+      {
+        "id": "ram-high",
+        "by": {
+          "family": "infeed"
+        },
+        "take": {
+          "family": "ram",
+          "group": "line/0"
+        },
+        "zone": {
+          "min": [
+            12,
+            -0.6,
+            0.6
+          ],
+          "max": [
+            13,
+            0.6,
+            2
+          ]
+        },
+        "signal": "press/0/high"
+      }
+    ],
+    "stations": [
+      {
+        "id": "belt-{k}",
+        "each": [
+          {
+            "k": "feed",
+            "next": "buffer"
+          },
+          {
+            "k": "buffer",
+            "next": "press"
+          },
+          {
+            "k": "store-1",
+            "next": "robot-1"
+          },
+          {
+            "k": "store-2",
+            "next": "robot-2"
+          }
+        ],
+        "steps": [
+          {
+            "set": {
+              "belt/{k}": {
+                "signal": "belt/speed"
+              }
+            }
+          },
+          {
+            "until": {
+              "signal": "end/{k}",
+              "at_least": 1
+            }
+          },
+          {
+            "set": {
+              "belt/{k}": 0
+            }
+          },
+          {
+            "until": {
+              "all": [
+                {
+                  "signal": "entry/{next}",
+                  "below": 1
+                },
+                {
+                  "signal": "belt/{next}",
+                  "at_least": 0.01
+                }
+              ]
+            },
+            "as": "blocked"
+          },
+          {
+            "set": {
+              "belt/{k}": {
+                "signal": "belt/{next}"
+              }
+            }
+          },
+          {
+            "until": {
+              "signal": "end/{k}",
+              "below": 1
+            },
+            "as": "blocked"
+          }
+        ]
+      },
+      {
+        "id": "press",
+        "steps": [
+          {
+            "until": {
+              "any": [
+                {
+                  "signal": "exit/press",
+                  "below": 1
+                },
+                {
+                  "signal": "pick/press",
+                  "at_least": 1
+                }
+              ]
+            },
+            "as": "busy",
+            "blocked_while": {
+              "signal": "belt/store-1",
+              "below": 0.01
+            }
+          },
+          {
+            "set": {
+              "belt/press": {
+                "signal": "belt/speed"
+              }
+            }
+          },
+          {
+            "until": {
+              "signal": "load/press",
+              "at_least": 1
+            }
+          },
+          {
+            "until": {
+              "signal": "pick/press",
+              "at_least": 1
+            },
+            "as": "busy"
+          },
+          {
+            "set": {
+              "belt/press": 0
+            }
+          },
+          {
+            "for": 0.2
+          },
+          {
+            "set": {
+              "press/0/to": -0.7
+            }
+          },
+          {
+            "until": {
+              "signal": "press/0/low",
+              "at_least": 1
+            },
+            "as": "busy"
+          },
+          {
+            "for": {
+              "law": "lognormal",
+              "mean": {
+                "signal": "press/0/dwell"
+              },
+              "cv": 0.2
+            }
+          },
+          {
+            "set": {
+              "press/0/to": 0
+            }
+          },
+          {
+            "until": {
+              "signal": "press/0/high",
+              "at_least": 1
+            },
+            "as": "busy"
+          },
+          {
+            "until": {
+              "all": [
+                {
+                  "signal": "entry/store-1",
+                  "below": 1
+                },
+                {
+                  "signal": "belt/store-1",
+                  "at_least": 0.01
+                }
+              ]
+            },
+            "as": "blocked"
+          },
+          {
+            "set": {
+              "belt/press": {
+                "signal": "belt/store-1"
+              }
+            }
+          },
+          {
+            "until": {
+              "signal": "pick/press",
+              "below": 1
+            },
+            "as": "busy",
+            "blocked_while": {
+              "signal": "belt/store-1",
+              "below": 0.01
+            }
+          }
+        ],
+        "fails": {
+          "after": {
+            "law": "exponential",
+            "mean": {
+              "signal": "press/0/mtbf"
+            }
+          },
+          "for": {
+            "law": "lognormal",
+            "mean": {
+              "signal": "press/0/repair"
+            },
+            "cv": 0.5
+          }
+        }
+      },
+      {
+        "id": "belt-robot-1",
+        "steps": [
+          {
+            "until": {
+              "any": [
+                {
+                  "signal": "exit/robot-1",
+                  "below": 1
+                },
+                {
+                  "signal": "pick/robot-1",
+                  "at_least": 1
+                }
+              ]
+            },
+            "as": "blocked"
+          },
+          {
+            "set": {
+              "belt/robot-1": {
+                "signal": "belt/speed"
+              }
+            }
+          },
+          {
+            "until": {
+              "signal": "pick/robot-1",
+              "at_least": 1
+            }
+          },
+          {
+            "set": {
+              "belt/robot-1": 0
+            }
+          },
+          {
+            "until": {
+              "any": [
+                {
+                  "signal": "pick/robot-1",
+                  "below": 1
+                },
+                {
+                  "all": [
+                    {
+                      "signal": "robot/1/away",
+                      "at_least": 1
+                    },
+                    {
+                      "signal": "robot/2/on",
+                      "at_least": 1
+                    },
+                    {
+                      "signal": "entry/store-2",
+                      "below": 1
+                    },
+                    {
+                      "signal": "belt/store-2",
+                      "at_least": 0.01
+                    }
+                  ]
+                }
+              ]
+            },
+            "as": "blocked"
+          },
+          {
+            "set": {
+              "belt/robot-1": {
+                "signal": "belt/store-2"
+              }
+            }
+          },
+          {
+            "until": {
+              "signal": "pick/robot-1",
+              "below": 1
+            }
+          }
+        ]
+      },
+      {
+        "id": "belt-robot-2",
+        "steps": [
+          {
+            "set": {
+              "belt/robot-2": {
+                "signal": "belt/speed"
+              }
+            }
+          },
+          {
+            "until": {
+              "signal": "pick/robot-2",
+              "at_least": 1
+            }
+          },
+          {
+            "set": {
+              "belt/robot-2": 0
+            }
+          },
+          {
+            "until": {
+              "signal": "pick/robot-2",
+              "below": 1
+            },
+            "as": "blocked"
+          }
+        ]
+      },
+      {
+        "id": "robot-{r}",
+        "each": [
+          {
+            "r": "1"
+          },
+          {
+            "r": "2"
+          }
+        ],
+        "when": {
+          "signal": "robot/{r}/on"
+        },
+        "steps": [
+          {
+            "until": {
+              "all": [
+                {
+                  "signal": "pick/robot-{r}",
+                  "at_least": 1
+                },
+                {
+                  "signal": "belt/robot-{r}",
+                  "below": 0.01
+                }
+              ]
+            }
+          },
+          {
+            "move": "robot-{r}/pick",
+            "over": {
+              "law": "lognormal",
+              "mean": {
+                "signal": "robot/cycle",
+                "scale": 0.15
+              },
+              "cv": 0.1
+            }
+          },
+          {
+            "set": {
+              "gripper/{r}/on": 1
+            }
+          },
+          {
+            "for": 0.2
+          },
+          {
+            "move": "robot-{r}/lift",
+            "over": {
+              "law": "lognormal",
+              "mean": {
+                "signal": "robot/cycle",
+                "scale": 0.12
+              },
+              "cv": 0.1
+            }
+          },
+          {
+            "set": {
+              "robot/{r}/away": 1
+            }
+          },
+          {
+            "move": "robot-{r}/over",
+            "over": {
+              "law": "lognormal",
+              "mean": {
+                "signal": "robot/cycle",
+                "scale": 0.2
+              },
+              "cv": 0.1
+            }
+          },
+          {
+            "move": "robot-{r}/place",
+            "over": {
+              "law": "lognormal",
+              "mean": {
+                "signal": "robot/cycle",
+                "scale": 0.13
+              },
+              "cv": 0.1
+            }
+          },
+          {
+            "set": {
+              "gripper/{r}/on": 0
+            }
+          },
+          {
+            "for": 0.2
+          },
+          {
+            "move": "robot-{r}/back",
+            "over": {
+              "law": "lognormal",
+              "mean": {
+                "signal": "robot/cycle",
+                "scale": 0.1
+              },
+              "cv": 0.1
+            }
+          },
+          {
+            "move": "robot-{r}/home",
+            "over": {
+              "law": "lognormal",
+              "mean": {
+                "signal": "robot/cycle",
+                "scale": 0.25
+              },
+              "cv": 0.1
+            }
+          },
+          {
+            "set": {
+              "robot/{r}/away": 0
+            }
+          }
+        ],
+        "fails": {
+          "after": {
+            "law": "exponential",
+            "mean": {
+              "signal": "robot/mtbf"
+            }
+          },
+          "for": {
+            "law": "lognormal",
+            "mean": {
+              "signal": "robot/repair"
+            },
+            "cv": 0.5
+          }
+        }
+      }
+    ],
+    "poses": {
+      "robot-1/home": {
+        "robot/1/j0": 67.091,
+        "robot/1/j1": -87.701,
+        "robot/1/j2": 184.425,
+        "robot/1/j3": -56.148,
+        "robot/1/j4": 42.557,
+        "robot/1/j5": -21.77
+      },
+      "robot-1/pick": {
+        "robot/1/j0": 67.091,
+        "robot/1/j1": -51.368,
+        "robot/1/j2": 173.63,
+        "robot/1/j3": -56.148,
+        "robot/1/j4": 17.019,
+        "robot/1/j5": -21.77
+      },
+      "robot-1/lift": {
+        "robot/1/j0": 67.091,
+        "robot/1/j1": -50.791,
+        "robot/1/j2": 156.943,
+        "robot/1/j3": -56.148,
+        "robot/1/j4": 33.128,
+        "robot/1/j5": -21.77
+      },
+      "robot-1/over": {
+        "robot/1/j0": 157.091,
+        "robot/1/j1": -50.791,
+        "robot/1/j2": 156.943,
+        "robot/1/j3": -56.148,
+        "robot/1/j4": 33.128,
+        "robot/1/j5": -21.77
+      },
+      "robot-1/place": {
+        "robot/1/j0": 157.091,
+        "robot/1/j1": -26.64,
+        "robot/1/j2": 180.747,
+        "robot/1/j3": -56.148,
+        "robot/1/j4": -14.826,
+        "robot/1/j5": -21.77
+      },
+      "robot-1/back": {
+        "robot/1/j0": 157.091,
+        "robot/1/j1": -70.731,
+        "robot/1/j2": 212.014,
+        "robot/1/j3": -56.148,
+        "robot/1/j4": -2.003,
+        "robot/1/j5": -21.77
+      },
+      "robot-2/home": {
+        "robot/2/j0": 88.092,
+        "robot/2/j1": -85.037,
+        "robot/2/j2": 191.803,
+        "robot/2/j3": -51.948,
+        "robot/2/j4": 45.115,
+        "robot/2/j5": -17.57
+      },
+      "robot-2/pick": {
+        "robot/2/j0": 88.092,
+        "robot/2/j1": -46.517,
+        "robot/2/j2": 179.419,
+        "robot/2/j3": -51.948,
+        "robot/2/j4": 18.979,
+        "robot/2/j5": -17.57
+      },
+      "robot-2/lift": {
+        "robot/2/j0": 88.092,
+        "robot/2/j1": -47.191,
+        "robot/2/j2": 163.85,
+        "robot/2/j3": -51.948,
+        "robot/2/j4": 35.222,
+        "robot/2/j5": -17.57
+      },
+      "robot-2/over": {
+        "robot/2/j0": 178.092,
+        "robot/2/j1": -47.191,
+        "robot/2/j2": 163.85,
+        "robot/2/j3": -51.948,
+        "robot/2/j4": 35.222,
+        "robot/2/j5": -17.57
+      },
+      "robot-2/place": {
+        "robot/2/j0": 178.092,
+        "robot/2/j1": -19.358,
+        "robot/2/j2": 184.19,
+        "robot/2/j3": -51.948,
+        "robot/2/j4": -12.951,
+        "robot/2/j5": -17.57
+      },
+      "robot-2/back": {
+        "robot/2/j0": 178.092,
+        "robot/2/j1": -62.777,
+        "robot/2/j2": 215.947,
+        "robot/2/j3": -51.948,
+        "robot/2/j4": -1.29,
+        "robot/2/j5": -17.57
+      }
+    }
+  }
+}
