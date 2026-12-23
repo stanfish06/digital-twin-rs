@@ -5,7 +5,8 @@
   "description": "The <digital-twin> custom element: the WebGPU or WebGL2 viewer in a page, fed by the app or a runtime",
   "files": [
     "dist",
-    "wasm"
+    "wasm",
+    "THIRD_PARTY.md"
   ],
   "type": "module",
   "sideEffects": [

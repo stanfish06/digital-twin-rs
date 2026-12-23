@@ -22,8 +22,8 @@ use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
 use dt_viewer::{
-    AssetFolder, Assets, Backend, Button, Gpu, Meta, Orbit, ScanManager, Screen, SimManager, Sky, SplatManager, Stage,
-    Twin, overlays, show_panels,
+    AssetFolder, Assets, Backend, Button, Gpu, Meta, Orbit, ScanManager, Screen, Show, SimManager, Sky, SplatManager,
+    Stage, Twin, overlays, show_panels,
 };
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
@@ -135,6 +135,9 @@ struct Args {
     /// Write the prepared scene for the browser build into this directory and exit.
     #[arg(long)]
     export_scene: Option<String>,
+    /// Show only this group of the factory and the floor around it, e.g. line/3 or line/3/machine/2.
+    #[arg(long)]
+    group: Option<String>,
 }
 
 /// A view from "ex,ey,ez,tx,ty,tz" (eye and target in meters).
@@ -156,7 +159,9 @@ fn parse_view(name: &str, pose: &str) -> Result<View> {
 
 impl Args {
     fn scene_file(&self) -> String {
-        format!("viewer-{}-s{}-v{}.bin", self.parts, self.seed, self.variety)
+        let group = self.group.iter().map(|g| format!("-{}", g.replace('/', "-")));
+        let group: String = group.collect();
+        format!("viewer-{}-s{}-v{}{group}.bin", self.parts, self.seed, self.variety)
     }
 
     fn asset_folder(&self) -> AssetFolder {
@@ -208,7 +213,7 @@ fn meta_json(meta: &Meta, parts: usize) -> serde_json::Value {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_scene(args: &Args) -> (RenderScene, Meta) {
+fn build_scene(args: &Args) -> Result<(RenderScene, Meta)> {
     let t = web_time::Instant::now();
     let scene = dt_scenegen::factory(&dt_scenegen::FactoryParams {
         parts: args.parts,
@@ -216,6 +221,12 @@ fn build_scene(args: &Args) -> (RenderScene, Meta) {
         variety: args.variety,
         ..Default::default()
     });
+    let scene = match &args.group {
+        Some(key) => scene
+            .detail(key)
+            .with_context(|| format!("the factory has no group {key:?}"))?,
+        None => scene,
+    };
     let (g, meta) = dt_viewer::prepare(&scene);
     log::info!(
         "scene: {} parts, {} meshes, {} clusters, {} materials ({:.0} ms)",
@@ -225,7 +236,7 @@ fn build_scene(args: &Args) -> (RenderScene, Meta) {
         g.materials.len(),
         t.elapsed().as_secs_f64() * 1e3
     );
-    (g, meta)
+    Ok((g, meta))
 }
 
 /// `dt_viewer::environment` with the arguments' sky and debug view.
@@ -916,10 +927,10 @@ fn timing_summary(t: &[(f64, f64)]) -> serde_json::Value {
     })
 }
 
-/// The window's surface and the stage that draws into it.
+/// The window's surface and what it shows.
 struct Open {
     screen: Screen,
-    stage: Stage,
+    show: Show,
 }
 
 async fn open_window(
@@ -944,7 +955,9 @@ async fn open_window(
         gpu.device, gpu.queue, &scene, &env, lighting, meta.views, &start, twin, format, size,
     )?;
     stage.set_asset_folder(assets);
-    Ok(Open { screen, stage })
+    // --look names a view that the document's start must not replace.
+    let show = Show::new(stage, format, "", start == "look", None);
+    Ok(Open { screen, show })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -977,23 +990,28 @@ impl App {
 
     fn redraw(&mut self) {
         let Some(gpu) = &mut self.gpu else { return };
-        let Some((frame, view)) = gpu.screen.frame(&gpu.stage.device) else {
+        let Some((frame, view)) = gpu.screen.frame(&gpu.show.stage.device) else {
             return;
         };
         if let Some(w) = &self.window {
-            gpu.stage.set_scale(w.scale_factor() as f32);
+            gpu.show.set_scale(w.scale_factor() as f32);
         }
-        gpu.stage.render(&view);
-        gpu.stage.queue.present(frame);
-        gpu.stage.finish();
+        gpu.show.render(&view);
+        gpu.show.stage.queue.present(frame);
+        gpu.show.finish();
+        // The window has one scene; an app with more loads the file here and calls `open`.
+        if let Some(r) = gpu.show.take_request() {
+            log::warn!("this viewer has no scene {:?}", r.scene);
+            gpu.show.fail();
+        }
     }
 }
 
 impl Open {
     fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width > 0 && size.height > 0 {
-            self.screen.resize(&self.stage.device, (size.width, size.height));
-            self.stage.resize((size.width, size.height));
+            self.screen.resize(&self.show.stage.device, (size.width, size.height));
+            self.show.resize((size.width, size.height));
         }
     }
 }
@@ -1095,7 +1113,7 @@ impl ApplicationHandler for App {
         if let WindowEvent::Resized(size) = event {
             return gpu.resize(size);
         }
-        let stage = &mut gpu.stage;
+        let stage = &mut gpu.show.stage;
         match event {
             WindowEvent::MouseInput { state, button, .. } => {
                 let b = match button {
@@ -1123,7 +1141,7 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
-        if stage.wants_frame()
+        if gpu.show.wants_frame()
             && let Some(w) = &self.window
         {
             w.request_redraw();
@@ -1134,7 +1152,7 @@ impl ApplicationHandler for App {
     /// pick waiting for its result.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let (Some(gpu), Some(w)) = (&self.gpu, &self.window)
-            && gpu.stage.wants_frame()
+            && gpu.show.wants_frame()
         {
             w.request_redraw();
         }
@@ -1146,7 +1164,7 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
     let mut args = Args::parse();
-    let (scene, mut meta) = build_scene(&args);
+    let (scene, mut meta) = build_scene(&args)?;
     if let Some(dir) = &args.export_scene {
         let path = std::path::Path::new(dir).join(args.scene_file());
         std::fs::create_dir_all(dir)?;

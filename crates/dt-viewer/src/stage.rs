@@ -3,10 +3,11 @@
 //! `render` on the surface texture of each frame.
 
 use crate::assets::{AssetFolder, Assets};
-use crate::map::Goal;
+use crate::camera::{Ease, Flight, Orbit, resolve};
 use crate::sim::SimManager;
-use crate::twin::Twin;
+use crate::twin::{Twin, Wish};
 use anyhow::{Context, Result};
+use dt_data::CameraSpec;
 use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings, Tier};
 use dt_scenegen::View;
 use glam::Vec3;
@@ -99,94 +100,6 @@ pub fn environment(sky: &Sky, hdr: Option<&[u8]>) -> Result<(EnvImage, Lighting)
         None => EnvImage::sky(light.sun_direction, 1024),
     };
     Ok((env, light))
-}
-
-/// Orbit camera around a target point.
-#[derive(Clone, Copy, Debug)]
-pub struct Orbit {
-    pub target: Vec3,
-    pub yaw: f32,
-    pub pitch: f32,
-    pub distance: f32,
-    pub fov_y_deg: f32,
-}
-
-impl Orbit {
-    pub fn from_view(v: &View) -> Self {
-        let (eye, target) = v.pose(0.0);
-        let d = eye - target;
-        let distance = d.length().max(0.1);
-        Self {
-            target,
-            yaw: d.y.atan2(d.x),
-            pitch: (d.z / distance).asin(),
-            distance,
-            fov_y_deg: v.fov_y_deg,
-        }
-    }
-
-    pub fn camera(&self) -> Camera {
-        let d = Vec3::new(
-            self.pitch.cos() * self.yaw.cos(),
-            self.pitch.cos() * self.yaw.sin(),
-            self.pitch.sin(),
-        );
-        Camera {
-            eye: self.target + d * self.distance,
-            target: self.target,
-            fov_y_deg: self.fov_y_deg,
-        }
-    }
-}
-
-/// Seconds that the camera takes to fly somewhere.
-const FLIGHT: f32 = 0.9;
-/// Lowest pitch that a flight ends at, in radians, so that halls in front do not hide the goal.
-const FLIGHT_PITCH: f32 = 0.45;
-
-/// The camera on its way between two views.
-#[derive(Clone, Copy, Debug)]
-struct Flight {
-    from: Orbit,
-    to: Orbit,
-    /// Share of the time that has passed.
-    t: f32,
-}
-
-impl Flight {
-    fn new(from: Orbit, goal: &Goal) -> Self {
-        Self {
-            from,
-            to: from.at(goal),
-            t: 0.0,
-        }
-    }
-
-    fn step(&mut self, dt: f32) -> Orbit {
-        self.t = (self.t + dt / FLIGHT).min(1.0);
-        let s = self.t * self.t * (3.0 - 2.0 * self.t);
-        let (a, b) = (self.from, self.to);
-        Orbit {
-            target: a.target.lerp(b.target, s),
-            pitch: a.pitch + (b.pitch - a.pitch) * s,
-            // Even steps in zoom.
-            distance: a.distance * (b.distance / a.distance).powf(s),
-            ..b
-        }
-    }
-}
-
-impl Orbit {
-    /// The view of `goal` from the same side.
-    pub fn at(&self, goal: &Goal) -> Self {
-        let half = (self.fov_y_deg.to_radians() * 0.5).tan();
-        Self {
-            target: goal.to,
-            pitch: self.pitch.max(FLIGHT_PITCH),
-            distance: goal.radius.map_or(self.distance, |r| (1.2 * r / half).max(1.0)),
-            ..*self
-        }
-    }
 }
 
 /// The UI panels as renderer overlays.
@@ -316,6 +229,9 @@ pub struct Stage {
     animating: bool,
     /// Input or data changed since the last frame.
     dirty: bool,
+    /// Device pixels per logical pixel, and the fonts added, for the stage of the next scene.
+    pub(crate) scale: f32,
+    pub(crate) fonts: Vec<std::sync::Arc<Vec<u8>>>,
 }
 
 /// The cursor, while it is still within 4 px of the press `from`: then a release is a click.
@@ -379,6 +295,8 @@ impl Stage {
             last_frame: web_time::Instant::now(),
             animating: false,
             dirty: true,
+            scale: 1.0,
+            fonts: Vec::new(),
         })
     }
 
@@ -397,6 +315,7 @@ impl Stage {
 
     /// Device pixels per CSS or logical pixel.
     pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
         if let Some(ui) = &mut self.ui {
             ui.set_scale(scale);
         }
@@ -405,8 +324,9 @@ impl Stage {
     /// Registers an additional fallback font (TTF/OTF bytes) for HUD text shaping.
     pub fn register_font(&mut self, data: std::sync::Arc<Vec<u8>>) {
         if let Some(ui) = &mut self.ui {
-            ui.register_font(data);
+            ui.register_font(data.clone());
         }
+        self.fonts.push(data);
         self.dirty = true;
     }
 
@@ -415,31 +335,25 @@ impl Stage {
         self.ui.as_ref()?.hit(x as f32, y as f32)
     }
 
-    /// Moves the camera to a named view; false when there is none.
-    pub fn go_to(&mut self, name: &str) -> bool {
-        match self.views.iter().find(|v| v.name == name) {
-            Some(v) => {
-                self.flight = None;
-                self.orbit = Orbit::from_view(v);
-                self.dirty = true;
-                true
-            }
-            None => false,
-        }
+    /// Where `spec` puts the camera; None when there is no such view or part.
+    pub fn resolve(&self, spec: &CameraSpec) -> Option<Orbit> {
+        resolve(spec, &self.heading(), &self.twin, &self.views)
     }
 
-    /// Turns the camera to the part with `part_id` from its current direction, at a distance that
-    /// fits the part's bounding sphere 4 times over; false when no part has the id.
-    pub fn focus(&mut self, part_id: u64) -> bool {
-        let Some([x, y, z, r]) = self.twin.part_sphere(part_id) else {
-            return false;
-        };
+    /// Where the camera is, or where its flight ends.
+    pub fn heading(&self) -> Orbit {
+        self.flight.map_or(self.orbit, |f| f.to)
+    }
+
+    pub fn flying(&self) -> bool {
+        self.flight.is_some()
+    }
+
+    /// Puts the camera at `to` at once.
+    pub fn jump(&mut self, to: Orbit) {
         self.flight = None;
-        self.orbit.target = Vec3::new(x, y, z);
-        let half = (self.orbit.fov_y_deg.to_radians() * 0.5).tan();
-        self.orbit.distance = (4.0 * r / half).max(1.0);
+        self.orbit = to;
         self.dirty = true;
-        true
     }
 
     /// Marks the frame stale after a change from outside (data, a document).
@@ -447,9 +361,10 @@ impl Stage {
         self.dirty = true;
     }
 
-    /// Flies the camera to `goal`.
-    pub fn fly_to(&mut self, goal: &Goal) {
-        self.flight = Some(Flight::new(self.orbit, goal));
+    /// Flies the camera to `to`; any input that moves the camera ends the flight. Without `seconds` a
+    /// longer way takes longer.
+    pub fn fly(&mut self, to: Orbit, seconds: Option<f32>, ease: Ease) {
+        self.flight = Some(Flight::new(self.orbit, to, seconds, ease));
         self.dirty = true;
     }
 
@@ -529,7 +444,8 @@ impl Stage {
                     } else if let Some(map) = hit.map
                         && let Some(goal) = self.assets.maps.click(&hit.key, &map, &mut self.twin)
                     {
-                        self.fly_to(&goal);
+                        let to = self.orbit.at(&goal);
+                        self.twin.world.wish(Wish::Go(to));
                     }
                 }
                 None => self.click_at = Some((x as u32, y as u32)),
@@ -556,8 +472,7 @@ impl Stage {
             "1" | "2" | "3" | "4" | "5" => {
                 let i: usize = key.parse().unwrap_or(1);
                 if let Some(v) = self.views.get(i - 1) {
-                    self.flight = None;
-                    self.orbit = Orbit::from_view(v);
+                    self.twin.world.wish(Wish::Go(Orbit::from_view(v)));
                 }
             }
             "d" => self.lighting.debug_view = (self.lighting.debug_view + 1) % 6,
@@ -585,6 +500,7 @@ impl Stage {
             || !self.twin.world.document.scene.is_empty()
             || self.twin.animating()
             || self.flight.is_some()
+            || self.twin.has_wishes()
             || self.assets.loading()
             || self.ui.as_ref().is_some_and(|ui| self.assets.maps.working(ui))
             || self.sims.has_active()
@@ -600,7 +516,7 @@ impl Stage {
         self.last_frame = now;
         if let Some(f) = &mut self.flight {
             self.orbit = f.step(frame_dt);
-            if f.t >= 1.0 {
+            if f.done() {
                 self.flight = None;
             }
         }
@@ -683,41 +599,5 @@ impl Stage {
                 self.assets.click(&p, &mut self.twin);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_flight_ends_with_the_whole_goal_in_view() {
-        let from = Orbit {
-            target: Vec3::new(5.0, 0.0, 1.0),
-            yaw: 0.3,
-            pitch: 0.1,
-            distance: 4.0,
-            fov_y_deg: 50.0,
-        };
-        let goal = Goal {
-            to: Vec3::new(80.0, 40.0, 3.0),
-            radius: Some(12.0),
-        };
-        let mut f = Flight::new(from, &goal);
-        let mut last = from.target.distance(goal.to);
-        while f.t < 1.0 {
-            let o = f.step(1.0 / 60.0);
-            let left = o.target.distance(goal.to);
-            assert!(left <= last && o.yaw == from.yaw);
-            last = left;
-        }
-        let end = f.step(1.0);
-        assert_eq!(end.target, goal.to);
-        // A ball of that radius fits between the edges of the picture.
-        let reach = 25f32.to_radians().sin() * end.distance;
-        assert!(reach > 12.0 && reach < 16.0, "{reach}");
-        // Without a size the camera keeps its distance.
-        let near = Goal { radius: None, ..goal };
-        assert_eq!(from.at(&near).distance, from.distance);
     }
 }

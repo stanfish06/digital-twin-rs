@@ -1,0 +1,120 @@
+{
+  "camera": {
+    "target": [72, 50, 0],
+    "yaw": -130,
+    "pitch": 36,
+    "distance": 105
+  },
+  "views": [
+    {
+      "name": "hall",
+      "camera": {
+        "target": [72, 50, 0],
+        "yaw": -130,
+        "pitch": 36,
+        "distance": 105
+      }
+    },
+    {
+      "name": "line 2",
+      "camera": {
+        "target": [38.9, 24.5, 2],
+        "yaw": -110,
+        "pitch": 28,
+        "distance": 52
+      }
+    }
+  ],
+  "transition": "fly",
+  "bindings": [
+    {
+      "id": "motor-temp",
+      "select": {
+        "family": "motor"
+      },
+      "source": "plant/part/{part}/temp",
+      "map": {
+        "thresholds": [
+          [60, "#77AC30"],
+          [80, "#EDB120"]
+        ],
+        "else": "#A2142F"
+      },
+      "target": "color",
+      "opacity": 0.85
+    }
+  ],
+  "panels": [
+    {
+      "id": "line-2",
+      "place": "world",
+      "at": [38.9, 24.5, 11],
+      "title": "Line 2",
+      "surface": {
+        "world_size": [16, 8],
+        "rotation": [-125, 0, 0]
+      },
+      "rows": [
+        {
+          "button": "Open line",
+          "do": [
+            {
+              "scene": "line"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "motor-info",
+      "title": "Motor {part}",
+      "rows": [
+        {
+          "gauge": "plant/part/{part}/temp",
+          "label": "Temperature",
+          "unit": "°C",
+          "min": 20,
+          "max": 100,
+          "digits": 1,
+          "width": 120,
+          "colors": {
+            "thresholds": [
+              [60, "#77AC30"],
+              [80, "#EDB120"]
+            ],
+            "else": "#A2142F"
+          }
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "motor"
+      },
+      "do": [
+        {
+          "open": "motor-info"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
+    }
+  ],
+  "theme": {
+    "glass": {},
+    "radius": 22,
+    "accent": "#4DBEEE",
+    "spring": 0.3,
+    "fade": 0.25
+  }
+}

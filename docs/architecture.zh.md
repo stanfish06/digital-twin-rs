@@ -324,7 +324,7 @@ flowchart LR
 
 UI 及场景交互（点击、悬停、选择、控件操作、相机运动、告警确认）进入事件总线。每个接收端具有一个有界队列，并按事件类型应用策略：悬停和相机事件保留最新一条，其他事件丢弃最旧一条并计数。接收端包括 WebSocket 订阅、webhook 以及 MQTT 发布。事件体使用 CloudEvents 1.0 属性名称。
 
-查看器在事件发出前运行事件总线的钩子（D23），包括通过 `Bus::on` 注册的 Rust 钩子和文档的 `rules`，后者可打开或关闭面板，并在查看器的信号存储中设置或切换值。
+查看器在事件发出前运行事件总线的钩子（D23），包括通过 `Bus::on` 注册的 Rust 钩子和文档的 `rules`，后者可打开或关闭面板，在查看器的信号存储中设置或切换值，移动相机（`view`）、打开另一个场景（`scene`）以及返回（`back`）。
 
 ```mermaid
 flowchart LR
@@ -348,6 +348,8 @@ flowchart LR
 | `dt.map.click` | `panel`、`node`、`map`（文件）、`place` 和 `place_index`、`object`（被点击节点的名称）、`position`、`source_position`（文件中的位置）（D46） |
 | `dt.part.hover` | `part_id`，悬停零件变化时发送 |
 | `dt.camera.move` | `eye`、`target`，每秒最多 10 次 |
+| `dt.scene.open` | `scene`、`from`、`back`；新场景出现时发送（D55） |
+| `dt.stop.change` | `scene`、`stops`（`back` 可返回的位置数量）、`back`（最后一个位置所在的场景）（D55） |
 | `dt.ui.button` | `panel`、`node`（面板主体中的索引路径）、`label`、`part_id`、`instance` |
 | `dt.key.down` | `key`，Escape 关闭弹出的世界空间面板（没有 `at` 的面板） |
 | `dt.contact.begin` | 来自运行时（D35）：`a`、`b`（零件 id、名称、族、`n`、类型，动态刚体另含质量）、`point`、`normal`（由 a 指向 b）、`depth`、`speed`、`force`（N）、`sim_time` |
@@ -501,19 +503,31 @@ Web 应用通过 `<digital-twin>` 元素（`packages/web`）或 `<DigitalTwin>` 
 | 部件 | 职责 |
 |---|---|
 | `dt_viewer::Stage` | 渲染器、面板、孪生体与相机，接收指针、滚轮及按键输入，将一帧渲染到纹理视图 |
-| `dt-web` 的 `Viewer` | 在页面画布中绘图的 wasm-bindgen 类，包装 `Stage`，以 JSON 传递数据 |
+| `dt_viewer::Show` | 当前场景的 `Stage`、到其他场景和视图的过渡，以及可返回的停留点（D55） |
+| `dt-web` 的 `Viewer` | 在页面画布中绘图的 wasm-bindgen 类，包装 `Show`，以 JSON 传递数据 |
 | `<digital-twin>` | 获取 wasm 模块及场景，调整画布尺寸，转发输入，运行帧循环，验证返回结果，分发事件 |
 
 | 用途 | 元素 API |
 |---|---|
-| 场景及外观 | 属性 `scene`（场景文件 URL）、`assets`（文档的扫描、泼溅和地图文件所在文件夹的 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL）、`backend`（`auto`、`webgpu`、`webgl`） |
+| 场景及外观 | 属性 `scene`（场景文件 URL 或 `scenes` 中的名称；更换时以过渡打开新场景）、JS 属性 `scenes`（`{name: {scene, document?}}`）、`assets`（文档的扫描、泼溅和地图文件所在文件夹的 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL）、`backend`（`auto`、`webgpu`、`webgl`）、`loader`（加载动画：`squircle`、`ring`、`dots`、`bars`、`grid`、`fold`、`line`、`sheen`、`none`；带有 `slot="loading"` 的子元素可取代它） |
 | 应用数据输入 | `load(document)`、`write({path: value}, time?)` |
 | 运行时数据输入 | 属性 `runtime`（流 URL），由运行时发送文档及信号 |
-| 指令 | `select(partId)`、`focusPart(partId)`、`goTo(view)`、`emit(type, data)` |
+| 指令 | `select(partId)`、`focusPart(partId)`、`goTo(camera, transition?)`、`openScene(name, {view, transition, part}?)`、`back("stop" 或 "scene")`、`emit(type, data)` |
 | 事件输出 | `twin-event` DOM 事件与 `on(pattern, handler)`（`*`、`dt.part.*` 或单个类型）：零件点击（含类别及 `n`）、悬停、面板按钮、按键、相机运动、应用事件 |
-| 查询 | `panels()`、`partId(family, n)`、`parts()`、`camera()`、`views()`、`connected()`、`activeBackend()` |
+| 查询 | `panels()`、`partId(family, n)`、`parts()`、`camera()`、`views()`、`stops()`、`moving()`、`currentScene`、`connected()`、`activeBackend()` |
 
 在查看器准备就绪前发出的调用会在其就绪后按顺序执行。连接运行时后，孪生体也将其事件发给运行时。仅当输入、数据、动画或待处理的拾取需要时，元素才渲染一帧。
+
+文档可以指定相机的起始位置、命名其他位置，并设置场景切换的方式（D55）：
+
+```json
+{
+  "camera": { "target": [72, 50, 0], "yaw": -130, "pitch": 36, "distance": 105 },
+  "views": [{ "name": "press", "camera": { "part": { "family": "motor", "n": 3 }, "pitch": 25 } }],
+  "transition": { "style": "dither", "seconds": 0.8, "cell": 6 },
+  "rules": [{ "on": "dt.part.click", "select": { "family": "motor" }, "do": [{ "view": { "part": "{part}" } }] }]
+}
+```
 
 ## 平台差异
 

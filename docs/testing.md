@@ -120,6 +120,8 @@ Rigid bodies (D35) have unit tests against analytic cases (`cargo test -p dt-sim
 | backend switch | changing the `backend` attribute from WebGL2 to WebGPU and back restarts the twin, and a click still reports a part each time |
 | runtime | the runtime page connects, the runtime's `line` panel shows signal values, and a click reaches the page (`shots/embed/runtime.png`) |
 | site map | on `/site.html` a click on the map in the panel gives a `dt.map.click` event and moves the camera, a drag turns the map and leaves the camera, and no long task reaches 500 ms |
+| scenes | on `/scenes.html` every transition style opens the second scene and comes back to the same camera, selection and panels; the document's `camera` is the first view and its `view`, `scene` and `back` actions work by mouse; a scene that fails to load leaves the old one; no picture is blank and no long task reaches 500 ms; WebGL2 has the transitions (`shots/embed/scenes-*.png`) |
+| loading | every loading animation shows and moves until the first picture, and the animation shows over the old scene while the next one loads (`shots/embed/loader-*.png`) |
 
 ## Benchmark runs
 

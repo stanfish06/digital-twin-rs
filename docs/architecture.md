@@ -438,7 +438,7 @@ section "Events"
 
 UI and scene interactions (click, hover, selection, widget action, camera move, alarm acknowledge) enter an event bus. Each sink has a bounded queue with a policy per event type: keep the latest for hover and camera, drop the oldest and count for the rest. Sinks are WebSocket subscriptions, webhooks and MQTT publishes. Event bodies use CloudEvents 1.0 attribute names.
 
-In the viewer the bus runs hooks before the events leave (D23): Rust hooks added with `Bus::on`, and the document's `rules`, which open and close panels and set or toggle signals in the viewer's store.
+In the viewer the bus runs hooks before the events leave (D23): Rust hooks added with `Bus::on`, and the document's `rules`, which open and close panels, set or toggle signals in the viewer's store, move the camera (`view`), open another scene (`scene`) and go back (`back`).
 
 ```mermaid
 flowchart LR
@@ -462,6 +462,8 @@ flowchart LR
 | `dt.map.click` | `panel`, `node`, `map` (the file), `place` and `place_index`, `object` (name of the clicked node), `position`, `source_position` (in the file) (D46) |
 | `dt.part.hover` | `part_id`; sent when the hovered part changes |
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
+| `dt.scene.open` | `scene`, `from`, `back`; sent when the new scene comes in (D55) |
+| `dt.stop.change` | `scene`, `stops` (how many places `back` can return to), `back` (scene of the last one) (D55) |
 | `dt.ui.button` | `panel`, `node` (index path in the panel body), `label`, `part_id`, `instance` |
 | `dt.key.down` | `key`; Escape closes pop-up world panels (those without `at`) |
 | `dt.contact.begin` | From the runtime (D35): `a`, `b` (part id, name, family, `n`, kind, mass of dynamic bodies), `point`, `normal` (a to b), `depth`, `speed`, `force` (N), `sim_time` |
@@ -654,6 +656,7 @@ section "Web embedding"
   depends D2
   depends D30
   depends D38
+  depends D55
   conclude browser_fallback(webgl2)
   conclude common_frame_path(browser)
   conclude frame_driver(browser, stage)
@@ -667,19 +670,31 @@ Web applications embed the twin with the `<digital-twin>` element (`packages/web
 | Piece | Role |
 |---|---|
 | `dt_viewer::Stage` | Renderer, panels, twin and camera; pointer, wheel and key input; renders a frame into a texture view |
-| `dt-web` `Viewer` | wasm-bindgen class over `Stage` drawing into a page canvas; JSON in and out |
+| `dt_viewer::Show` | The open scene's `Stage`, transitions to other scenes and views, stops to go back to (D55) |
+| `dt-web` `Viewer` | wasm-bindgen class over `Show` drawing into a page canvas; JSON in and out |
 | `<digital-twin>` | Fetches the wasm module and scene, sizes the canvas, forwards input, runs the frame loop, validates results, dispatches events |
 
 | Direction | Element API |
 |---|---|
-| Scene and look | attributes `scene` (scene file URL), `assets` (URL of the folder with the document's scan, splat and map files), `view`, `hdr`, `exposure`, `wasm` (module URL override), `backend` (`auto`, `webgpu`, `webgl`) |
+| Scene and look | attributes `scene` (scene file URL or a name in `scenes`; a new one opens with a transition), property `scenes` (`{name: {scene, document?}}`), `assets` (URL of the folder with the document's scan, splat and map files), `view`, `hdr`, `exposure`, `wasm` (module URL override), `backend` (`auto`, `webgpu`, `webgl`), `loader` (loading animation: `squircle`, `ring`, `dots`, `bars`, `grid`, `fold`, `line`, `sheen`, `none`; a child with `slot="loading"` takes its place) |
 | Data in, from the app | `load(document)`, `write({path: value}, time?)` |
 | Data in, from a runtime | attribute `runtime` (stream URL); the runtime sends the document and signals |
-| Commands | `select(partId)`, `focusPart(partId)`, `goTo(view)`, `emit(type, data)` |
-| Events out | `twin-event` DOM events and `on(pattern, handler)` (`*`, `dt.part.*`, or one type): part clicks (with family and `n`) and hovers, panel buttons, keys, camera moves, app events |
-| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `connected()`, `activeBackend()` |
+| Commands | `select(partId)`, `focusPart(partId)`, `goTo(camera, transition?)`, `openScene(name, {view, transition, part}?)`, `back("stop" or "scene")`, `emit(type, data)` |
+| Events out | `twin-event` DOM events and `on(pattern, handler)` (`*`, `dt.part.*`, or one type): part clicks (with family and `n`) and hovers, panel buttons, keys, camera moves, scene changes, app events |
+| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `stops()`, `moving()`, `currentScene`, `connected()`, `activeBackend()` |
 
 Calls made before the viewer is ready run in order once it is. With a runtime the twin also sends its events to the runtime. The element renders a frame only when input, data, animation or a pending pick needs one.
+
+A document says where its camera starts, names further places and sets how its scenes change (D55):
+
+```json
+{
+  "camera": { "target": [72, 50, 0], "yaw": -130, "pitch": 36, "distance": 105 },
+  "views": [{ "name": "press", "camera": { "part": { "family": "motor", "n": 3 }, "pitch": 25 } }],
+  "transition": { "style": "dither", "seconds": 0.8, "cell": 6 },
+  "rules": [{ "on": "dt.part.click", "select": { "family": "motor" }, "do": [{ "view": { "part": "{part}" } }] }]
+}
+```
 
 ## Platform differences
 

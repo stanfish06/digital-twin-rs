@@ -7,16 +7,23 @@
 mod web;
 
 use anyhow::{Context, Result};
+use dt_data::{CameraSpec, PartRef, SceneLink, TransitionSpec};
 use dt_renderer::RenderScene;
-use dt_viewer::{Backend, Button, Sky, Stage, Twin, parse_meta};
+use dt_viewer::{Backend, Button, Show, Sky, Trail, Twin, parse_meta};
 use serde::Deserialize;
 
 /// Options of `Viewer::create`, from JSON. Every field is optional.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
-    /// Named view of the scene to start at (default: the first).
+    /// Named view to start at (default: the document's `camera`, else the scene's first view).
     pub view: Option<String>,
+    /// The page's name for the scene, as `scene` actions and stops give it.
+    pub scene: String,
+    /// `Viewer::trail` of the viewer that this one takes over from.
+    pub trail: Option<Trail>,
+    /// Fades in place of camera flights.
+    pub reduced_motion: bool,
     /// Runtime stream to join, e.g. ws://127.0.0.1:8320/v1/stream. Without it the page feeds the
     /// document and signals.
     pub runtime: Option<String>,
@@ -84,11 +91,47 @@ pub fn parse_values(json: &str) -> Result<Vec<(String, f64)>> {
         .collect()
 }
 
-/// Writes `values` to the stage's twin at `time_ms` (Unix milliseconds).
-pub fn write_values(stage: &mut Stage, values: &[(String, f64)], time_ms: f64) {
-    let time_ns = (time_ms * 1e6) as i64;
-    stage.twin.write(values.iter().map(|(k, v)| (k.as_str(), *v)), time_ns);
-    stage.touch();
+/// Writes `values` to the open scene at `time_ms` (Unix milliseconds).
+pub fn write_values(show: &mut Show, values: &[(String, f64)], time_ms: f64) {
+    show.write(values, (time_ms * 1e6) as i64);
+}
+
+/// What `Viewer::go_to` takes: a camera, and how to get there.
+pub fn parse_move(camera: &str, transition: Option<&str>) -> Result<(CameraSpec, Option<TransitionSpec>)> {
+    let transition = transition
+        .map(|t| serde_json::from_str(t).context("transition"))
+        .transpose()?;
+    Ok((serde_json::from_str(camera).context("camera")?, transition))
+}
+
+/// What `Viewer::depart` takes: a scene as in a `scene` action, and the `part` that leads there.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leave {
+    pub to: String,
+    pub view: Option<CameraSpec>,
+    pub transition: Option<TransitionSpec>,
+    pub part: Option<PartRef>,
+}
+
+impl Leave {
+    pub fn parse(json: &str) -> Result<Self> {
+        serde_json::from_str(json).context("scene")
+    }
+
+    pub fn split(self, twin: &Twin) -> (SceneLink, Option<[f32; 4]>) {
+        let id = match self.part {
+            Some(PartRef::Id(id)) => Some(id),
+            Some(PartRef::Nth { family, n }) => twin.part_id(&family, n),
+            Some(PartRef::Template(_)) | None => None,
+        };
+        let link = SceneLink {
+            to: self.to,
+            view: self.view,
+            transition: self.transition,
+        };
+        (link, id.and_then(|id| twin.part_sphere(id)))
+    }
 }
 
 /// The pointer button of a DOM `MouseEvent.button`: 0 left, 1 middle, 2 right.
@@ -117,6 +160,18 @@ mod tests {
             Backend::WebGl
         );
         assert!(Options::parse(r#"{"exposre":1}"#).is_err());
+    }
+
+    #[test]
+    fn moves_and_scenes_parse() {
+        let (c, t) = parse_move(r#"{"target":[1,2,3],"yaw":90}"#, Some(r#""dither""#)).unwrap();
+        assert!(matches!(c, CameraSpec::Orbit(_)));
+        assert_eq!(t.unwrap().style, dt_data::TransitionStyle::Dither);
+        assert!(parse_move("aisle", None).is_err(), "a name is a JSON string");
+        assert!(parse_move(r#""aisle""#, Some(r#""slide""#)).is_err());
+        let l = Leave::parse(r#"{"to":"cell","part":{"family":"motor","n":2}}"#).unwrap();
+        assert_eq!((l.to.as_str(), l.view), ("cell", None));
+        assert!(Leave::parse(r#"{"to":"cell","url":"x"}"#).is_err());
     }
 
     #[test]

@@ -631,6 +631,8 @@ web-embed: map-ready ## Build the <digital-twin> element (dt-web wasm, packages/
 	pnpm -r --filter './packages/**' build
 	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) --export-scene $(EMBED)/public/scenes
 	mv $(EMBED)/public/scenes/viewer-$(VIEW_PARTS)-s1-v8.bin $(EMBED)/public/scenes/factory.bin
+	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) --group line/2 --export-scene $(EMBED)/public/scenes
+	mv $(EMBED)/public/scenes/viewer-$(VIEW_PARTS)-s1-v8-line-2.bin $(EMBED)/public/scenes/line.bin
 	@mkdir -p $(EMBED)/public/scans/map
 	ln -f $(SITE_MAP) $(EMBED)/public/scans/map/
 

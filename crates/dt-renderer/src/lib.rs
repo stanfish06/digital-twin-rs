@@ -7,6 +7,7 @@
 //! natively and in a browser. `Tier::WebGl2` draws the same passes without storage buffers and
 //! compute: scene tables are data textures and culling runs on the CPU.
 
+mod blend;
 mod cull;
 mod env;
 mod gpu;
@@ -20,6 +21,7 @@ mod sort;
 mod splat;
 mod table;
 
+pub use blend::{BlendPass, BlendStyle};
 pub use env::EnvImage;
 pub use map::{
     MAX_MAP_AREAS, MapAreaTint, MapBuffers, MapImage, MapMaterial, MapModel, MapPass, MapTarget, MapVertex, MapView,

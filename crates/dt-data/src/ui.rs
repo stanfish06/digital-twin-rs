@@ -9,6 +9,7 @@ use crate::binding::{Binding, Mapping, Selector};
 use crate::event::Event;
 use crate::map::MapSpec;
 use crate::signal::{Catalog, History, Quality, Sample, SignalId, Store};
+use crate::view::{BackTo, CameraSpec, SceneLink, TransitionSpec, ViewLink, ViewSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -37,6 +38,15 @@ pub struct Document {
     /// Trained Gaussian splats in the scene (record D9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub splats: Vec<crate::SplatSpec>,
+    /// Where the camera starts (record D55). A new document moves the camera only when this changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraSpec>,
+    /// Named views next to those of the scene file; one of the same name goes first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<ViewSpec>,
+    /// How this scene gives way to another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<TransitionSpec>,
     /// Style every panel starts from; a panel's `style` overrides it field by field.
     #[serde(default)]
     pub theme: PanelStyle,
@@ -1178,6 +1188,12 @@ pub enum Action {
     Set { signal: String, value: f64 },
     /// Write 1 if the signal is 0 or unset, else 0.
     Toggle(String),
+    /// Move the camera (record D55).
+    View(ViewLink),
+    /// Open another scene of the app.
+    Scene(SceneLink),
+    /// Return to where the camera was before the last `view` or `scene`.
+    Back(BackTo),
 }
 
 /// The part a panel or an action is about.
@@ -1356,7 +1372,7 @@ pub fn action_sample(
             let on = store.get(catalog.intern(&path)).is_some_and(|v| v != 0.0);
             (path, if on { 0.0 } else { 1.0 })
         }
-        Action::Open(_) | Action::Close(_) => return None,
+        Action::Open(_) | Action::Close(_) | Action::View(_) | Action::Scene(_) | Action::Back(_) => return None,
     };
     Some(Sample {
         id: catalog.intern(&path),

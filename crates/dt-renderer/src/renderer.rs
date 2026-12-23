@@ -29,6 +29,8 @@ const PICK: &str = include_str!("shaders/pick.wgsl");
 const OVERLAY: &str = include_str!("shaders/overlay.wgsl");
 const OUTLINE: &str = include_str!("shaders/outline.wgsl");
 const PATH: &str = include_str!("shaders/path.wgsl");
+const BAYER: &str = include_str!("shaders/bayer.wgsl");
+const BLEND: &str = include_str!("shaders/blend.wgsl");
 const PARTICLE: &str = include_str!("shaders/particle.wgsl");
 const SCAN: &str = include_str!("shaders/scan.wgsl");
 const SPLAT: &str = include_str!("shaders/splat.wgsl");
@@ -38,7 +40,7 @@ const FETCH_TEXTURE: &str = include_str!("shaders/fetch_texture.wgsl");
 
 /// WGSL source of each renderer module, composed from the shared files. Scene tables are read
 /// through the tier's `fetch_*.wgsl` functions.
-fn source(name: &str, tier: Tier) -> String {
+pub(crate) fn source(name: &str, tier: Tier) -> String {
     let fetch = |sections: &[&str]| {
         let src = match tier {
             Tier::Core => FETCH_STORAGE,
@@ -60,7 +62,8 @@ fn source(name: &str, tier: Tier) -> String {
         "tonemap" => vec![COMMON.into(), TONE.into(), wgsl_section(POST, name)],
         "fxaa" | "downsample" => vec![wgsl_section(POST, name)],
         "pick" => vec![fetch(&["visible"]), PICK.into()],
-        "overlay" => vec![OVERLAY.into()],
+        "overlay" => vec![BAYER.into(), OVERLAY.into()],
+        "blend" => vec![BAYER.into(), BLEND.into()],
         "outline" => vec![fetch(&["visible", "outline"]), OUTLINE.into()],
         "path" => vec![COMMON.into(), PATH.into()],
         "particle" => vec![COMMON.into(), PARTICLE.into()],
@@ -92,7 +95,8 @@ const CORE_ONLY: [&str; 10] = [
 ];
 
 #[cfg(test)]
-const MODULES: [&str; 22] = [
+const MODULES: [&str; 23] = [
+    "blend",
     "cull",
     "raster",
     "shade",

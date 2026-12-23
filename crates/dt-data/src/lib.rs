@@ -26,6 +26,7 @@ mod sim;
 mod splat;
 mod state;
 mod ui;
+mod view;
 
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
@@ -53,4 +54,8 @@ pub use ui::{
     GlassLook, GlassSpec, Justify, LineSpec, MISSING, MarkerShape, Mode, Node, NumberFormat, Paint, PanelSpec,
     PanelStyle, Place, Preset, Resolver, Rule, SceneSpec, SeriesSpec, ShapeSpec, Subject, SubjectFrom, SurfaceSpec,
     TextSize, VectorLayer, VectorSpec, action_sample, expand, format_value, glob,
+};
+pub use view::{
+    BackTo, CameraSpec, EyeSpec, OrbitSpec, PartRef, PartViewSpec, SceneLink, TransitionSpec, TransitionStyle,
+    ViewLink, ViewSpec,
 };

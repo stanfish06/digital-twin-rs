@@ -10,11 +10,13 @@ use crate::map::MapNode;
 use crate::present::{self, Ctx, Parts};
 use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg};
 use dt_data::{
-    Action, Bindings, Bus, Catalog, Document, Event, History, InstanceState, InstanceStates, MotionPart, Motions, Node,
-    PanelSpec, PartInfo, Place, Quality, Resolver, Sample, SignalId, Store, Subject, SubjectFrom, action_sample,
+    Action, BackTo, Bindings, Bus, CameraSpec, Catalog, Document, Event, History, InstanceState, InstanceStates,
+    MotionPart, Motions, Node, PanelSpec, PartInfo, Place, Quality, Resolver, Sample, SceneLink, SignalId, Store,
+    Subject, SubjectFrom, ViewLink, action_sample,
 };
 use dt_renderer::{Camera, GpuInstance, InstanceStyle, Pick, RenderScene, Renderer, STATE_SELECTED};
 use glam::{Affine3A, Vec3};
+use serde::{Deserialize, Serialize};
 
 /// A panel on screen: the document's panel `spec`, about part `subject`, at `anchor`.
 #[derive(Clone, Debug)]
@@ -25,6 +27,40 @@ pub struct Open {
     /// otherwise in world space.
     pub anchor: Option<[f32; 3]>,
 }
+
+/// What a visitor left in a scene, by the ids that stay the same when it is opened again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    /// PartId of the selected part.
+    pub selected: Option<u64>,
+    pub panels: Vec<SavedPanel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedPanel {
+    pub id: String,
+    pub part: Option<u64>,
+    pub anchor: Option<[f32; 3]>,
+}
+
+/// A move of the camera or of the whole view that the document asked for, for `Show` to carry out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Wish {
+    /// The start of the first document.
+    Start(CameraSpec),
+    View(ViewLink),
+    /// Another scene; `at` is the bounding sphere of what was clicked.
+    Scene {
+        link: SceneLink,
+        at: Option<[f32; 4]>,
+    },
+    Back(BackTo),
+    /// To a camera that the viewer worked out itself.
+    Go(crate::camera::Orbit),
+}
+
+/// Wishes kept for `Show`; a process without one (snapshots) drops the rest.
+const MAX_WISHES: usize = 16;
 
 /// What the hooks act on.
 pub struct World {
@@ -65,6 +101,11 @@ pub struct World {
     /// What lies over the maps in open panels, from `MapManager::sync`.
     pub(crate) maps: crate::map::Faces,
     resolver: Resolver,
+    /// A document was loaded, so the next one is a change and not a start.
+    loaded: bool,
+    /// Selection and panels for the document still to come.
+    saved: Option<Saved>,
+    wishes: Vec<Wish>,
 }
 
 /// The template subject for instance `i`; takes the fields so callers can borrow the rest of
@@ -138,7 +179,54 @@ impl World {
         for id in known {
             self.history.track(id, History::DEFAULT_CAPACITY);
         }
+        let camera = document
+            .camera
+            .clone()
+            .filter(|c| Some(c) != self.document.camera.as_ref());
         self.document = document;
+        if let Some(to) = camera {
+            self.wish(if self.loaded {
+                Wish::View(ViewLink { to, transition: None })
+            } else {
+                Wish::Start(to)
+            });
+        }
+        self.loaded = true;
+        if let Some(s) = self.saved.take() {
+            self.restore(s);
+        }
+    }
+
+    pub(crate) fn wish(&mut self, w: Wish) {
+        if self.wishes.len() < MAX_WISHES {
+            self.wishes.push(w);
+        }
+    }
+
+    fn instance_of(&self, part_id: u64) -> Option<usize> {
+        self.part_ids.iter().position(|&p| p == part_id)
+    }
+
+    /// Puts selection and panels back without the click events that made them. Parts and panels
+    /// that are gone stay away.
+    fn restore(&mut self, saved: Saved) {
+        let i = saved.selected.and_then(|id| self.instance_of(id));
+        self.select(i);
+        self.open = saved
+            .panels
+            .into_iter()
+            .filter_map(|p| {
+                let subject = match p.part {
+                    Some(id) => Some(self.instance_of(id)?),
+                    None => None,
+                };
+                Some(Open {
+                    spec: self.document.panels.iter().position(|s| s.id == p.id)?,
+                    subject,
+                    anchor: p.anchor,
+                })
+            })
+            .collect();
     }
 
     fn load_motions(&mut self, document: &Document) {
@@ -227,6 +315,18 @@ impl World {
                     self.history.record(&[sample]);
                 }
             }
+            Action::View(link) => {
+                let s = subject.and_then(|i| subject_at(&self.part_ids, &self.families, &self.ordinals, i));
+                match link.to.about(s.as_ref()) {
+                    Some(to) => self.wish(Wish::View(ViewLink { to, ..link.clone() })),
+                    None => log::warn!("view {:?} needs a part", link.to),
+                }
+            }
+            Action::Scene(link) => {
+                let at = subject.map(|i| self.centers[i]).or(at.map(|[x, y, z]| [x, y, z, 0.0]));
+                self.wish(Wish::Scene { link: link.clone(), at });
+            }
+            Action::Back(to) => self.wish(Wish::Back(*to)),
         }
     }
 
@@ -295,9 +395,25 @@ impl World {
             return;
         };
         let subject = self.event_part(e);
+        // A `scene` action goes in where the panel stands; panels opened by an action keep to theirs.
+        let at = subject.is_none().then(|| self.panel_point(e)).flatten();
         for a in &actions {
-            self.run(a, subject, None);
+            self.run(a, subject, at.filter(|_| matches!(a, Action::Scene(_))));
         }
+    }
+
+    /// Where the world panel that an event names stands.
+    fn panel_point(&mut self, e: &Event) -> Option<[f32; 3]> {
+        let (spec, _) = self.event_node(e)?;
+        let panel = &self.document.panels[spec];
+        let Some(at) = &panel.at else {
+            return self.open.iter().find(|o| o.spec == spec)?.anchor;
+        };
+        let mut p = [0.0f32; 3];
+        for (p, c) in p.iter_mut().zip(at) {
+            *p = Resolver::coord(c, None, &mut self.catalog, &self.store)? as f32;
+        }
+        Some(p)
     }
 
     fn subject_of(&self, o: &Open) -> Option<usize> {
@@ -470,6 +586,9 @@ impl Twin {
             open: Vec::new(),
             maps: Default::default(),
             resolver: Resolver::default(),
+            loaded: false,
+            saved: None,
+            wishes: Vec::new(),
         };
         let mut bus = Bus::new(source, 256);
         // Built-in hooks; apps add their own with `bus.on`.
@@ -507,6 +626,73 @@ impl Twin {
     pub fn load_document(&mut self, document: Document) {
         self.world.load(document);
         self.got_document = true;
+    }
+
+    /// Selection and open panels, to `restore` them in this scene later.
+    pub fn save(&self) -> Saved {
+        let w = &self.world;
+        Saved {
+            selected: w.selected.map(|i| w.part_ids[i]),
+            panels: w
+                .open
+                .iter()
+                .map(|o| SavedPanel {
+                    id: w.document.panels[o.spec].id.clone(),
+                    part: o.subject.map(|i| w.part_ids[i]),
+                    anchor: o.anchor,
+                })
+                .collect(),
+        }
+    }
+
+    /// Puts `saved` back; without a document yet, once it is there.
+    pub fn restore(&mut self, saved: Saved) {
+        if self.world.loaded {
+            self.world.restore(saved);
+        } else {
+            self.world.saved = Some(saved);
+        }
+    }
+
+    /// Takes over the signals of `from`, a twin of the same plant in another scene: latest values
+    /// and the history that its charts kept.
+    pub fn inherit(&mut self, from: &Twin) {
+        let (old, new) = (&from.world, &mut self.world);
+        let mut samples = Vec::new();
+        for (id, path) in old.catalog.entries_from(0) {
+            if old.store.get(id).is_none() {
+                continue;
+            }
+            let local = new.catalog.intern(path);
+            if old.history.is_tracked(id) {
+                new.history.track(local, History::DEFAULT_CAPACITY);
+                let past: Vec<Sample> = old
+                    .history
+                    .since(id, i64::MIN)
+                    .map(|(time_ns, value)| Sample {
+                        id: local,
+                        time_ns,
+                        quality: Quality::Good,
+                        value,
+                    })
+                    .collect();
+                new.history.record(&past);
+            }
+            samples.push(Sample {
+                id: local,
+                ..old.store.sample(id)
+            });
+        }
+        new.store.write(&samples);
+        self.got_samples |= !samples.is_empty();
+    }
+
+    pub(crate) fn has_wishes(&self) -> bool {
+        !self.world.wishes.is_empty()
+    }
+
+    pub(crate) fn take_wishes(&mut self) -> Vec<Wish> {
+        std::mem::take(&mut self.world.wishes)
     }
 
     /// Writes signal values by path at `time_ns` (Unix nanoseconds), as a runtime batch would:
