@@ -25,35 +25,35 @@ impl ObstacleBox {
     }
 }
 
-/// Boxes over the cells of a `dims` grid on `[domain_min, domain_max]` that hold at least
-/// `min_points` of `points`: scanned surfaces as obstacles for an `ObstacleSdf` with that domain and
+/// Boxes over the cells of a `dims` grid on `[domain_min, domain_max]` whose `points`, each with a
+/// weight, add up to at least `min_weight`: scanned surfaces as obstacles for an `ObstacleSdf` with that domain and
 /// grid. A scan has no inside, so walls come out one cell thick.
 pub fn occupied_cells(
     domain_min: Vec3,
     domain_max: Vec3,
     dims: [u32; 3],
-    points: impl Iterator<Item = Vec3>,
-    min_points: u32,
+    points: impl Iterator<Item = (Vec3, f32)>,
+    min_weight: f32,
 ) -> Vec<ObstacleBox> {
     let dims = dims.map(|d| d.max(2));
     let cell = (domain_max - domain_min).max(Vec3::splat(1e-3)) / Vec3::from(dims.map(|d| d as f32));
-    let mut counts = vec![0u32; dims.iter().map(|d| *d as usize).product()];
+    let mut weights = vec![0f32; dims.iter().map(|d| *d as usize).product()];
     let size = glam::UVec3::from(dims);
-    for p in points {
+    for (p, weight) in points {
         let q = (p - domain_min) / cell;
         // Also false for NaN.
         if !(q.cmpge(Vec3::ZERO).all() && q.cmplt(size.as_vec3()).all()) {
             continue;
         }
         let i = q.as_uvec3();
-        counts[((i.z * dims[1] + i.y) * dims[0] + i.x) as usize] += 1;
+        weights[((i.z * dims[1] + i.y) * dims[0] + i.x) as usize] += weight;
     }
     // Slightly smaller than the cell, so that rounding cannot reach into the next one.
     let inset = cell * 1e-3;
-    counts
+    weights
         .iter()
         .enumerate()
-        .filter(|(_, n)| **n >= min_points.max(1))
+        .filter(|(_, w)| **w > 0.0 && **w >= min_weight)
         .map(|(i, _)| {
             let i = i as u32;
             let at = glam::UVec3::new(i % dims[0], i / dims[0] % dims[1], i / dims[0] / dims[1]).as_vec3();
@@ -344,7 +344,7 @@ mod tests {
             Vec3::splat(10.0),
             Vec3::splat(f32::NAN),
         ]);
-        let boxes = occupied_cells(lo, hi, dims, points, 5);
+        let boxes = occupied_cells(lo, hi, dims, points.map(|p| (p, 1.0)), 5.0);
         assert_eq!(boxes.len(), 400);
         let sdf = ObstacleSdf::bake(lo, hi, dims, &boxes);
         // One cell thick: no box reaches into its neighbours.

@@ -11,6 +11,7 @@ use crate::gpu::{
 use crate::scan::{ScanDraw, ScanPass, ScanStats};
 use crate::scene::{CLASS_TRIS, GpuInstance, RenderScene};
 use crate::shadow::{self, CASCADES};
+use crate::splat::{SplatDraw, SplatPass, SplatStats};
 use crate::table::{TABLE_WIDTH, Table, Tier, table};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -30,6 +31,8 @@ const OUTLINE: &str = include_str!("shaders/outline.wgsl");
 const PATH: &str = include_str!("shaders/path.wgsl");
 const PARTICLE: &str = include_str!("shaders/particle.wgsl");
 const SCAN: &str = include_str!("shaders/scan.wgsl");
+const SPLAT: &str = include_str!("shaders/splat.wgsl");
+const TONE: &str = include_str!("shaders/tone.wgsl");
 const FETCH_STORAGE: &str = include_str!("shaders/fetch_storage.wgsl");
 const FETCH_TEXTURE: &str = include_str!("shaders/fetch_texture.wgsl");
 
@@ -54,7 +57,7 @@ fn source(name: &str, tier: Tier) -> String {
             SHADE.into(),
         ],
         "gtao" | "blur" => vec![COMMON.into(), wgsl_section(AO, name)],
-        "tonemap" => vec![COMMON.into(), wgsl_section(POST, name)],
+        "tonemap" => vec![COMMON.into(), TONE.into(), wgsl_section(POST, name)],
         "fxaa" | "downsample" => vec![wgsl_section(POST, name)],
         "pick" => vec![fetch(&["visible"]), PICK.into()],
         "overlay" => vec![OVERLAY.into()],
@@ -62,14 +65,34 @@ fn source(name: &str, tier: Tier) -> String {
         "path" => vec![COMMON.into(), PATH.into()],
         "particle" => vec![COMMON.into(), PARTICLE.into()],
         "scan draw" => vec![COMMON.into(), wgsl_section(SCAN, "draw")],
-        "scan resolve" => vec![COMMON.into(), wgsl_section(SCAN, "resolve")],
+        "scan resolve" => vec![COMMON.into(), TONE.into(), wgsl_section(SCAN, "resolve")],
+        "splat project" => vec![TONE.into(), wgsl_section(SPLAT, "project")],
+        "splat draw" => vec![wgsl_section(SPLAT, "draw")],
+        "splat composite" => vec![COMMON.into(), TONE.into(), wgsl_section(SPLAT, "composite")],
+        "splat pick" => vec![wgsl_section(SPLAT, "pick")],
+        "histogram" | "prefix" | "reorder" => vec![wgsl_section(crate::sort::SORT, name)],
         _ => panic!("no shader module {name}"),
     };
     parts.join("\n")
 }
 
+/// Modules of passes that WebGL2 does without: they need storage buffers or compute.
 #[cfg(test)]
-const MODULES: [&str; 15] = [
+const CORE_ONLY: [&str; 10] = [
+    "cull",
+    "scan draw",
+    "scan resolve",
+    "splat project",
+    "splat draw",
+    "splat composite",
+    "splat pick",
+    "histogram",
+    "prefix",
+    "reorder",
+];
+
+#[cfg(test)]
+const MODULES: [&str; 22] = [
     "cull",
     "raster",
     "shade",
@@ -84,6 +107,13 @@ const MODULES: [&str; 15] = [
     "particle",
     "scan draw",
     "scan resolve",
+    "splat project",
+    "splat draw",
+    "splat composite",
+    "splat pick",
+    "histogram",
+    "prefix",
+    "reorder",
     "downsample",
 ];
 
@@ -169,6 +199,10 @@ pub struct Settings {
     pub scan_spacing_px: f32,
     /// Most scan disks drawn per frame; past it, all scans get coarser.
     pub scan_budget: usize,
+    /// Most splats drawn per frame, up to `MAX_DRAWN_SPLATS`; past it, the least visible are left out.
+    pub splat_budget: usize,
+    /// Smooths edges in the final image.
+    pub fxaa: bool,
 }
 
 impl Default for Settings {
@@ -186,6 +220,8 @@ impl Default for Settings {
             outline_glow: 8.0,
             scan_spacing_px: 1.5,
             scan_budget: 3_000_000,
+            splat_budget: 2_000_000,
+            fxaa: true,
         }
     }
 }
@@ -396,6 +432,8 @@ pub struct Renderer {
     blur: wgpu::RenderPipeline,
     tonemap: wgpu::RenderPipeline,
     fxaa: wgpu::RenderPipeline,
+    /// In place of `fxaa` when that is off.
+    copy: wgpu::RenderPipeline,
     shadow_layers: Vec<wgpu::TextureView>,
     shadow_array: wgpu::TextureView,
     lin: wgpu::Sampler,
@@ -414,7 +452,7 @@ pub struct Renderer {
     pick_out: wgpu::Texture,
     pick_read: wgpu::Buffer,
     pick_state: PickState,
-    /// The scans changed after the pick was encoded: its scan id means nothing any more.
+    /// The scans or splats changed after the pick was encoded: its id means nothing any more.
     pick_outdated: bool,
     pick_slot: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
     last_inv_view_proj: glam::Mat4,
@@ -447,6 +485,8 @@ pub struct Renderer {
     scan: Option<ScanPass>,
     /// Stands in for the id target in the pick pass when there are no scans: one zero texel.
     no_scan_ids: wgpu::TextureView,
+    /// None on `Tier::WebGl2`.
+    splat: Option<SplatPass>,
 }
 
 struct ParticleSlot {
@@ -459,9 +499,10 @@ struct ParticleSlot {
 
 /// Bytes of the pick result, one Rgba32Uint texel.
 const PICK_BYTES: u64 = 16;
-/// What a pick found; mirrors `pick.wgsl`.
+/// What a pick found; mirrors `pick.wgsl` and `splat.wgsl`.
 const PICK_PART: u32 = 1;
 const PICK_SCAN: u32 = 2;
+const PICK_SPLAT: u32 = 3;
 const OVERLAY_QUAD_SIZE: u64 = size_of::<OverlayQuad>() as u64;
 const _: () = assert!(OVERLAY_QUAD_SIZE <= OVERLAY_STRIDE);
 /// Levels of the backdrop blur chain, the half-resolution base included.
@@ -842,10 +883,12 @@ pub struct InstanceStyle {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pick {
     pub pixel: (u32, u32),
-    /// None over the background and over a scan.
+    /// None over the background, a scan and splats.
     pub hit: Option<PickHit>,
     /// The scanned point under the pixel, where a scan is in front.
     pub scan: Option<ScanHit>,
+    /// The splat that adds most to the pixel, where splats hide what is behind them.
+    pub splat: Option<SplatHit>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -862,6 +905,16 @@ pub struct ScanHit {
     pub scan: usize,
     pub disk: u32,
     /// World position of the surface under the pixel.
+    pub position: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplatHit {
+    /// Index in the slice given to `set_splats`.
+    pub draw: usize,
+    /// Place in the placement's buffers: chunk times `SPLAT_CHUNK` plus the place in the chunk.
+    pub splat: u32,
+    /// World position at the mean depth of the splats in the pixel.
     pub position: Vec3,
 }
 
@@ -1476,14 +1529,16 @@ impl Renderer {
             LDR_FORMAT,
             None,
         );
-        let fxaa = fullscreen_pipeline(
-            device,
-            &fxaa_module,
-            Some(&pipeline_layout(device, "fxaa", &[Some(&layouts.fxaa)])),
-            "fs_fxaa",
-            target_format,
-            None,
-        );
+        let [fxaa, copy] = ["fs_fxaa", "fs_copy"].map(|entry| {
+            fullscreen_pipeline(
+                device,
+                &fxaa_module,
+                Some(&pipeline_layout(device, "fxaa", &[Some(&layouts.fxaa)])),
+                entry,
+                target_format,
+                None,
+            )
+        });
         let gtao = fullscreen_pipeline(
             device,
             &gtao_module,
@@ -1568,6 +1623,21 @@ impl Renderer {
                 HDR_FORMAT,
             )
         });
+        // Projecting and sorting take compute shaders, which WebGL2 lacks.
+        let splat = (tier == Tier::Core).then(|| {
+            SplatPass::new(
+                device,
+                &crate::splat::Modules {
+                    project: &m("splat project"),
+                    draw: &m("splat draw"),
+                    composite: &m("splat composite"),
+                    pick: &m("splat pick"),
+                },
+                LIGHTING_SIZE,
+                DEPTH_FORMAT,
+                HDR_FORMAT,
+            )
+        });
         let targets = Self::make_targets(
             device,
             &layouts,
@@ -1596,7 +1666,7 @@ impl Renderer {
         let pick_read = empty_buffer(
             device,
             "pick readback",
-            PICK_BYTES,
+            2 * PICK_BYTES,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
         let overlay_module = m("overlay");
@@ -1688,6 +1758,7 @@ impl Renderer {
             particle_draw_count: 0,
             scan,
             no_scan_ids,
+            splat,
             pick: fullscreen_pipeline(
                 device,
                 &pick_module,
@@ -1722,6 +1793,7 @@ impl Renderer {
             blur,
             tonemap,
             fxaa,
+            copy,
             shadow_layers,
             shadow_array,
             lin,
@@ -1762,7 +1834,7 @@ impl Renderer {
             |label, format, usage| target(device, label, size, 1, format, usage).create_view(&Default::default());
         let vis = view("visibility", VIS_FORMAT, rt);
         let depth = view("depth", DEPTH_FORMAT, rt);
-        let hdr = view("hdr", HDR_FORMAT, rt);
+        let hdr = view("hdr", HDR_FORMAT, rt | U::COPY_SRC);
         let ldr = view("ldr", LDR_FORMAT, rt);
         let ao_format = ao_format(Tier::of(device));
         let ao_raw = view("ao raw", ao_format, rt);
@@ -1903,6 +1975,16 @@ impl Renderer {
             scan_ids.unwrap_or(&self.no_scan_ids),
             self.size,
         );
+        if let Some(splat) = &mut self.splat {
+            splat.rebuild_targets(
+                device,
+                &self.lighting,
+                &self.buffers.pick_at,
+                &self.targets.depth,
+                HDR_FORMAT,
+                self.size,
+            );
+        }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
@@ -2052,6 +2134,21 @@ impl Renderer {
                     focal: h / (2.0 * (fov * 0.5).tan()),
                     min_px: s.scan_spacing_px.max(0.1),
                     budget: s.scan_budget,
+                },
+            );
+        }
+        if let Some(splat) = self.splat.as_mut().filter(|s| !s.is_empty()) {
+            let right = forward.cross(up).normalize();
+            splat.prepare(
+                queue,
+                &crate::splat::View {
+                    planes: &shadow::planes(vp, true),
+                    eye: cam.eye,
+                    axes: [right, right.cross(forward), forward],
+                    focal: h / (2.0 * (fov * 0.5).tan()),
+                    near: NEAR,
+                    size: self.size,
+                    budget: s.splat_budget,
                 },
             );
         }
@@ -2291,6 +2388,10 @@ impl Renderer {
         if let Some(scan) = &self.scan {
             scan.encode(encoder, &t.depth, &t.hdr);
         }
+        let picking = matches!(self.pick_state, PickState::Requested(..));
+        if let Some(splat) = &self.splat {
+            splat.encode(encoder, &t.depth, &t.hdr, picking);
+        }
         if let (Some(vb), Some(ib), true) = (&self.path_vertices, &self.path_indices, self.path_index_count > 0) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("paths"),
@@ -2339,8 +2440,9 @@ impl Renderer {
             }
         }
         fullscreen(encoder, "tonemap", &t.ldr, &self.tonemap, &[(&t.tonemap_bg, &[])]);
-        fullscreen(encoder, "fxaa", target_view, &self.fxaa, &[(&t.fxaa_bg, &[])]);
-        if let PickState::Requested(..) = self.pick_state {
+        let to_target = if self.settings.fxaa { &self.fxaa } else { &self.copy };
+        fullscreen(encoder, "fxaa", target_view, to_target, &[(&t.fxaa_bg, &[])]);
+        if picking {
             let out = self.pick_out.create_view(&Default::default());
             fullscreen(encoder, "pick", &out, &self.pick, &[(&t.pick_bg, &[])]);
             encoder.copy_texture_to_buffer(
@@ -2351,6 +2453,9 @@ impl Renderer {
                 },
                 self.pick_out.size(),
             );
+            if let Some(splat) = &self.splat {
+                splat.encode_pick(encoder, &self.pick_read, PICK_BYTES);
+            }
         }
     }
 
@@ -2758,6 +2863,21 @@ impl Renderer {
         }
     }
 
+    /// Replaces the splats drawn by `encode`; an empty slice clears them and frees their memory.
+    /// Does nothing on `Tier::WebGl2`, which draws no splats.
+    pub fn set_splats(&mut self, device: &wgpu::Device, splats: &[SplatDraw]) {
+        let Some(splat) = &mut self.splat else { return };
+        self.pick_outdated = true;
+        if splat.set(device, splats) {
+            self.rebuild_targets(device);
+        }
+    }
+
+    /// Splats and chunks of the last `prepare`.
+    pub fn splat_stats(&self) -> SplatStats {
+        self.splat.as_ref().map(SplatPass::stats).unwrap_or_default()
+    }
+
     /// Scan disks and chunks of the last `prepare`.
     pub fn scan_stats(&self) -> ScanStats {
         self.scan.as_ref().map(ScanPass::stats).unwrap_or_default()
@@ -2799,14 +2919,15 @@ impl Renderer {
         if !ok {
             return None;
         }
-        let words: [u32; 4] = {
+        let [scene, splats]: [[u32; 4]; 2] = {
             let data = self.pick_read.get_mapped_range(..).ok()?;
-            bytemuck::pod_read_unaligned(&data[..PICK_BYTES as usize])
+            bytemuck::pod_read_unaligned(&data[..2 * PICK_BYTES as usize])
         };
         self.pick_read.unmap();
-        // (kind, depth bits, id); kind 0 is the background.
-        let [kind, depth, id, _] = words;
-        if kind == PICK_SCAN && self.pick_outdated {
+        // (kind, depth bits, id); kind 0 is the background. Splats give an answer of their own,
+        // with kind 0 where they hide nothing.
+        let [kind, depth, id, _] = if splats[0] == PICK_SPLAT { splats } else { scene };
+        if (kind == PICK_SCAN || kind == PICK_SPLAT) && self.pick_outdated {
             // `pick_at` still holds the pixel; the next frame answers with the new ids.
             self.pick_state = PickState::Requested(x, y);
             return None;
@@ -2838,10 +2959,21 @@ impl Renderer {
                 disk,
                 position: position(),
             });
+        let splat = self
+            .splat
+            .as_ref()
+            .filter(|_| kind == PICK_SPLAT)
+            .and_then(|s| s.locate(id))
+            .map(|(draw, splat)| SplatHit {
+                draw,
+                splat,
+                position: position(),
+            });
         Some(Pick {
             pixel: (x, y),
             hit,
             scan,
+            splat,
         })
     }
 }
@@ -2853,7 +2985,8 @@ mod tests {
 
     fn validate(label: &str, src: &str) {
         let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(src)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+        let none = naga::valid::Capabilities::empty();
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), none)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(src)));
     }
@@ -2900,8 +3033,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{label} {}: {e}", entry.name));
             }
         };
-        // Culling and scans need `Tier::Core`.
-        for name in MODULES.iter().filter(|n| **n != "cull" && !n.starts_with("scan")) {
+        for name in MODULES.iter().filter(|n| !CORE_ONLY.contains(n)) {
             translate(name, &source(name, Tier::WebGl2));
         }
         for name in crate::env::SECTIONS {

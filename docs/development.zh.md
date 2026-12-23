@@ -227,6 +227,21 @@ make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转�
 
 `pivot` 是落在 `at` 处的源坐标点；带地理坐标的扫描需要在其中部附近指定一个。`color` 可为 `rgb`、`intensity`、`height`、`class` 或 `solid`。原生查看器直接读取源格式；浏览器需要 `target/web/scans/` 下的 `.dtscan` 文件。
 
+## 训练得到的泼溅
+
+`documents/splat.json` 将一个由照片重建的海螺放置两次（D9）。`make splat-viewer` 首次运行时下载（4 MB）并打开它。
+
+文档在 `splats` 下指定泼溅文件。浏览器和原生查看器都直接读取这些文件，所在文件夹与扫描相同：
+
+```json
+"splats": [{
+  "id": "pump", "source": "pump/trained.ply", "up": "-y",
+  "at": [102.0, 68.5, 1.35], "yaw": 90.0, "scale": 1.2, "obstacle": true
+}]
+```
+
+支持的格式为训练程序写出的 `.ply`、`.spz`，以及带 `KHR_gaussian_splatting` 的 `.glb`（不支持压缩扩展）。SPZ 和 glTF 使用 `"up": "y"`；训练程序写出的 PLY 文件大多需要 `"-y"` 才能直立。`scale` 为文件中每单位对应的米数，仅凭照片无法得到。
+
 ## Web 嵌入
 
 `packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。
@@ -246,6 +261,7 @@ make docs          # agentdoc：结构、语言镜像、声明、源码指针、
 make live-check    # 运行时、信号、原生查看器：点击、面板、叠加层（浏览器版 live-check-web）
 make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
 make scan-check    # 工厂中的扫描：遮挡、拾取点、粒子与预算（浏览器版 scan-check-web）
+make splat-check   # 训练得到的泼溅：像素与 CPU 渲染对照、拾取、粒子与预算（浏览器版 splat-check-web）
 make styles-check  # 面板外观：颜色、对比度、抖动单元与预算（浏览器版 styles-check-web）
 make styles-page   # 重新渲染 docs/design-panel-styles.html 的面板图像
 make embed-test    # 元素和 React 组件在 Chromium 中的 Playwright 测试

@@ -10,11 +10,11 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/event.rs`: `Event` (CloudEvents attribute names), `Sink` (conflate hover and camera, drop oldest otherwise), `Bus` (event queue with hooks, D23), `rfc3339`.
 - `src/motion.rs`: `MotionSpec` (`motions`: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms, parents first), D31. A `pose` step reads seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` (`POSE_FIELDS`) and replaces the transform once all seven have values.
 - `src/sim.rs`: `SimSpec` and its parts (`sim`), `ParamValue` (constant or signal binding).
-- `src/scan.rs`: `ScanSpec`.
+- `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
 - `src/physics.rs`: `PhysicsSpec` (`physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
 - `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, `evaluate` per step, `signals` that drive it). Amounts are motion `Drive`s.
 - `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (`groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).
-- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, scans, theme, groups, physics; `all_motions` adds the physics pose motions), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26), `PanelStyle` with `shape: Option<ShapeSpec>`, `Preset`, `DitherSpec`, `DeviceSpec`, `ramp` and `layered`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
+- `src/ui.rs`: `Document` (bindings, panels, rules, scene, motions, sim, scans, splats, theme, groups, physics; `all_motions` adds the physics pose motions), `PanelSpec` with `surface: Option<SurfaceSpec>` and a `Node` tree (`Stack`, `Arc`, `Vector`, curved `Timeline`, D26), `PanelStyle` with `shape: Option<ShapeSpec>`, `Preset`, `DitherSpec`, `DeviceSpec`, `ramp` and `layered`, `SceneSpec` and `LineSpec`, `Rule` and `Action`, `Resolver` (template paths to ids and values, counts, chart series from `History`), `action_sample` (what `set` and `toggle` write).
 
 ## Rules
 

@@ -2936,6 +2936,7 @@ dependencies = [
  "log",
  "meshopt",
  "naga",
+ "pollster",
  "serde",
  "serde_json",
  "wgpu",

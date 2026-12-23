@@ -15,6 +15,8 @@ mod renderer;
 mod scan;
 mod scene;
 mod shadow;
+mod sort;
+mod splat;
 mod table;
 
 pub use env::EnvImage;
@@ -22,10 +24,11 @@ pub use material::{Material, Pattern};
 pub use renderer::{
     Backdrop, Camera, Glass, GlassBend, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, OverlayDither, OverlaySurface,
     ParticleCloud, ParticleColorBy, Path, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SELECTED,
-    ScanHit, Settings,
+    ScanHit, Settings, SplatHit,
 };
 pub use scan::{SCAN_CHUNK_DISKS, ScanBuffers, ScanChunk, ScanColorBy, ScanDraw, ScanStats};
 pub use scene::{GpuCluster, GpuInstance, GpuLod, GpuMesh, InstanceInput, MeshInput, RenderScene};
 #[cfg(not(target_arch = "wasm32"))]
 pub use scene::{PrepOptions, build};
+pub use splat::{MAX_DRAWN_SPLATS, SPLAT_CHUNK, SplatBuffers, SplatDraw, SplatStats};
 pub use table::Tier;

@@ -25,3 +25,6 @@ wgpu = { workspace = true, features = ["webgl"] }
 # Turns on the GLSL writer of the naga that wgpu re-exports, for the shader translation test.
 [dev-dependencies]
 naga = { version = "30.0.2", features = ["glsl-out"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pollster.workspace = true

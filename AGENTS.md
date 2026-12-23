@@ -8,7 +8,7 @@ Read a module's `AGENTS.md` before editing in it.
 
 - `bench/`: G1 gate benchmarks (Rust, wgpu, Bevy, wasm32).
 - `crates/dt-scenegen/`: deterministic factory scene generator for tests and benchmarks (Rust).
-- `crates/dt-io/`: point cloud import: reads LAS, LAZ, E57 and PLY, fits one disk per point and writes `.dtscan` files (Rust, wasm32).
+- `crates/dt-io/`: point cloud and Gaussian splat import: reads LAS, LAZ, E57 and PLY clouds, fits one disk per point and writes `.dtscan` files; reads PLY, SPZ and GLB splats (Rust, wasm32).
 - `crates/dt-renderer/`: GPU-driven renderer library: cluster culling, visibility buffer, PBR materials, shadows (Rust, wgpu, WGSL, wasm32).
 - `crates/dt-sim/`: fixed-step GPU particle simulation and field probes (Rust, wgpu, WGSL, wasm32).
 - `crates/dt-viewer/`: development viewer and screenshot tool for `dt-renderer`, native and browser (Rust, wgpu, winit, wasm32).
