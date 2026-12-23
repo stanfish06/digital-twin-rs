@@ -1,6 +1,6 @@
 //! Asset readers. A point cloud (LAS, LAZ, E57, PLY) becomes a [`Scan`]: one oriented Gaussian
 //! disk per kept point, fitted to its nearest neighbours and packed into 16 bytes, in chunks the
-//! renderer culls and thins by distance (record D38 in `docs/design.md`).
+//! renderer culls and thins by distance (record D45 in `docs/design.md`).
 //!
 //! The `convert` feature holds the source readers and the fit; browser builds leave it out and
 //! load the packed file that `scan-convert` writes.
