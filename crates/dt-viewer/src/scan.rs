@@ -1,4 +1,4 @@
-//! Scans of the document (record D38): loads the point clouds that `Document.scans` names, places
+//! Scans of the document (record D45): loads the point clouds that `Document.scans` names, places
 //! them, hands them to the renderer, and answers what a pick on one hit and where they block
 //! particles.
 //!
@@ -8,7 +8,7 @@
 use crate::twin::Twin;
 use dt_data::{ScanColorSpec, ScanSpec};
 use dt_io::{Scan, ScanMeta};
-use dt_renderer::{Renderer, SCAN_CHUNK_DISKS, ScanBuffers, ScanColorBy, ScanDraw, ScanHit};
+use dt_renderer::{Renderer, SCAN_CHUNK_DISKS, ScanBuffers, ScanColorBy, ScanDraw, ScanHit, Tier};
 use dt_sim::ObstacleBox;
 use glam::{DMat3, DVec3, Mat3, Mat4, Vec3};
 use std::collections::HashMap;
@@ -117,7 +117,12 @@ impl ScanManager {
             for s in &self.specs {
                 if !self.files.contains_key(&s.source) {
                     self.files.insert(s.source.clone(), File::Loading);
-                    request(&self.folder, &s.source, self.inbox.0.clone());
+                    let tx = self.inbox.0.clone();
+                    if renderer.tier() == Tier::Core {
+                        request(&self.folder, &s.source, tx);
+                    } else {
+                        let _ = tx.send((s.source.clone(), Err("scans are not drawn with WebGL2".into())));
+                    }
                 }
             }
             self.stale = true;

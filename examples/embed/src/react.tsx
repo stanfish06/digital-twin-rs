@@ -5,6 +5,10 @@ import doc from "./document.json";
 import { LOG_SIZE, NOISY, describe } from "./events";
 import { Plant, STEP_S } from "./plant";
 
+// ?backend=webgl (or webgpu) forces one graphics API.
+const BACKENDS = ["auto", "webgpu", "webgl"] as const;
+const backend = BACKENDS.find((b) => b === new URLSearchParams(location.search).get("backend"));
+
 function App() {
   const twin = useRef<DigitalTwinElement>(null);
   const [speed, setSpeed] = useState(60);
@@ -41,6 +45,7 @@ function App() {
         ref={twin}
         scene="/scenes/factory.bin"
         view="closeup"
+        backend={backend}
         document={doc}
         signals={line}
         onEvent={onEvent}

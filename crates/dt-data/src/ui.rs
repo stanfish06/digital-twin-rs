@@ -30,7 +30,7 @@ pub struct Document {
     /// Simulation entries (record D17).
     #[serde(default)]
     pub sim: Vec<crate::SimSpec>,
-    /// Scanned point clouds in the scene (record D38).
+    /// Scanned point clouds in the scene (record D45).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scans: Vec<crate::ScanSpec>,
     /// Style every panel starts from; a panel's `style` overrides it field by field.

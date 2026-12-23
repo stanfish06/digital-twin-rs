@@ -3,6 +3,7 @@
 //! events), the document-to-UI mapping, the frame and input logic, and natively the preparation of
 //! the generated factory for the renderer.
 
+pub mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod materials;
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,9 +14,10 @@ pub mod sim;
 pub mod stage;
 pub mod twin;
 
+pub use gpu::{Backend, Gpu, Screen, request_device};
 #[cfg(not(target_arch = "wasm32"))]
 pub use prepare::prepare;
 pub use scan::{ScanFolder, ScanManager};
 pub use sim::SimManager;
-pub use stage::{Button, Meta, Orbit, Sky, Stage, environment, overlays, parse_meta, request_device};
+pub use stage::{Button, Meta, Orbit, Sky, Stage, environment, new_ui, overlays, parse_meta};
 pub use twin::Twin;
