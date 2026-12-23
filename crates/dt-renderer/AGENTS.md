@@ -1,6 +1,6 @@
 # crates/dt-renderer
 
-Renders a prepared scene (meshes cut into clusters, instances, materials) with GPU culling (CPU culling on WebGL2), a visibility buffer, procedural PBR materials, image-based lighting, cascaded sun shadows, GTAO, tone mapping and FXAA. Read `docs/architecture.md` (Renderer) and records D2, D3, D19 to D22 and D38 in `docs/design.md`.
+Renders a prepared scene (meshes cut into clusters, instances, materials) with GPU culling (CPU culling on WebGL2), a visibility buffer, procedural PBR materials, image-based lighting, cascaded sun shadows, GTAO, tone mapping and FXAA. Read `docs/architecture.md` (Renderer) and records D2, D3, D19 to D22, D38 and D45 in `docs/design.md`.
 
 ## Layout
 
@@ -11,8 +11,9 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - `src/env.rs`: `EnvImage` (procedural sky or Radiance `.hdr`), sun extraction, SH9 irradiance, and `EnvGpu::bake` (cube map, GGX prefilter, DFG table).
 - `src/shadow.rs`: cascade splits and fitting, frustum planes.
 - `src/renderer.rs`: `Renderer`, `Settings`, `Camera` (`up`: +Z, or +Y when looking along Z), `Lighting`; pipelines, bind groups and the frame graph in `encode`; `InstanceStyle` (color, flags, outline), `Path` ribbons (`set_paths`), `ParticleCloud` instanced GPU billboards (`set_particle_clouds`), `Overlay` panels with `Backdrop` blur, `Glass`, custom `R16Float` silhouette SDF, `OverlayDither` scene tones and opening (D36), `OverlaySurface` 3D curved/perspective projection and glow (`encode_overlays`).
+- `src/scan.rs`: scans as Gaussian disks (D45): `ScanBuffers`, `ScanDraw` (`Renderer::set_scans`), the choice of chunks and detail per frame, the depth, color and resolve passes, and disk ids for picks.
 - `src/gpu.rs`: wgpu helpers and `wgsl_section`.
-- `src/shaders/`: `common` (shared structs), `fetch_storage` and `fetch_texture` (the `load_*` table reads of each tier), `select` and `cull` (instance and cluster culling), `raster` (visibility and shadow depth), `pattern` (procedural surfaces), `brdf`, `shade` (material and lighting pass), `outline` (part outlines added to HDR), `path` (ribbons into HDR), `particle` (velocity-aligned particle billboards into HDR), `ao`, `post` (tone map, FXAA, backdrop downsample), `overlay` (UI panels, liquid glass ported from github.com/bilalgursen/liquid-glass), `pick`, `env` (bake passes).
+- `src/shaders/`: `common` (shared structs), `fetch_storage` and `fetch_texture` (the `load_*` table reads of each tier), `select` and `cull` (instance and cluster culling), `raster` (visibility and shadow depth), `pattern` (procedural surfaces), `brdf`, `shade` (material and lighting pass), `outline` (part outlines added to HDR), `path` (ribbons into HDR), `particle` (velocity-aligned particle billboards into HDR), `scan` (disks of scanned surfaces), `ao`, `post` (tone map, FXAA, backdrop downsample), `overlay` (UI panels, liquid glass ported from github.com/bilalgursen/liquid-glass), `pick`, `env` (bake passes).
 
 ## Rules
 
@@ -24,4 +25,5 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - Materials are object-space procedural patterns with no UVs (D19). Pattern detail fades with the pixel footprint and its lost slope variance goes into roughness; keep that when adding a pattern.
 - Shadow cascades reuse the cluster cull path in orthographic mode (`camera.proj.x = 1`) with their own, smaller list set (D20).
 - `Renderer` keeps a CPU copy of the instance buffer for hidden-bit uploads. Write instance records only through `set_instances` and `set_styles`, which keep the copy in sync.
+- `undo_pbr_neutral` in `scan.wgsl` inverts `pbr_neutral` in `post.wgsl`. Change both together.
 - A rendering change is handed over with viewer screenshots of the affected views, native and Chromium (`docs/testing.md` (Rules)).

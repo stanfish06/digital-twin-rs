@@ -12,6 +12,7 @@ mod env;
 mod gpu;
 mod material;
 mod renderer;
+mod scan;
 mod scene;
 mod shadow;
 mod table;
@@ -21,8 +22,9 @@ pub use material::{Material, Pattern};
 pub use renderer::{
     Backdrop, Camera, Glass, GlassBend, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, OverlayDither, OverlaySurface,
     ParticleCloud, ParticleColorBy, Path, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SELECTED,
-    Settings,
+    ScanHit, Settings,
 };
+pub use scan::{SCAN_CHUNK_DISKS, ScanBuffers, ScanChunk, ScanColorBy, ScanDraw, ScanStats};
 pub use scene::{GpuCluster, GpuInstance, GpuLod, GpuMesh, InstanceInput, MeshInput, RenderScene};
 #[cfg(not(target_arch = "wasm32"))]
 pub use scene::{PrepOptions, build};

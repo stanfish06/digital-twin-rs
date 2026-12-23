@@ -1,6 +1,6 @@
 //! Frame graph: cull -> visibility buffer -> 4 shadow cascades (each culled and drawn depth-only)
-//! -> GTAO -> material and lighting pass into HDR -> part outlines -> scene paths -> tone map
-//! -> FXAA into the target. Overlays (UI panels) are drawn over the target afterwards.
+//! -> GTAO -> material and lighting pass into HDR -> part outlines -> scans -> scene paths
+//! -> particles -> tone map -> FXAA into the target. Overlays (UI panels) are drawn over the target afterwards.
 
 use crate::cull::{CpuCull, Draw};
 use crate::env::{EnvGpu, EnvImage, SPEC_MIPS};
@@ -8,6 +8,7 @@ use crate::gpu::{
     bind_group_entries, compute_with_layout, empty_buffer, fullscreen_pipeline, init_buffer, layout, pipeline_layout,
     sampler, shader, storage, target, texture, uniform, wgsl_section, wgsl_sections,
 };
+use crate::scan::{ScanDraw, ScanPass, ScanStats};
 use crate::scene::{CLASS_TRIS, GpuInstance, RenderScene};
 use crate::shadow::{self, CASCADES};
 use crate::table::{TABLE_WIDTH, Table, Tier, table};
@@ -28,6 +29,7 @@ const OVERLAY: &str = include_str!("shaders/overlay.wgsl");
 const OUTLINE: &str = include_str!("shaders/outline.wgsl");
 const PATH: &str = include_str!("shaders/path.wgsl");
 const PARTICLE: &str = include_str!("shaders/particle.wgsl");
+const SCAN: &str = include_str!("shaders/scan.wgsl");
 const FETCH_STORAGE: &str = include_str!("shaders/fetch_storage.wgsl");
 const FETCH_TEXTURE: &str = include_str!("shaders/fetch_texture.wgsl");
 
@@ -59,13 +61,15 @@ fn source(name: &str, tier: Tier) -> String {
         "outline" => vec![fetch(&["visible", "outline"]), OUTLINE.into()],
         "path" => vec![COMMON.into(), PATH.into()],
         "particle" => vec![COMMON.into(), PARTICLE.into()],
+        "scan draw" => vec![COMMON.into(), wgsl_section(SCAN, "draw")],
+        "scan resolve" => vec![COMMON.into(), wgsl_section(SCAN, "resolve")],
         _ => panic!("no shader module {name}"),
     };
     parts.join("\n")
 }
 
 #[cfg(test)]
-const MODULES: [&str; 13] = [
+const MODULES: [&str; 15] = [
     "cull",
     "raster",
     "shade",
@@ -78,6 +82,8 @@ const MODULES: [&str; 13] = [
     "outline",
     "path",
     "particle",
+    "scan draw",
+    "scan resolve",
     "downsample",
 ];
 
@@ -159,6 +165,10 @@ pub struct Settings {
     pub outline_width: f32,
     /// Reach of the outline glow halo, in pixels.
     pub outline_glow: f32,
+    /// Scan disks closer together than this many pixels are thinned.
+    pub scan_spacing_px: f32,
+    /// Most scan disks drawn per frame; past it, all scans get coarser.
+    pub scan_budget: usize,
 }
 
 impl Default for Settings {
@@ -174,6 +184,8 @@ impl Default for Settings {
             time: 0.0,
             outline_width: 2.0,
             outline_glow: 8.0,
+            scan_spacing_px: 1.5,
+            scan_budget: 3_000_000,
         }
     }
 }
@@ -402,6 +414,8 @@ pub struct Renderer {
     pick_out: wgpu::Texture,
     pick_read: wgpu::Buffer,
     pick_state: PickState,
+    /// The scans changed after the pick was encoded: its scan id means nothing any more.
+    pick_outdated: bool,
     pick_slot: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
     last_inv_view_proj: glam::Mat4,
     last_view_proj: glam::Mat4,
@@ -429,6 +443,10 @@ pub struct Renderer {
     particle_pipe: wgpu::RenderPipeline,
     particle_slots: Vec<ParticleSlot>,
     particle_draw_count: usize,
+    /// None on `Tier::WebGl2`.
+    scan: Option<ScanPass>,
+    /// Stands in for the id target in the pick pass when there are no scans: one zero texel.
+    no_scan_ids: wgpu::TextureView,
 }
 
 struct ParticleSlot {
@@ -441,6 +459,9 @@ struct ParticleSlot {
 
 /// Bytes of the pick result, one Rgba32Uint texel.
 const PICK_BYTES: u64 = 16;
+/// What a pick found; mirrors `pick.wgsl`.
+const PICK_PART: u32 = 1;
+const PICK_SCAN: u32 = 2;
 const OVERLAY_QUAD_SIZE: u64 = size_of::<OverlayQuad>() as u64;
 const _: () = assert!(OVERLAY_QUAD_SIZE <= OVERLAY_STRIDE);
 /// Levels of the backdrop blur chain, the half-resolution base included.
@@ -690,7 +711,7 @@ struct PathVertex {
     mode: u32,
 }
 
-fn srgb_to_linear(c: u8) -> f32 {
+pub(crate) fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 {
         c / 12.92
@@ -821,14 +842,25 @@ pub struct InstanceStyle {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pick {
     pub pixel: (u32, u32),
-    /// None over the background.
+    /// None over the background and over a scan.
     pub hit: Option<PickHit>,
+    /// The scanned point under the pixel, where a scan is in front.
+    pub scan: Option<ScanHit>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PickHit {
     pub instance: u32,
     pub part_id: u64,
+    /// World position of the surface under the pixel.
+    pub position: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScanHit {
+    /// Index in the slice given to `set_scans`.
+    pub scan: usize,
+    pub disk: u32,
     /// World position of the surface under the pixel.
     pub position: Vec3,
 }
@@ -1089,6 +1121,7 @@ impl Renderer {
                     table(tier, 2, fs),
                     texture(3, fs, T::Float { filterable: false }, D::D2),
                     sampler(4, fs, wgpu::SamplerBindingType::NonFiltering),
+                    texture(5, fs, T::Uint, D::D2),
                 ],
             ),
             gtao: layout(
@@ -1514,6 +1547,27 @@ impl Renderer {
         let env = EnvGpu::bake(device, queue, env);
         let b = &scene.bounds;
         let n = scene.instances.len() as u32;
+        let no_scan_ids = target(
+            device,
+            "no scan ids",
+            (1, 1),
+            1,
+            crate::scan::ID_FORMAT,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+        .create_view(&Default::default());
+        // The disks are read from storage buffers in the vertex stage, which WebGL2 lacks.
+        let scan = (tier == Tier::Core).then(|| {
+            ScanPass::new(
+                device,
+                &m("scan draw"),
+                &m("scan resolve"),
+                CAMERA_SIZE,
+                LIGHTING_SIZE,
+                DEPTH_FORMAT,
+                HDR_FORMAT,
+            )
+        });
         let targets = Self::make_targets(
             device,
             &layouts,
@@ -1528,6 +1582,7 @@ impl Renderer {
             &cmp,
             &near,
             &main.visible,
+            &no_scan_ids,
             size,
         );
         let pick_out = target(
@@ -1631,6 +1686,8 @@ impl Renderer {
             particle_pipe,
             particle_slots: Vec::new(),
             particle_draw_count: 0,
+            scan,
+            no_scan_ids,
             pick: fullscreen_pipeline(
                 device,
                 &pick_module,
@@ -1642,6 +1699,7 @@ impl Renderer {
             pick_out,
             pick_read,
             pick_state: PickState::Idle,
+            pick_outdated: false,
             pick_slot: Default::default(),
             last_inv_view_proj: glam::Mat4::IDENTITY,
             last_view_proj: glam::Mat4::IDENTITY,
@@ -1694,6 +1752,7 @@ impl Renderer {
         cmp: &wgpu::Sampler,
         near: &wgpu::Sampler,
         visible: &Table,
+        scan_ids: &wgpu::TextureView,
         size: (u32, u32),
     ) -> Targets {
         use wgpu::BindingResource::{Sampler, TextureView};
@@ -1734,6 +1793,7 @@ impl Renderer {
                 visible.binding(),
                 TextureView(&depth),
                 Sampler(near),
+                TextureView(scan_ids),
             ],
         );
         let gtao_bg = bind_group_entries(
@@ -1822,6 +1882,10 @@ impl Renderer {
     }
 
     fn rebuild_targets(&mut self, device: &wgpu::Device) {
+        if let Some(scan) = &mut self.scan {
+            scan.rebuild_targets(device, &self.lighting, self.size);
+        }
+        let scan_ids = self.scan.as_ref().and_then(|s| s.ids());
         self.targets = Self::make_targets(
             device,
             &self.layouts,
@@ -1836,6 +1900,7 @@ impl Renderer {
             &self.cmp,
             &self.near,
             &self.main.visible,
+            scan_ids.unwrap_or(&self.no_scan_ids),
             self.size,
         );
     }
@@ -1978,6 +2043,18 @@ impl Renderer {
             slot[..CAMERA_SIZE as usize].copy_from_slice(bytemuck::bytes_of(u));
         }
         queue.write_buffer(&self.cameras, 0, &bytes);
+        if let Some(scan) = self.scan.as_mut().filter(|s| !s.is_empty()) {
+            scan.prepare(
+                queue,
+                &crate::scan::View {
+                    planes: &shadow::planes(vp, true),
+                    eye: cam.eye,
+                    focal: h / (2.0 * (fov * 0.5).tan()),
+                    min_px: s.scan_spacing_px.max(0.1),
+                    budget: s.scan_budget,
+                },
+            );
+        }
         // Without shadows the cascades are cleared but nothing is drawn into them.
         views.truncate(if light.shadows { VIEWS } else { 1 });
         let cvp: [[[f32; 4]; 4]; 4] = std::array::from_fn(|k| cascades[k].view_proj.to_cols_array_2d());
@@ -2209,6 +2286,10 @@ impl Renderer {
             pass.set_pipeline(&self.outline);
             pass.set_bind_group(0, &t.outline_bg, &[]);
             pass.draw(0..3, 0..1);
+        }
+        // Scans write depth: paths, particles and world panels behind a scanned surface are hidden.
+        if let Some(scan) = &self.scan {
+            scan.encode(encoder, &t.depth, &t.hdr);
         }
         if let (Some(vb), Some(ib), true) = (&self.path_vertices, &self.path_indices, self.path_index_count > 0) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2665,6 +2746,23 @@ impl Renderer {
         }
     }
 
+    /// Replaces the scans drawn by `encode`; an empty slice clears them and frees their targets.
+    /// Does nothing on `Tier::WebGl2`, which draws no scans.
+    pub fn set_scans(&mut self, device: &wgpu::Device, scans: &[ScanDraw]) {
+        let Some(scan) = &mut self.scan else { return };
+        let was_empty = scan.is_empty();
+        self.pick_outdated = true;
+        scan.set(device, camera_binding(&self.cameras), &self.lighting, scans);
+        if scan.is_empty() != was_empty {
+            self.rebuild_targets(device);
+        }
+    }
+
+    /// Scan disks and chunks of the last `prepare`.
+    pub fn scan_stats(&self) -> ScanStats {
+        self.scan.as_ref().map(ScanPass::stats).unwrap_or_default()
+    }
+
     /// Asks for what is under pixel (x, y) in the next encoded frame. Returns false while an
     /// earlier pick is still in flight; ask again next frame.
     pub fn request_pick(&mut self, queue: &wgpu::Queue, x: u32, y: u32) -> bool {
@@ -2687,6 +2785,7 @@ impl Renderer {
             *slot.lock().expect("pick slot") = Some(r.is_ok());
         });
         self.pick_state = PickState::Mapping(x, y);
+        self.pick_outdated = false;
     }
 
     /// The pick result once its readback has landed. Natively the device must be polled
@@ -2705,25 +2804,45 @@ impl Renderer {
             bytemuck::pod_read_unaligned(&data[..PICK_BYTES as usize])
         };
         self.pick_read.unmap();
-        // (instance + 1, depth bits), zeros over the background.
-        let instance = words[0].checked_sub(1).filter(|&i| (i as usize) < self.instances.len());
-        let hit = instance.map(|instance| {
+        // (kind, depth bits, id); kind 0 is the background.
+        let [kind, depth, id, _] = words;
+        if kind == PICK_SCAN && self.pick_outdated {
+            // `pick_at` still holds the pixel; the next frame answers with the new ids.
+            self.pick_state = PickState::Requested(x, y);
+            return None;
+        }
+        let position = || {
             let (w, h) = (self.size.0 as f32, self.size.1 as f32);
             let ndc = glam::Vec4::new(
                 (x as f32 + 0.5) / w * 2.0 - 1.0,
                 1.0 - (y as f32 + 0.5) / h * 2.0,
-                f32::from_bits(words[1]),
+                f32::from_bits(depth),
                 1.0,
             );
             let p = self.last_inv_view_proj * ndc;
-            let part = &self.instances[instance as usize];
-            PickHit {
-                instance,
-                part_id: part.part_lo as u64 | (part.part_hi as u64) << 32,
-                position: p.truncate() / p.w,
-            }
+            p.truncate() / p.w
+        };
+        let part = self.instances.get(id as usize).filter(|_| kind == PICK_PART);
+        let hit = part.map(|part| PickHit {
+            instance: id,
+            part_id: part.part_lo as u64 | (part.part_hi as u64) << 32,
+            position: position(),
         });
-        Some(Pick { pixel: (x, y), hit })
+        let scan = self
+            .scan
+            .as_ref()
+            .filter(|_| kind == PICK_SCAN)
+            .and_then(|s| s.locate(id))
+            .map(|(scan, disk)| ScanHit {
+                scan,
+                disk,
+                position: position(),
+            });
+        Some(Pick {
+            pixel: (x, y),
+            hit,
+            scan,
+        })
     }
 }
 
@@ -2781,7 +2900,8 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{label} {}: {e}", entry.name));
             }
         };
-        for name in MODULES.iter().filter(|n| **n != "cull") {
+        // Culling and scans need `Tier::Core`.
+        for name in MODULES.iter().filter(|n| **n != "cull" && !n.starts_with("scan")) {
             translate(name, &source(name, Tier::WebGl2));
         }
         for name in crate::env::SECTIONS {
