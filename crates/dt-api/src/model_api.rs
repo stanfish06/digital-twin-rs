@@ -34,8 +34,9 @@ const MAX_WALKS: usize = 8;
 const DEFAULT_LIMIT: usize = 1000;
 const MAX_LIMIT: usize = 20_000;
 
-/// An error response: `{"error": {"code", "message"}}`.
-pub(crate) struct ApiError {
+/// A refused request; as a response, `{"error": {"code", "message"}}`.
+#[derive(Clone, Debug)]
+pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
@@ -50,10 +51,22 @@ impl ApiError {
         }
     }
 
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
     fn invalid(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, message)
     }
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -348,6 +361,14 @@ impl Models {
         self.inner.lock().expect("model lock").current.generation()
     }
 
+    /// Calls `f` with the current graph, the bindings and motions evaluated now, and the epoch of
+    /// the signals they were evaluated with. Holds the model lock meanwhile.
+    pub(crate) fn with_live<R>(&self, signals: &Mutex<Signals>, f: impl FnOnce(&Graph, &Live, u64) -> R) -> R {
+        let mut inner = self.inner.lock().expect("model lock");
+        inner.refresh(&self.model, signals, self.clock.elapsed().as_secs_f64());
+        f(&inner.current, &inner.live, inner.copied_epoch)
+    }
+
     fn summary(&self) -> Summary {
         let g = self.inner.lock().expect("model lock").current.clone();
         Summary {
@@ -553,7 +574,17 @@ pub(crate) fn glb(m: &ModelMesh) -> Vec<u8> {
 }
 
 fn no_model() -> Response {
-    ApiError::new(StatusCode::NOT_FOUND, "NO_MODEL", "this runtime serves no model").into_response()
+    no_model_error().into_response()
+}
+
+fn no_model_error() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "NO_MODEL", "this runtime serves no model")
+}
+
+impl Hub {
+    pub(crate) fn models(&self) -> Result<&Models, ApiError> {
+        self.models.as_deref().ok_or_else(no_model_error)
+    }
 }
 
 pub(crate) async fn summary(State(hub): State<Hub>) -> Response {
