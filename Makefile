@@ -97,9 +97,17 @@ CHECK_PANELS := $(RUN) deno run --allow-read scripts/check-panels.ts
 CHECK_HUD := $(RUN) deno run --allow-read scripts/check-hud.ts
 CHECK_SCIFI := $(RUN) deno run --allow-read scripts/check-scifi.ts
 CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
+CHECK_STYLES := $(RUN) deno run --allow-read scripts/check-styles.ts
+CHECK_SCAN := $(RUN) deno run --allow-read scripts/check-scan.ts
+CHECK_SPLAT := $(RUN) deno run --allow-read scripts/check-splat.ts
+COMPARE_SHOTS := $(RUN) deno run --allow-read scripts/compare-shots.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
 PARTICLES := crates/dt-runtime/documents/particles.json
+STYLES := crates/dt-runtime/documents/styles.json
+SCAN := crates/dt-runtime/documents/scan.json
+SPLAT := crates/dt-runtime/documents/splat.json
+STYLES_WIDGETS := crates/dt-runtime/documents/styles-widgets.json
 # The live checks: the closeup with a click, then the aisle with the AGVs; timed frames fill charts.
 LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 60 --connect $(STREAM) --pick $(PICK)
 LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
@@ -138,6 +146,30 @@ SCIFI_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --cosmic-background
 PARTICLES_GEN = --mode particles --hz 30 --seconds 60
 PARTICLES_VIEWS ?= closeup,aisle,mezzanine,overview
 PARTICLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views $(PARTICLES_VIEWS) --frames 90 --connect $(STREAM)
+# The panel style presets (D36): one panel in every look, and a click on a motor.
+STYLES_GEN = --mode factory --hz 30 --seconds 60
+# Two scans in the factory: a room (E57) on the free floor and a site model (LAZ) beside it.
+SCAN_VIEWS ?= room,inside,site
+SCAN_CAMERAS = --camera room:93.5,59,3.4,102.5,69,0.9 --camera inside:97.2,65.8,1.7,104,70,1.0 --camera site:113,76,6,120,69,0.5
+SCAN_PICK ?= 735,512
+SCAN_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(SCAN_CAMERAS) --views $(SCAN_VIEWS) --frames 90 --probe 20 --connect $(STREAM) --pick $(SCAN_PICK)
+SCAN_ROOM := assets/scans/tls-smf/stage2_no_wall
+SCAN_SITE := assets/scans/pdal/stadium-utm
+SCAN_CONVERT = $(CARGO) run -q --release -p dt-io --features convert --bin scan-convert --
+# Reads the clicked point of events.jsonl in shots/$(1) from the source file and checks the run.
+define scan_verdict
+	p=$$(sed -n 's/.*"point":\([0-9]*\).*/\1/p' shots/$(1)/events.jsonl | head -1); \
+	at=$$($(SCAN_CONVERT) $(SCAN_ROOM).e57 --point $$p); \
+	$(CHECK_SCAN) shots/$(1) --document $(SCAN) --views $(SCAN_VIEWS) --point "$$at"
+endef
+# Trained splats (record D9): a seashell in the airflow, seen from afar, close and from right beside it,
+# and a second one that the floor cuts.
+SPLAT_VIEWS ?= front,close,beside,sunk
+SPLAT_CAMERAS = --camera front:97.5,62.5,2.4,102.5,68.3,1.2 --camera close:100.9,66.8,1.9,102,68.5,1.35 --camera beside:101.75,67.35,1.5,102.75,69,1.45 --camera sunk:105.4,65.27,0.72,106,66,0.05
+SPLAT_PICK ?= 760,480
+SPLAT_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(SPLAT_CAMERAS) --views $(SPLAT_VIEWS) --frames 90 --probe 24 --connect $(STREAM) --pick $(SPLAT_PICK)
+SPLAT_SHELL := assets/scans/seashell/seashell_v4.spz
+STYLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 120 --connect $(STREAM) --pick $(PICK)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
 
@@ -347,6 +379,55 @@ scifi-viewer: ## Interactive sci-fi command deck: starts runtime, signal-gen and
 	sleep 1; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --cosmic-background --connect $(STREAM) $(ARGS)
 
+.PHONY: styles-check
+styles-check: ## Panel style run: runtime with documents/styles.json, factory signals at 30 Hz, native frames with a click; passes when Material surfaces have their scheme's color, text contrast holds, the dither panel is whole cells in few tones, the gradient and device panels have their ramp and grain, and frame and UI paint stay in budget (shots/styles-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/styles-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(STYLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(STYLES_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(STYLES_ARGS) --shots shots/styles-native $(ARGS); \
+	$(CHECK_STYLES) shots/styles-native
+
+.PHONY: styles-check-web
+styles-check-web: web-viewer ## styles-check with the viewer in Chromium (shots/styles-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/styles-web
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(STYLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(STYLES_GEN) > /dev/null & gen=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(STYLES_ARGS) --shots styles-web $(ARGS)"; \
+	$(CHECK_STYLES) shots/styles-web
+
+.PHONY: styles-page
+styles-page: ## Render the panel images of docs/design-panel-styles.html again, at two pixels per logical pixel
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	for run in "$(STYLES) factory line" "$(STYLES_WIDGETS) scifi widgets"; do \
+	  set -- $$run; dir=shots/styles-page-$$3; mkdir -p $$dir; \
+	  ./target/release/dt-runtime --listen $(API) --document $$1 & rt=$$!; \
+	  trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	  $(DENO) scripts/signal-gen.ts --url $(STREAM) --mode $$2 --hz 30 --seconds 60 > /dev/null & gen=$$!; \
+	  sleep 4; \
+	  $(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 3200 --height 1800 --scale 2 --views closeup --frames 90 --connect $(STREAM) --shots $$dir; \
+	  kill $$rt $$gen 2>/dev/null || true; wait $$rt $$gen 2>/dev/null || true; \
+	  $(RUN) deno run --node-modules-dir=none --allow-read --allow-write scripts/styles-page.ts $$dir $$3; \
+	done
+
+.PHONY: styles-viewer-web
+styles-viewer-web: web-viewer ## Interactive panel styles in Chromium: starts runtime, signal-gen and the browser viewer (DOCUMENT is documents/styles.json; hover and click the buttons, click a motor or a cabinet)
+	$(CARGO) build --release -p dt-runtime
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(STYLES) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode factory --hz 30 > /dev/null & gen=$$!; \
+	sleep 1; \
+	$(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --connect $(STREAM) $(ARGS)"
+
 .PHONY: particles-check
 particles-check: ## GPU particle simulation run: runtime with documents/particles.json, 65k airflow + thermal plume particles deflecting around factory obstacles (shots/particles-native)
 	$(CARGO) build --release -p dt-runtime -p dt-viewer
@@ -380,6 +461,105 @@ particles-viewer: ## Interactive GPU particle simulation: starts runtime, signal
 	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode particles --hz 30 > /dev/null & gen=$$!; \
 	sleep 1; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --connect $(STREAM) $(ARGS)
+
+# Point clouds (record D45). Downloads land in assets/scans (gitignored).
+$(SCAN_ROOM).e57:
+	@mkdir -p $(@D)
+	curl -fL --retry 3 -o $@.part "https://zenodo.org/records/22590752/files/stage2_no_wall.e57?download=1" && mv $@.part $@
+
+$(SCAN_SITE).laz:
+	@mkdir -p $(@D)
+	curl -fL --retry 3 -o $@.part https://media.githubusercontent.com/media/PDAL/data/main/autzen/stadium-utm.laz && mv $@.part $@
+
+.PHONY: scan-assets
+scan-assets: $(SCAN_ROOM).e57 $(SCAN_SITE).laz ## Download the test scans into assets/scans: a laser-scanned room (74 MB, Zenodo 22590752) and a lidar stadium (3 MB, PDAL), both CC BY 4.0
+
+.PHONY: scan-convert
+scan-convert: ## Fit a point cloud with disks for the browser: SRC=file.e57|.las|.laz|.ply [ARGS="--spacing 0.005"]; writes a .dtscan beside it
+	@test -n "$(SRC)" || { echo 'usage: make scan-convert SRC=path/to/cloud.e57'; exit 2; }
+	$(SCAN_CONVERT) $(SRC) $(ARGS)
+
+.PHONY: scan-ready
+scan-ready: scan-assets
+	$(SCAN_CONVERT) $(SCAN_ROOM).e57
+	$(SCAN_CONVERT) $(SCAN_SITE).laz
+
+.PHONY: scan-check
+scan-check: scan-ready ## Scans in the factory: runtime with documents/scan.json, native shots with a click; passes when CAD and scan hide each other, the click names the right source point, particles avoid the scan and frames stay in budget (shots/scan-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/scan-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCAN) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.scan.click --count 1 --seconds 120 > shots/scan-native/events.jsonl & ev=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(SCAN_ARGS) --shots shots/scan-native $(ARGS); \
+	wait $$ev; \
+	$(call scan_verdict,scan-native)
+
+.PHONY: scan-check-web
+scan-check-web: scan-ready web-viewer ## scan-check with the viewer in Chromium (shots/scan-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/scan-web $(WEB)/scans/tls-smf $(WEB)/scans/pdal
+	@ln -f $(SCAN_ROOM).dtscan $(WEB)/scans/tls-smf/ && ln -f $(SCAN_SITE).dtscan $(WEB)/scans/pdal/
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCAN) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.scan.click --count 1 --seconds 240 > shots/scan-web/events.jsonl & ev=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(SCAN_ARGS) --shots scan-web $(ARGS)"; \
+	wait $$ev; \
+	$(call scan_verdict,scan-web)
+
+.PHONY: scan-viewer
+scan-viewer: scan-ready ## Interactive viewer with the two scans: starts runtime and native viewer (click a scan point, hide the room with the panel button)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SCAN) & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(SCAN_CAMERAS) --view room --connect $(STREAM) $(ARGS)
+
+$(SPLAT_SHELL):
+	@mkdir -p $(@D)
+	curl -fL --retry 3 -o $@.part https://raw.githubusercontent.com/raymondyfei/SharedTestModels/main/seashell_v4.spz && mv $@.part $@
+
+.PHONY: splat-assets
+splat-assets: $(SPLAT_SHELL) ## Download the test splats into assets/scans: a photographed seashell (4 MB, 193,984 splats, CC0)
+
+.PHONY: splat-check
+splat-check: splat-assets ## Trained splats in the factory: runtime with documents/splat.json, native shots with a click; passes when pixels match a CPU rendering, CAD and splats hide each other, the click names the right splat, particles avoid the splats and frames stay in budget (shots/splat-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/splat-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SPLAT) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.splat.click --count 1 --seconds 180 > shots/splat-native/events.jsonl & ev=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(SPLAT_ARGS) --shots shots/splat-native $(ARGS); \
+	wait $$ev; \
+	$(CHECK_SPLAT) shots/splat-native --document $(SPLAT) --views $(SPLAT_VIEWS)
+
+.PHONY: splat-check-web
+splat-check-web: splat-assets web-viewer ## splat-check with the viewer in Chromium (shots/splat-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/splat-web $(WEB)/scans/seashell
+	@ln -f $(SPLAT_SHELL) $(WEB)/scans/seashell/
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SPLAT) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.splat.click --count 1 --seconds 300 > shots/splat-web/events.jsonl & ev=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(SPLAT_ARGS) --shots splat-web $(ARGS)"; \
+	wait $$ev; \
+	$(CHECK_SPLAT) shots/splat-web --document $(SPLAT) --views $(SPLAT_VIEWS)
+
+.PHONY: splat-viewer
+splat-viewer: splat-assets ## Interactive viewer with the two seashells: starts runtime and native viewer (click a splat, hide the first with the panel button)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(SPLAT) & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(SPLAT_CAMERAS) --view front --connect $(STREAM) $(ARGS)
 
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000
@@ -442,6 +622,16 @@ viewer-web: web-viewer ## Interactive viewer in Chromium (VIEW_PARTS=..., ARGS=.
 .PHONY: viewer-web-shots
 viewer-web-shots: web-viewer ## Render every named view in Chromium to shots/web (VIEW_PARTS=..., ARGS=...)
 	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --shots web $(ARGS)"
+
+.PHONY: webgl-check
+webgl-check: web-viewer ## Render every named view with WebGPU and with WebGL2, natively (the WebGL2 code path on the native API) and in Chromium; passes when each pair is nearly the same picture (shots/webgl)
+	@rm -rf shots/webgl
+	@set -e; for b in webgpu webgl; do \
+	  $(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 1600 --height 900 --backend $$b --shots shots/webgl/native-$$b $(ARGS); \
+	  DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --width 1600 --height 900 --backend $$b --shots webgl/web-$$b $(ARGS)"; \
+	done
+	$(COMPARE_SHOTS) shots/webgl/native-webgpu shots/webgl/native-webgl
+	$(COMPARE_SHOTS) shots/webgl/web-webgpu shots/webgl/web-webgl
 
 .PHONY: g1-summary
 g1-summary: ## Print a Markdown table of all G1 reports in bench/results

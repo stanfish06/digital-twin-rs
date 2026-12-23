@@ -50,7 +50,7 @@ make viewer-shots
 make snapshot-check
 ```
 
-`make doctor` 还会探测 Chromium 和 Vulkan，而 macOS shell 不提供这两项工具。在此平台使用上面的版本检查命令。`make embed-dev` 构建并启动 Web 示例；用支持 WebGPU 的浏览器打开 http://127.0.0.1:5173。项目中的 `dt-browser`、自动化浏览器截图和 `make embed-test` 针对 Linux Chromium/Vulkan 配置。
+`make doctor` 还会探测 Chromium 和 Vulkan，而 macOS shell 不提供这两项工具；其中的 `dt-browser` 以 Metal 打开已安装的 Google Chrome，或 `DT_CHROMIUM` 指定的可执行文件。在此平台使用上面的版本检查命令。`make embed-dev` 构建并启动 Web 示例；用支持 WebGPU 的浏览器打开 http://127.0.0.1:5173。`make styles-check-web` 等自动化浏览器截图通过 `dt-browser` 运行；`make embed-test` 使用已安装的 Google Chrome。
 
 ### Windows
 
@@ -205,6 +205,43 @@ make particles-viewer     # 运行 runtime、signal-gen --mode particles 和原�
 make particles-check      # 四个视角的计时帧，输出到 shots/particles-native
 ```
 
+## 点云
+
+`documents/scan.json` 将一个激光扫描的房间和一个激光雷达体育场放入工厂（D45）。`make scan-viewer` 首次运行时下载并转换它们（77 MB）。
+
+```sh
+make scan-viewer                          # 运行 runtime 和原生查看器，显示两个扫描
+make scan-convert SRC=path/to/cloud.e57   # 将 .e57、.las、.laz 或 .ply 转为源文件旁的 .dtscan
+```
+
+若要显示自己的扫描，将文件放在 `assets/scans/` 下（或向查看器传入 `--scans DIR`），并在文档中指定：
+
+```json
+"scans": [{
+  "id": "hall", "source": "hall/ground-floor.dtscan",
+  "at": [102.0, 68.5, 0.0], "pivot": [1.8, 0.25, -1.0], "yaw": 90.0,
+  "color": "rgb", "obstacle": true,
+  "visible": { "signal": "local/scan/hidden", "scale": -1.0, "offset": 1.0 }
+}]
+```
+
+`pivot` 是落在 `at` 处的源坐标点；带地理坐标的扫描需要在其中部附近指定一个。`color` 可为 `rgb`、`intensity`、`height`、`class` 或 `solid`。原生查看器直接读取源格式；浏览器需要 `target/web/scans/` 下的 `.dtscan` 文件。
+
+## 训练得到的泼溅
+
+`documents/splat.json` 将一个由照片重建的海螺放置两次（D9）。`make splat-viewer` 首次运行时下载（4 MB）并打开它。
+
+文档在 `splats` 下指定泼溅文件。浏览器和原生查看器都直接读取这些文件，所在文件夹与扫描相同：
+
+```json
+"splats": [{
+  "id": "pump", "source": "pump/trained.ply", "up": "-y",
+  "at": [102.0, 68.5, 1.35], "yaw": 90.0, "scale": 1.2, "obstacle": true
+}]
+```
+
+支持的格式为训练程序写出的 `.ply`、`.spz`，以及带 `KHR_gaussian_splatting` 的 `.glb`（不支持压缩扩展）。SPZ 和 glTF 使用 `"up": "y"`；训练程序写出的 PLY 文件大多需要 `"-y"` 才能直立。`scale` 为文件中每单位对应的米数，仅凭照片无法得到。
+
 ## Web 嵌入
 
 `packages/web` 提供 `<digital-twin>` 元素，`packages/react` 提供 React 组件；[架构文档](architecture.zh.md)的 Web 嵌入部分列出了它们的 API。
@@ -214,7 +251,7 @@ make web-embed     # 构建 wasm 模块、包和示例场景
 make embed-dev     # 示例应用 http://127.0.0.1:5173
 ```
 
-Linux 上通过 dt-browser 打开，macOS 使用支持 WebGPU 的浏览器。页面包括 `/`（页面提供数据的原生 HTML）、`/react.html`（React）、`/runtime.html?runtime=ws://...`（由运行时提供数据）。
+Linux 上通过 dt-browser 打开，macOS 使用支持 WebGPU 的浏览器。页面包括 `/`（页面提供数据的原生 HTML）、`/react.html`（React）、`/runtime.html?runtime=ws://...`（由运行时提供数据）。在任一页面添加 `?backend=webgl` 或 `?backend=webgpu` 可强制使用一种图形 API；查看器的对应命令为 `make viewer-web ARGS="--backend webgl"`。`make webgl-check` 逐像素比较各命名视角的 WebGPU 与 WebGL2 图像。
 
 ## 检查
 
@@ -223,7 +260,11 @@ make check         # rustfmt、clippy、oxfmt、oxlint、单元测试；每次�
 make docs          # agentdoc：结构、语言镜像、声明、源码指针、阅读预算
 make live-check    # 运行时、信号、原生查看器：点击、面板、叠加层（浏览器版 live-check-web）
 make hud-check     # 发射 HUD 控件及帧与绘制时间预算（浏览器版 hud-check-web）
+make scan-check    # 工厂中的扫描：遮挡、拾取点、粒子与预算（浏览器版 scan-check-web）
+make splat-check   # 训练得到的泼溅：像素与 CPU 渲染对照、拾取、粒子与预算（浏览器版 splat-check-web）
+make styles-check  # 面板外观：颜色、对比度、抖动单元与预算（浏览器版 styles-check-web）
+make styles-page   # 重新渲染 docs/design-panel-styles.html 的面板图像
 make embed-test    # 元素和 React 组件在 Chromium 中的 Playwright 测试
 ```
 
-检查生成的截图和 UI 树保存在 `shots/`。浏览器自动化检查需要 Linux Chromium/Vulkan。
+检查生成的截图和 UI 树保存在 `shots/`。浏览器检查在 Linux 上需要 Chromium/Vulkan，在 macOS 上需要 Google Chrome；`make embed-test` 需要 Linux。

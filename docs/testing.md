@@ -35,10 +35,11 @@ flowchart LR
 | --- | --- |
 | `make viewer-shots` | One PNG per named view lands in `shots/native` |
 | `make viewer-web-shots` | One PNG per named view lands in `shots/web` and the page reports no GPU validation error |
+| `make webgl-check` | Each named view drawn with WebGL2 differs from its WebGPU image by more than 8 of 255 in at most 0.05% of pixels, natively and in Chromium; images in `shots/webgl` |
 
 `ARGS` passes viewer flags, such as `ARGS="--hdr assets/env/empty_warehouse_01.hdr"` natively or `ARGS="--hdr empty_warehouse_01.hdr"` in the browser, or `--debug N` for the albedo, normal, roughness, AO and shadow views. `make env-assets` downloads the test HDRIs. `make viewer` and `make viewer-web` open the interactive viewer.
 
-naga, which `make test` uses, accepts some WGSL that Chromium's compiler rejects, so a shader change is checked with `make viewer-web-shots` as well.
+naga, which `make test` uses, accepts some WGSL that Chromium's compiler rejects, so a shader change is checked with `make viewer-web-shots` as well. A change to a shader or pass that WebGL2 also runs (D38) is checked with `make webgl-check`: `make test` only proves that the shaders translate to GLSL ES 3.0, and the native WebGL2 run does not show errors that only a GL driver makes, such as incomplete depth textures.
 
 ## Live data checks
 
@@ -62,6 +63,12 @@ The launch HUD check covers the widgets and their cost: `make hud-check` (and `h
 | `make live-check-web` | The same in `shots/live-web` from Chromium |
 | `make hud-check` | `shots/hud-native/closeup.png` shows the webcast bar (two gauge pairs, the T+ clock, the event timeline), the trajectory charts filled from launch and the vehicle panel with tape and bars; `check-hud` prints the widget counts and frame and paint times |
 | `make hud-check-web` | The same in `shots/hud-web` from Chromium |
+
+Scans (D45) are checked against a search over every scan point. `make scan-check` (and `scan-check-web` in Chromium) downloads two public scans once (77 MB: a laser-scanned room as E57 and a lidar stadium as LAZ, both CC BY 4.0), converts them, serves `documents/scan.json` and renders three views to `shots/scan-native` with a click on the room. With `--probe 20` the viewer reads a 20 x 20 grid of pixels per view with and without the scans, and finds the nearest scan point in each of those pixels on the CPU. `scripts/check-scan.ts` passes when at most 5% of the pixels with a scan in them show the farther of part and scan; the pixels of the room differ from the file's colors by at most 16 of 255 in the median; the coordinates in `dt.scan.click` lie within 1 mm of that point as `scan-convert --point` reads it from the E57 file, and its scene position within 1 mm of the placement worked out from the document; the scan fills cells of the airflow grid and under 2% of the sampled particles are inside obstacles; at most 3M disks are drawn; and frame p95 is at most 33 ms. `make scan-viewer` opens the same scene interactively.
+
+Splats (D9) are checked against a CPU rendering of every splat. `make splat-check` (and `splat-check-web` in Chromium) downloads a public seashell once (4 MB, CC0), serves `documents/splat.json` and renders four views to `shots/splat-native` with a click on the shell: from afar, close, from right beside it, and a second shell that the floor cuts. With `--probe 24` the viewer reads a 24 x 24 grid of pixels per view with and without the splats, with FXAA off, and blends all splats over each of those pixels on the CPU. `scripts/check-splat.ts` passes when at most 3% of the pixels with splats in them break a rule: the color is within 6 of 255 of the CPU rendering, splats own the pixel exactly where they cover more than half of it, their depth is within 2 cm plus 1%, and the named splat adds at least a tenth of what the strongest one adds. At least 80% of all picks name the strongest splat, each view has at least 8 pixels with splats, at least 20 pixels in all hold splats that the scene hides, the clicked splat's scene position lies within 1 mm of the placement worked out from the document, under 2% of the sampled particles are inside obstacles, and frame p95 is at most 33 ms. `cargo test -p dt-io` checks that the three file formats give the same splats. `make splat-viewer` opens the same scene interactively.
+
+The panel looks (D36) have a pixel check. `make styles-check-web` (and `styles-check` natively) serves `documents/styles.json` with factory signals, clicks a motor and renders closeup and aisle to `shots/styles-web`. `scripts/check-styles.ts` passes when both Material surfaces are one opaque color that is the same in both views, with a title contrast of at least 4.5; the dither panel's padding is whole cells and changes with the scene behind it; the gradient panel has a gradient; the brushed device plate has horizontal grain, the painted one has grain, and both titles have a contrast of at least 4.5 to every color of the plate; and frame p95 is at most 33 ms and UI paint p95 at most 16 ms. Hover, press and the opening are checked by hand with `make styles-viewer-web`.
 
 Motion (D31) has its own scripted check. `make motion-check` (and `motion-check-web` in Chromium) serves `factory.json` with its motions, runs `signal-gen` at 30 Hz (robot joints, door states, belt speed), and renders the aisle and closeup views about a second apart. `dt-viewer --shots` writes `<shot>-motion.json` with each moved part's rest and current transform and the signal values the motions read. `scripts/check-motion.ts` passes when every carried part keeps its rest offset to its parent, at least 90% of robot joints, robot bases and doors are within 10 degrees of their signal, and at least 90% of rollers and robot links moved between the two shots.
 
@@ -101,16 +108,18 @@ Rigid bodies (D35) have unit tests against analytic cases (`cargo test -p dt-sim
 
 ## Embedding checks
 
-`make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium (headed, WebGPU on Vulkan). `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`.
+`make embed-test` builds the element (`make web-embed`), type-checks `examples/embed`, starts the runtime with `factory.json` and the signal generator, and runs the Playwright tests in the nix Chromium on Linux (headed, WebGPU on Vulkan) or the installed Google Chrome on macOS; `DT_CHROMIUM` names another executable. `make embed-dev` serves the example on http://127.0.0.1:5173 for manual checks; open it with `dt-browser`, and add `?backend=webgl` to force WebGL2. The tests run on three pages: plain HTML and React with WebGPU, and the plain page under the host name `twin.test`, which is not a secure context, so the browser offers no WebGPU and the element falls back to WebGL2. Panel assertions are left out there (D38).
 
 | Test | Passes when |
 | --- | --- |
-| renders (plain page and React) | the `line` HUD panel's Speed gauge shows the value the page wrote, and `shots/embed/<page>.png` shows the scene with the panel |
+| renders | `activeBackend()` reports the expected API, the `line` HUD panel's Speed gauge shows the value the page wrote, and `shots/embed/<page>.png` shows the scene with the panel |
 | page write | moving the speed slider and unchecking Running change the gauge to 95, then 0 |
 | click | a click on the scene puts a `dt.part.click` event with a part id in the page's log |
 | app selection | `select` and `focusPart` on motor 3 come back as a click event with `source: app`, and the `motor-info` panel opens titled "Motor 3" with a temperature (`shots/embed/<page>-selected.png`) |
 | motion | writing `plant/robot/0/yaw` 0 then 90 turns robot 0's first link 90 degrees about its base (`partSphere`), shown in `shots/embed/<page>-robot-0.png` and `-robot-90.png` |
 | no freeze | no long task reaches 500 ms from page load through orbit, zoom and slider moves |
+| fallback | with `requestAdapter` returning null or `requestDevice` failing the element draws with WebGL2; `backend="webgpu"` without WebGPU rejects `ready` with the reason |
+| backend switch | changing the `backend` attribute from WebGL2 to WebGPU and back restarts the twin, and a click still reports a part each time |
 | runtime | the runtime page connects, the runtime's `line` panel shows signal values, and a click reaches the page (`shots/embed/runtime.png`) |
 
 ## Benchmark runs

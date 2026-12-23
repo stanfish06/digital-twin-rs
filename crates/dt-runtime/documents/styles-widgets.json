@@ -1,0 +1,1520 @@
+{
+  "theme": {
+    "seed": "#4DBEEE"
+  },
+  "panels": [
+    {
+      "id": "material-light",
+      "title": "Material light",
+      "place": {
+        "hud": "top-left"
+      },
+      "style": {
+        "preset": "material",
+        "mode": "light"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "row": [
+                      {
+                        "readout": "plant/clock",
+                        "label": "Shift clock",
+                        "format": "time_of_day",
+                        "size": "large"
+                      },
+                      {
+                        "readout": "plant/throughput",
+                        "label": "Output",
+                        "unit": "u/m",
+                        "digits": 1,
+                        "size": "large"
+                      }
+                    ],
+                    "gap": 24
+                  },
+                  {
+                    "timeline": "plant/shift/clock",
+                    "events": [
+                      [
+                        0,
+                        "Shift"
+                      ],
+                      [
+                        120,
+                        "Calib"
+                      ],
+                      [
+                        240,
+                        "Batch A"
+                      ],
+                      [
+                        360,
+                        "QA"
+                      ],
+                      [
+                        480,
+                        "Batch B"
+                      ],
+                      [
+                        600,
+                        "End"
+                      ]
+                    ]
+                  },
+                  {
+                    "bar": "agv/0/battery",
+                    "label": "AGV 0 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100
+                  },
+                  {
+                    "bar": "agv/1/battery",
+                    "label": "AGV 1 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          25,
+                          "#FF453A"
+                        ],
+                        [
+                          70,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#77AC30"
+                    }
+                  }
+                ],
+                "gap": 10,
+                "grow": 1
+              },
+              {
+                "tape": "plant/power_kw",
+                "label": "Power",
+                "unit": "kW",
+                "span": 120,
+                "step": 20,
+                "digits": 0
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "divider": true
+          },
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/2/door",
+                    "label": "Door",
+                    "states": [
+                      [
+                        0,
+                        "Closed"
+                      ],
+                      [
+                        1,
+                        "Open"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#EDB120"
+                    }
+                  },
+                  {
+                    "signal": "line/belt/speed",
+                    "label": "Belt speed",
+                    "unit": "m/s",
+                    "digits": 2
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/3/alarm",
+                    "label": "Alarm",
+                    "states": [
+                      [
+                        0,
+                        "OK"
+                      ],
+                      [
+                        1,
+                        "Alarm"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  },
+                  {
+                    "signal": "line/motor/2/temp",
+                    "label": "Motor 2",
+                    "unit": "°C",
+                    "digits": 1,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          60,
+                          "#77AC30"
+                        ],
+                        [
+                          80,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 24
+          },
+          {
+            "row": [
+              {
+                "button": "Start",
+                "active": true,
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 1
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Pause",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Reset",
+                "variant": "outlined",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/mode",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Log",
+                "variant": "text",
+                "do": [
+                  {
+                    "toggle": "local/line/log"
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 8
+          }
+        ]
+      }
+    },
+    {
+      "id": "material-dark",
+      "title": "Material dark",
+      "place": {
+        "hud": "top"
+      },
+      "style": {
+        "preset": "material"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "row": [
+                      {
+                        "readout": "plant/clock",
+                        "label": "Shift clock",
+                        "format": "time_of_day",
+                        "size": "large"
+                      },
+                      {
+                        "readout": "plant/throughput",
+                        "label": "Output",
+                        "unit": "u/m",
+                        "digits": 1,
+                        "size": "large"
+                      }
+                    ],
+                    "gap": 24
+                  },
+                  {
+                    "timeline": "plant/shift/clock",
+                    "events": [
+                      [
+                        0,
+                        "Shift"
+                      ],
+                      [
+                        120,
+                        "Calib"
+                      ],
+                      [
+                        240,
+                        "Batch A"
+                      ],
+                      [
+                        360,
+                        "QA"
+                      ],
+                      [
+                        480,
+                        "Batch B"
+                      ],
+                      [
+                        600,
+                        "End"
+                      ]
+                    ]
+                  },
+                  {
+                    "bar": "agv/0/battery",
+                    "label": "AGV 0 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100
+                  },
+                  {
+                    "bar": "agv/1/battery",
+                    "label": "AGV 1 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          25,
+                          "#FF453A"
+                        ],
+                        [
+                          70,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#77AC30"
+                    }
+                  }
+                ],
+                "gap": 10,
+                "grow": 1
+              },
+              {
+                "tape": "plant/power_kw",
+                "label": "Power",
+                "unit": "kW",
+                "span": 120,
+                "step": 20,
+                "digits": 0
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "divider": true
+          },
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/2/door",
+                    "label": "Door",
+                    "states": [
+                      [
+                        0,
+                        "Closed"
+                      ],
+                      [
+                        1,
+                        "Open"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#EDB120"
+                    }
+                  },
+                  {
+                    "signal": "line/belt/speed",
+                    "label": "Belt speed",
+                    "unit": "m/s",
+                    "digits": 2
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/3/alarm",
+                    "label": "Alarm",
+                    "states": [
+                      [
+                        0,
+                        "OK"
+                      ],
+                      [
+                        1,
+                        "Alarm"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  },
+                  {
+                    "signal": "line/motor/2/temp",
+                    "label": "Motor 2",
+                    "unit": "°C",
+                    "digits": 1,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          60,
+                          "#77AC30"
+                        ],
+                        [
+                          80,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 24
+          },
+          {
+            "row": [
+              {
+                "button": "Start",
+                "active": true,
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 1
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Pause",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Reset",
+                "variant": "outlined",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/mode",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Log",
+                "variant": "text",
+                "do": [
+                  {
+                    "toggle": "local/line/log"
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 8
+          }
+        ]
+      }
+    },
+    {
+      "id": "dither",
+      "title": "Dither",
+      "place": {
+        "hud": "top-right"
+      },
+      "style": {
+        "preset": "dither"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "row": [
+                      {
+                        "readout": "plant/clock",
+                        "label": "Shift clock",
+                        "format": "time_of_day",
+                        "size": "large"
+                      },
+                      {
+                        "readout": "plant/throughput",
+                        "label": "Output",
+                        "unit": "u/m",
+                        "digits": 1,
+                        "size": "large"
+                      }
+                    ],
+                    "gap": 24
+                  },
+                  {
+                    "timeline": "plant/shift/clock",
+                    "events": [
+                      [
+                        0,
+                        "Shift"
+                      ],
+                      [
+                        120,
+                        "Calib"
+                      ],
+                      [
+                        240,
+                        "Batch A"
+                      ],
+                      [
+                        360,
+                        "QA"
+                      ],
+                      [
+                        480,
+                        "Batch B"
+                      ],
+                      [
+                        600,
+                        "End"
+                      ]
+                    ]
+                  },
+                  {
+                    "bar": "agv/0/battery",
+                    "label": "AGV 0 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100
+                  },
+                  {
+                    "bar": "agv/1/battery",
+                    "label": "AGV 1 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          25,
+                          "#FF453A"
+                        ],
+                        [
+                          70,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#77AC30"
+                    }
+                  }
+                ],
+                "gap": 10,
+                "grow": 1
+              },
+              {
+                "tape": "plant/power_kw",
+                "label": "Power",
+                "unit": "kW",
+                "span": 120,
+                "step": 20,
+                "digits": 0
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "divider": true
+          },
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/2/door",
+                    "label": "Door",
+                    "states": [
+                      [
+                        0,
+                        "Closed"
+                      ],
+                      [
+                        1,
+                        "Open"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#EDB120"
+                    }
+                  },
+                  {
+                    "signal": "line/belt/speed",
+                    "label": "Belt speed",
+                    "unit": "m/s",
+                    "digits": 2
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/3/alarm",
+                    "label": "Alarm",
+                    "states": [
+                      [
+                        0,
+                        "OK"
+                      ],
+                      [
+                        1,
+                        "Alarm"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  },
+                  {
+                    "signal": "line/motor/2/temp",
+                    "label": "Motor 2",
+                    "unit": "°C",
+                    "digits": 1,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          60,
+                          "#77AC30"
+                        ],
+                        [
+                          80,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 24
+          },
+          {
+            "row": [
+              {
+                "button": "Start",
+                "active": true,
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 1
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Pause",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Reset",
+                "variant": "outlined",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/mode",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Log",
+                "variant": "text",
+                "do": [
+                  {
+                    "toggle": "local/line/log"
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 8
+          }
+        ]
+      }
+    },
+    {
+      "id": "gradient",
+      "title": "Gradient",
+      "place": {
+        "hud": "bottom-left"
+      },
+      "style": {
+        "preset": "gradient"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "row": [
+                      {
+                        "readout": "plant/clock",
+                        "label": "Shift clock",
+                        "format": "time_of_day",
+                        "size": "large"
+                      },
+                      {
+                        "readout": "plant/throughput",
+                        "label": "Output",
+                        "unit": "u/m",
+                        "digits": 1,
+                        "size": "large"
+                      }
+                    ],
+                    "gap": 24
+                  },
+                  {
+                    "timeline": "plant/shift/clock",
+                    "events": [
+                      [
+                        0,
+                        "Shift"
+                      ],
+                      [
+                        120,
+                        "Calib"
+                      ],
+                      [
+                        240,
+                        "Batch A"
+                      ],
+                      [
+                        360,
+                        "QA"
+                      ],
+                      [
+                        480,
+                        "Batch B"
+                      ],
+                      [
+                        600,
+                        "End"
+                      ]
+                    ]
+                  },
+                  {
+                    "bar": "agv/0/battery",
+                    "label": "AGV 0 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100
+                  },
+                  {
+                    "bar": "agv/1/battery",
+                    "label": "AGV 1 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          25,
+                          "#FF453A"
+                        ],
+                        [
+                          70,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#77AC30"
+                    }
+                  }
+                ],
+                "gap": 10,
+                "grow": 1
+              },
+              {
+                "tape": "plant/power_kw",
+                "label": "Power",
+                "unit": "kW",
+                "span": 120,
+                "step": 20,
+                "digits": 0
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "divider": true
+          },
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/2/door",
+                    "label": "Door",
+                    "states": [
+                      [
+                        0,
+                        "Closed"
+                      ],
+                      [
+                        1,
+                        "Open"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#EDB120"
+                    }
+                  },
+                  {
+                    "signal": "line/belt/speed",
+                    "label": "Belt speed",
+                    "unit": "m/s",
+                    "digits": 2
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/3/alarm",
+                    "label": "Alarm",
+                    "states": [
+                      [
+                        0,
+                        "OK"
+                      ],
+                      [
+                        1,
+                        "Alarm"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  },
+                  {
+                    "signal": "line/motor/2/temp",
+                    "label": "Motor 2",
+                    "unit": "°C",
+                    "digits": 1,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          60,
+                          "#77AC30"
+                        ],
+                        [
+                          80,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 24
+          },
+          {
+            "row": [
+              {
+                "button": "Start",
+                "active": true,
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 1
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Pause",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Reset",
+                "variant": "outlined",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/mode",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Log",
+                "variant": "text",
+                "do": [
+                  {
+                    "toggle": "local/line/log"
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 8
+          }
+        ]
+      }
+    },
+    {
+      "id": "device-painted",
+      "title": "Device, painted",
+      "place": {
+        "hud": "bottom"
+      },
+      "style": {
+        "preset": "device",
+        "device": {
+          "finish": "painted"
+        },
+        "background": "#33403C",
+        "text": "#F2F4F2",
+        "label": "#C9D1CD"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "row": [
+                      {
+                        "readout": "plant/clock",
+                        "label": "Shift clock",
+                        "format": "time_of_day",
+                        "size": "large"
+                      },
+                      {
+                        "readout": "plant/throughput",
+                        "label": "Output",
+                        "unit": "u/m",
+                        "digits": 1,
+                        "size": "large"
+                      }
+                    ],
+                    "gap": 24
+                  },
+                  {
+                    "timeline": "plant/shift/clock",
+                    "events": [
+                      [
+                        0,
+                        "Shift"
+                      ],
+                      [
+                        120,
+                        "Calib"
+                      ],
+                      [
+                        240,
+                        "Batch A"
+                      ],
+                      [
+                        360,
+                        "QA"
+                      ],
+                      [
+                        480,
+                        "Batch B"
+                      ],
+                      [
+                        600,
+                        "End"
+                      ]
+                    ]
+                  },
+                  {
+                    "bar": "agv/0/battery",
+                    "label": "AGV 0 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100
+                  },
+                  {
+                    "bar": "agv/1/battery",
+                    "label": "AGV 1 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          25,
+                          "#FF453A"
+                        ],
+                        [
+                          70,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#77AC30"
+                    }
+                  }
+                ],
+                "gap": 10,
+                "grow": 1
+              },
+              {
+                "tape": "plant/power_kw",
+                "label": "Power",
+                "unit": "kW",
+                "span": 120,
+                "step": 20,
+                "digits": 0
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "divider": true
+          },
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/2/door",
+                    "label": "Door",
+                    "states": [
+                      [
+                        0,
+                        "Closed"
+                      ],
+                      [
+                        1,
+                        "Open"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#EDB120"
+                    }
+                  },
+                  {
+                    "signal": "line/belt/speed",
+                    "label": "Belt speed",
+                    "unit": "m/s",
+                    "digits": 2
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/3/alarm",
+                    "label": "Alarm",
+                    "states": [
+                      [
+                        0,
+                        "OK"
+                      ],
+                      [
+                        1,
+                        "Alarm"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  },
+                  {
+                    "signal": "line/motor/2/temp",
+                    "label": "Motor 2",
+                    "unit": "°C",
+                    "digits": 1,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          60,
+                          "#77AC30"
+                        ],
+                        [
+                          80,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 24
+          },
+          {
+            "row": [
+              {
+                "button": "Start",
+                "active": true,
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 1
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Pause",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Reset",
+                "variant": "outlined",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/mode",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Log",
+                "variant": "text",
+                "do": [
+                  {
+                    "toggle": "local/line/log"
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 8
+          }
+        ]
+      }
+    },
+    {
+      "id": "device",
+      "title": "Device",
+      "place": {
+        "hud": "bottom-right"
+      },
+      "style": {
+        "preset": "device"
+      },
+      "body": {
+        "column": [
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "row": [
+                      {
+                        "readout": "plant/clock",
+                        "label": "Shift clock",
+                        "format": "time_of_day",
+                        "size": "large"
+                      },
+                      {
+                        "readout": "plant/throughput",
+                        "label": "Output",
+                        "unit": "u/m",
+                        "digits": 1,
+                        "size": "large"
+                      }
+                    ],
+                    "gap": 24
+                  },
+                  {
+                    "timeline": "plant/shift/clock",
+                    "events": [
+                      [
+                        0,
+                        "Shift"
+                      ],
+                      [
+                        120,
+                        "Calib"
+                      ],
+                      [
+                        240,
+                        "Batch A"
+                      ],
+                      [
+                        360,
+                        "QA"
+                      ],
+                      [
+                        480,
+                        "Batch B"
+                      ],
+                      [
+                        600,
+                        "End"
+                      ]
+                    ]
+                  },
+                  {
+                    "bar": "agv/0/battery",
+                    "label": "AGV 0 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100
+                  },
+                  {
+                    "bar": "agv/1/battery",
+                    "label": "AGV 1 battery",
+                    "unit": "%",
+                    "digits": 0,
+                    "min": 0,
+                    "max": 100,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          25,
+                          "#FF453A"
+                        ],
+                        [
+                          70,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#77AC30"
+                    }
+                  }
+                ],
+                "gap": 10,
+                "grow": 1
+              },
+              {
+                "tape": "plant/power_kw",
+                "label": "Power",
+                "unit": "kW",
+                "span": 120,
+                "step": 20,
+                "digits": 0
+              }
+            ],
+            "gap": 16
+          },
+          {
+            "divider": true
+          },
+          {
+            "row": [
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/2/door",
+                    "label": "Door",
+                    "states": [
+                      [
+                        0,
+                        "Closed"
+                      ],
+                      [
+                        1,
+                        "Open"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#EDB120"
+                    }
+                  },
+                  {
+                    "signal": "line/belt/speed",
+                    "label": "Belt speed",
+                    "unit": "m/s",
+                    "digits": 2
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "column": [
+                  {
+                    "status": "line/cabinet/3/alarm",
+                    "label": "Alarm",
+                    "states": [
+                      [
+                        0,
+                        "OK"
+                      ],
+                      [
+                        1,
+                        "Alarm"
+                      ]
+                    ],
+                    "colors": {
+                      "thresholds": [
+                        [
+                          0.5,
+                          "#77AC30"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  },
+                  {
+                    "signal": "line/motor/2/temp",
+                    "label": "Motor 2",
+                    "unit": "°C",
+                    "digits": 1,
+                    "colors": {
+                      "thresholds": [
+                        [
+                          60,
+                          "#77AC30"
+                        ],
+                        [
+                          80,
+                          "#EDB120"
+                        ]
+                      ],
+                      "else": "#FF453A"
+                    }
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 24
+          },
+          {
+            "row": [
+              {
+                "button": "Start",
+                "active": true,
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 1
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Pause",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/run",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Reset",
+                "variant": "outlined",
+                "do": [
+                  {
+                    "set": {
+                      "signal": "local/line/mode",
+                      "value": 0
+                    }
+                  }
+                ],
+                "grow": 1
+              },
+              {
+                "button": "Log",
+                "variant": "text",
+                "do": [
+                  {
+                    "toggle": "local/line/log"
+                  }
+                ],
+                "grow": 1
+              }
+            ],
+            "gap": 8
+          }
+        ]
+      }
+    }
+  ]
+}

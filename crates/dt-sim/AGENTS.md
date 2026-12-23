@@ -1,14 +1,14 @@
 # crates/dt-sim
 
-Field-based simulation module: fixed-step solver scheduler, obstacle signed-distance field bake and WebGPU compute particle advection with probe readback; behind the `rigid` feature, rapier3d rigid bodies with contact reports. Read `docs/architecture.md` (Simulation, Rigid bodies) and records D17, D35 and D37 to D39 in `docs/design.md`.
+Field-based simulation module: fixed-step solver scheduler, obstacle signed-distance field bake and WebGPU compute particle advection with probe readback; behind the `rigid` feature, rapier3d rigid bodies with contact reports. Read `docs/architecture.md` (Simulation) and records D17, D35, D37, D39 and D47 in `docs/design.md`.
 
 ## Layout
 
 - `src/field.rs`: `Provenance`, `FieldKind`, `FieldDesc`, `ParamDesc`, `ProbeDesc`.
 - `src/solver.rs`: `SolverDesc`, `StepCtx`, `ProbeSample`, `Solver` trait.
 - `src/scheduler.rs`: `Scheduler` fixed-dt accumulator with sub-step cap, pause, single-step, time scale and step budget.
-- `src/obstacle.rs`: `ObstacleBox` and `ObstacleSdf` (exact 3-pass Felzenszwalb-Huttenlocher distance transform, normals and distance packed into `vec4<f32>`).
-- `src/particles.rs`: `ParticleSolver` and its config, `ParticleRecord` (48-byte GPU layout), CPU field evaluator and async GPU probe readback.
+- `src/obstacle.rs`: `occupied_cells` (grid cells that scans and splats fill), `ObstacleBox` and `ObstacleSdf` (exact 3-pass Felzenszwalb-Huttenlocher distance transform, normals and distance packed into `vec4<f32>`).
+- `src/particles.rs`: `ParticleSolver` and its config, `ParticleRecord` (48-byte GPU layout), CPU field evaluator, async GPU probe readback, and `advect_cpu` for devices without compute (up to `MAX_CPU_PARTICLES`).
 - `src/rigid.rs` (feature `rigid`): `RigidWorld` on rapier3d (`PhysicsWorld`): convex hulls (`add_hull`), static, kinematic and dynamic bodies, ignore rules (`Hooks`), impulses and resets, `apply_forces` (`Force`: push, spring, drag; D37) with `spring_load` for the stability limit, `set_surface`, `hold` and `release` with `held` for the load (D47), `slide` and `drive` (a motor on a prismatic joint), `squeeze` and `set_shape` (D39), `step` with the exact touch test (`BEGIN_DIST`, `END_DIST`, `END_STEPS`) returning `ContactEvent`s, `touching`, `loads` (contact force per body), `moved` (dynamic poses to report).
 - `src/shaders/advect.wgsl`, `src/shaders/probe.wgsl`: WebGPU core compute shaders for particle advection and probe sampling.
 
@@ -21,4 +21,5 @@ Field-based simulation module: fixed-step solver scheduler, obstacle signed-dist
 - `set_shape` replaces the collider: rapier 0.36 keeps the old contact points of a collider whose shape changed while its pose did not.
 - Contact forces come from `solved_impulse`, never from rapier's `total_impulse*`, which also counts points the solver left out of the step.
 - Use only WebGPU core features and default limits (D2): pack SDF normals and distance into a storage buffer (`array<vec4<f32>>`) rather than a filterable 3D float texture. Parenthesize bitwise/multiply expressions for Chromium Tint.
+- `advect_cpu` is `advect.wgsl` in Rust, for WebGL2. Change both together.
 - Every `FieldDesc` carries explicit `provenance` and `unit` (D17).
