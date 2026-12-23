@@ -82,6 +82,115 @@
         "else": "#0072BD"
       },
       "target": "outline"
+    },
+    {
+      "id": "crate-overload",
+      "select": {
+        "family": "crate"
+      },
+      "source": "safety/crate/{part}/overload",
+      "map": {
+        "thresholds": [
+          [
+            0.5,
+            "#00000000"
+          ]
+        ],
+        "else": "#EDB120"
+      },
+      "target": "color",
+      "opacity": 0.9
+    }
+  ],
+  "panels": [
+    {
+      "id": "crate",
+      "title": "Crate {n}",
+      "rows": [
+        {
+          "label": "Contact force",
+          "signal": "physics/{part}/force",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "label": "Push",
+          "signal": "force/{part}/push",
+          "unit": "N",
+          "digits": 0
+        },
+        {
+          "row": [
+            {
+              "button": "0 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "force/{part}/push",
+                    "value": 0
+                  }
+                }
+              ]
+            },
+            {
+              "button": "100 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "force/{part}/push",
+                    "value": 100
+                  }
+                }
+              ]
+            },
+            {
+              "button": "200 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "force/{part}/push",
+                    "value": 200
+                  }
+                }
+              ]
+            },
+            {
+              "button": "400 N",
+              "do": [
+                {
+                  "set": {
+                    "signal": "force/{part}/push",
+                    "value": 400
+                  }
+                }
+              ]
+            }
+          ],
+          "gap": 8
+        }
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "on": "dt.part.click",
+      "select": {
+        "family": "crate"
+      },
+      "do": [
+        {
+          "open": "crate"
+        }
+      ]
+    },
+    {
+      "on": "dt.part.click",
+      "select": "none",
+      "do": [
+        {
+          "close": "*"
+        }
+      ]
     }
   ],
   "physics": {
@@ -137,7 +246,8 @@
         "kind": "dynamic",
         "density": 250,
         "friction": 0.5,
-        "restitution": 0.05
+        "restitution": 0.05,
+        "force_limit": 2000
       },
       {
         "id": "floor",
@@ -182,6 +292,24 @@
         }
       }
     ],
+    "forces": [
+      {
+        "id": "crate-push",
+        "select": {
+          "family": "crate"
+        },
+        "push": {
+          "force": [
+            0,
+            {
+              "signal": "force/{part}/push",
+              "scale": -1
+            },
+            0
+          ]
+        }
+      }
+    ],
     "rules": [
       {
         "on": "dt.contact.begin",
@@ -192,6 +320,20 @@
           {
             "set": {
               "signal": "safety/fence/{part}/hit",
+              "value": 1
+            }
+          }
+        ]
+      },
+      {
+        "on": "dt.force.over",
+        "select": {
+          "family": "crate"
+        },
+        "do": [
+          {
+            "set": {
+              "signal": "safety/crate/{part}/overload",
               "value": 1
             }
           }

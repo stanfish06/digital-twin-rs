@@ -1,10 +1,15 @@
 import { execSync } from "node:child_process";
 import { defineConfig } from "@playwright/test";
-import { PORT } from "./vite.config";
+import { INSECURE_HOST, PORT } from "./vite.config";
 
-// Chromium from the nix dev shell (`chromium` on PATH) unless DT_CHROMIUM names another binary.
+const mac = process.platform === "darwin";
+// Chromium from the nix dev shell (`chromium` on PATH), on macOS the installed Google Chrome,
+// unless DT_CHROMIUM names another binary.
 const chromium =
-  process.env.DT_CHROMIUM ?? execSync("command -v chromium", { encoding: "utf8" }).trim();
+  process.env.DT_CHROMIUM ??
+  (mac
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : execSync("command -v chromium", { encoding: "utf8" }).trim());
 // Headed by default: WebGPU in headless Chromium needs a working Vulkan device without a display,
 // which not every driver provides. DT_HEADLESS=1 runs headless.
 const headless = process.env.DT_HEADLESS === "1";
@@ -26,12 +31,13 @@ export default defineConfig({
     headless,
     launchOptions: {
       executablePath: chromium,
-      // The flags of dt-browser in flake.nix: WebGPU on Vulkan, AMD included.
       args: [
         "--enable-unsafe-webgpu",
-        "--ignore-gpu-blocklist",
-        "--enable-features=Vulkan",
-        "--use-angle=vulkan",
+        // On Linux the flags of dt-browser in flake.nix: WebGPU on Vulkan, AMD included.
+        ...(mac
+          ? []
+          : ["--ignore-gpu-blocklist", "--enable-features=Vulkan", "--use-angle=vulkan"]),
+        `--host-resolver-rules=MAP ${INSECURE_HOST} 127.0.0.1`,
       ],
     },
   },

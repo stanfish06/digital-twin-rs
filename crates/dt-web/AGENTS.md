@@ -1,6 +1,6 @@
 # crates/dt-web
 
-Browser embedding of the viewer: a wasm-bindgen `Viewer` that draws a scene into a page canvas, takes the document, signal values and input from the page, and hands back the twin's events. Read `docs/architecture.md` (Web embedding) and record D30 in `docs/design.md`.
+Browser embedding of the viewer: a wasm-bindgen `Viewer` that draws a scene into a page canvas, takes the document, signal values and input from the page, and hands back the twin's events. Read `docs/architecture.md` (Web embedding) and records D30 and D38 in `docs/design.md`.
 
 ## Layout
 

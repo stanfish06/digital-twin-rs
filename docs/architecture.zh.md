@@ -4,7 +4,7 @@
 
 本框架用于渲染三维数字孪生。场景包含 CAD 模型生成的网格、点云和高斯泼溅，并在其上绘制屏幕空间和世界空间 UI（标签、面板、仪表盘）。声明式绑定将外部系统的实时信号映射到场景与 UI 属性。UI 事件回传给这些系统。仿真模块计算风、水及刚体运动。
 
-各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D36 及 D38。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、嵌入、模型遍历和截图。转换器与 CAD、泼溅加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
+各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D38 及 D45。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、嵌入、模型遍历和截图。转换器与 CAD、泼溅加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
 
 ## 范围
 
@@ -18,7 +18,7 @@
 
 **已决定。**
 
-- 目标平台为原生桌面（Vulkan、Metal、DX12）及浏览器（wasm32 + WebGPU）。
+- 目标平台为原生桌面（Vulkan、Metal、DX12）及浏览器（wasm32 + WebGPU，以 WebGL2 作为回退）。
 - 框架以库 crate 及由场景文件驱动的运行时程序交付。
 - 首批 CAD 来源为 STEP、IGES、IFC 及三角网格格式（glTF、USD、FBX、OBJ）。
 - 首个孪生场景为工厂或生产线，包含数千至约 100 万零件、实时 PLC 与传感器信号，采用局部坐标。
@@ -33,7 +33,7 @@
 - 信号规模为 1 万至 100 万条，频率 1 Hz 至 1 kHz。
 - “简单物理”指用于可视化和假设情景探索的信号驱动场，暂不用于须认证的分析。
 
-**首版范围之外。** WebGL2、地理空间参考系统和地形、场景编辑器、浏览器内 CAD 导入、三维自由液面、XR、服务端像素流。
+**首版范围之外。** 地理空间参考系统和地形、场景编辑器、浏览器内 CAD 导入、三维自由液面、XR、服务端像素流。
 
 ## 进程
 
@@ -43,7 +43,7 @@
 |---|---|---|
 | `dt-convert` | 原生 CLI | 将源资产转换为资产包及 COPC 文件。只有该进程链接 CAD 内核。 |
 | `dt-runtime` | 原生 | 提供文档、信号与事件，可选工厂零件模型、刚体接触和离屏渲染。协议适配器尚在规划中。 |
-| `dt-web` | wasm32 + WebGPU | 在 Web 应用的浏览器画布中渲染，作为 `dt-runtime` 服务端的客户端或由应用直接提供数据（Web 嵌入）。 |
+| `dt-web` | wasm32 + WebGPU 或 WebGL2 | 在 Web 应用的浏览器画布中渲染，作为 `dt-runtime` 服务端的客户端或由应用直接提供数据（Web 嵌入）。 |
 
 ```mermaid
 flowchart LR
@@ -73,7 +73,7 @@ flowchart LR
 | `dt-core` | 场景模型、标识符、f64 变换、场景文件类型、能力级别 | 是 |
 | `dt-renderer` | 用于网格、点、泼溅、场和标签的 wgpu 渲染器，支持拾取及轮廓线 | 是 |
 | `dt-ui` | 保留式 UI 树、布局、文本塑形、字形图集、控件、图表及二维绘制 | 是 |
-| `dt-io` | 点云读取器、圆盘拟合和打包扫描（D38）。规划：资产包读写、glTF 加载器、COPC 流式加载、泼溅和场读取器、文件与 HTTP Range 获取 | 读取器是，构建器仅原生 |
+| `dt-io` | 点云读取器、圆盘拟合和打包扫描（D45）。规划：资产包读写、glTF 加载器、COPC 流式加载、泼溅和场读取器、文件与 HTTP Range 获取 | 读取器是，构建器仅原生 |
 | `dt-data` | 信号目录和存储、派生信号、绑定、事件总线 | 是 |
 | `dt-sim` | 场、求解器调度器、计算求解器、刚体 | 是 |
 | `dt-api` | 传输类型、API 客户端及 `server` feature 下的 API 服务端 | 客户端是，服务端否 |
@@ -154,7 +154,7 @@ flowchart TD
 
 `dt-renderer` 是基于 wgpu 的 GPU 驱动渲染器。场景数据位于 GPU 存储缓冲区，由计算通道决定绘制内容。
 
-**能力级别。** `Core` 只使用 WebGPU 核心功能和默认限制，可运行于所有目标平台。`Native` 在适配器提供所需功能时开启快速路径（间接绘制计数、64 位原子操作、网格着色器）。两个级别共享一条代码路径，快速路径替换其中的单个通道。
+**能力级别。** `Core` 只使用 WebGPU 核心功能和默认限制，可运行于所有具备这些能力的目标平台。`WebGl2` 是没有存储缓冲区和计算着色器的浏览器所用的回退级别（D38）：场景数据表为整数纹理，由 CPU 执行剔除，暂不绘制 UI 面板。`Native` 为规划内容，在适配器提供所需功能时开启快速路径（间接绘制计数、64 位原子操作、网格着色器）。各级别共用光栅化和着色的着色器，快速路径替换其中的单个通道。
 
 **GPU 场景。** 存储缓冲区保存实例（变换、网格、材质、逐实例状态）、簇（包围范围、偏移、LOD 误差）、量化顶点、索引和材质。资产包构建器将每个网格切分为至多 128 个三角形的簇，并构建一条简化网格 LOD 链。
 
@@ -241,7 +241,7 @@ GPU 内存采用多个固定大小的内存池，实行最近最少使用（LRU�
 
 ## 点云与高斯泼溅
 
-- **点（D38）。** `dt-io` 读取 LAS、LAZ、E57 和 PLY，并为每个点拟合一个有向高斯圆盘。`scan-convert` 将结果写为打包的 `.dtscan` 文件，浏览器只加载此格式；原生查看器也可在加载时转换。`Renderer::set_scans` 接收圆盘及其放置方式。CPU 每帧剔除数据块并决定每块绘制多少圆盘；一个通道写入深度和圆盘 ID，一个通道累加该深度附近的加权颜色，最后将均值写入 HDR。
+- **点（D45）。** `dt-io` 读取 LAS、LAZ、E57 和 PLY，并为每个点拟合一个有向高斯圆盘。`scan-convert` 将结果写为打包的 `.dtscan` 文件，浏览器只加载此格式；原生查看器也可在加载时转换。`Renderer::set_scans` 接收圆盘及其放置方式。CPU 每帧剔除数据块并决定每块绘制多少圆盘；一个通道写入深度和圆盘 ID，一个通道累加该深度附近的加权颜色，最后将均值写入 HDR。
 - **查看器中的扫描。** `ScanManager` 跟随文档的 `scans`：在后台加载文件，写入 `scan/<id>/loaded` 和 `scan/<id>/points`，并向 `SimManager` 提供扫描所填充的网格单元。
 - **流式加载（D8，规划）。** 运行时采用 COPC 流式加载：按字节范围获取八叉树节点，由工作线程解码，每帧根据投影点间距选择节点直至达到点数预算。计算光栅化是 `Native` 级别的快速路径。
 - **泼溅（D9，规划）。** 读取器接受 PLY、SPZ 和带 `KHR_gaussian_splatting` 的 glTF，并重新组织为统一的分块 GPU 布局。计算通道对泼溅执行投影、剔除和裁切，GPU 基数排序后，以实例化四边形从远至近混合，对不透明物体的深度进行深度测试且禁用深度写入。泼溅颜色为显示参考空间，因此泼溅先混合至独立目标，再于色调映射后合成。泼溅与幽灵化零件间的顺序为近似结果。
@@ -346,8 +346,9 @@ flowchart LR
 | `dt.camera.move` | `eye`、`target`，每秒最多 10 次 |
 | `dt.ui.button` | `panel`、`node`（面板主体中的索引路径）、`label`、`part_id`、`instance` |
 | `dt.key.down` | `key`，Escape 关闭弹出的世界空间面板（没有 `at` 的面板） |
-| `dt.contact.begin` | 来自运行时（D35）：`a`、`b`（零件 id、名称、族、`n`、类型，动态刚体另含质量）、`point`、`normal`（由 a 指向 b）、`depth`、`speed`、`sim_time` |
+| `dt.contact.begin` | 来自运行时（D35）：`a`、`b`（零件 id、名称、族、`n`、类型，动态刚体另含质量）、`point`、`normal`（由 a 指向 b）、`depth`、`speed`、`force`（N）、`sim_time` |
 | `dt.contact.end` | 来自运行时：`a`、`b`、`duration`、`sim_time` |
+| `dt.force.over`、`dt.force.clear` | 来自运行时（D37）：`body`、以 N 为单位的 `force` 和 `limit`、`sim_time` |
 
 ### API
 
@@ -364,7 +365,7 @@ flowchart LR
 | `/v1/model`、`/v1/model/nodes` | 已实现：零件模型摘要，整个孪生体或指定 `root` 和 `depth` 的子系统包含图分页遍历，可选实时字段（D33） |
 | `/v1/model/meshes`、`/v1/model/meshes/{name}` | 已实现：带数量和包围盒的网格列表，以及二进制 glTF 格式的单个网格 |
 | `/v1/snapshots` | 已实现：`POST` 渲染带实时状态的命名视角、自适应取景的子系统或指定相机的 PNG，`GET` 列出视角及渲染器状态（D34，运行时以 `--render` 启动） |
-| `/v1/physics`、`/v1/physics/contacts` | 已实现：仿真状态和当前接触的对；`POST /v1/physics:impulse` 和 `:reset` 作用于动态刚体（D35） |
+| `/v1/physics`、`/v1/physics/contacts` | 已实现：仿真状态和当前接触的对及其力；`POST /v1/physics:impulse` 和 `:reset` 作用于动态刚体（D35） |
 | `/v1/sinks/{id}` | 事件接收端 |
 | `/v1/commands` | 回写许可列表和请求 |
 | `/v1/stream` | 已实现：为数据面升级为 WebSocket |
@@ -465,15 +466,16 @@ trait Solver {
 
 ### 刚体
 
-以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对转换为事件、规则写入和信号。不需要 GPU；浏览器构建不链接 rapier。
+以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，把 `forces` 计算为作用于动态刚体的力（D37），以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对以及超过限值的力转换为事件、规则写入和信号。不需要 GPU；浏览器构建不链接 rapier。
 
 ```mermaid
 flowchart LR
   SIG["Hub 信号"] --> W["RigidWorld.step"]
   CMD["冲量、重置"] --> W
-  W --> EV["dt.contact.*"]
+  BTN["dt.ui.button"] -->|"力的输入"| SIG
+  W --> EV["dt.contact.*、dt.force.*"]
   EV --> RU["规则"]
-  W --> OUT["接触计数、姿态"]
+  W --> OUT["接触计数、力、姿态"]
   RU --> SIG
   OUT --> SIG
 ```
@@ -481,11 +483,12 @@ flowchart LR
 | `physics` 字段 | 含义 |
 |---|---|
 | `rate_hz`、`gravity` | 默认 60 Hz（最多 1000）和 `[0, 0, -9.81]` m/s² |
-| `bodies` | `id`、`select`（族、网格名通配、零件 id）、`kind`（`auto`、`static`、`kinematic`、`dynamic`）、`density`、`friction`、`restitution` |
+| `bodies` | `id`、`select`（族、网格名通配、零件 id）、`kind`（`auto`、`static`、`kinematic`、`dynamic`）、`density`、`friction`、`restitution`、`force_limit`（N） |
+| `forces` | `id`、`select`（动态刚体），以及以下之一：`push`（`force`、`frame`、`at`）、`spring`（`to` 为 `point` 或 `part`，以及 `at`、`length`、`stiffness`、`damping`）、`drag`（`flow`、`area`、`cd`、`density`） |
 | `ignore` | 最多 64 个互不接触的选择对 |
 | `rules` | `on`、可选 `select`（主体一方）、`do` 中为 `set` 或 `toggle` |
 
-信号：`physics/{part_id}/contacts`，以及动态刚体的 `physics/{part_id}/{x,y,z,qx,qy,qz,qw}`，`Document::all_motions` 将其转换为 `pose` 运动。
+信号：`physics/{part_id}/contacts`、`physics/{part_id}/force`（其接触法向力之和，N），以及动态刚体的 `physics/{part_id}/{x,y,z,qx,qy,qz,qw}`，`Document::all_motions` 将其转换为 `pose` 运动。
 
 ## Web 嵌入
 
@@ -499,12 +502,12 @@ Web 应用通过 `<digital-twin>` 元素（`packages/web`）或 `<DigitalTwin>` 
 
 | 用途 | 元素 API |
 |---|---|
-| 场景及外观 | 属性 `scene`（场景文件 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL） |
+| 场景及外观 | 属性 `scene`（场景文件 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL）、`backend`（`auto`、`webgpu`、`webgl`） |
 | 应用数据输入 | `load(document)`、`write({path: value}, time?)` |
 | 运行时数据输入 | 属性 `runtime`（流 URL），由运行时发送文档及信号 |
 | 指令 | `select(partId)`、`focusPart(partId)`、`goTo(view)`、`emit(type, data)` |
 | 事件输出 | `twin-event` DOM 事件与 `on(pattern, handler)`（`*`、`dt.part.*` 或单个类型）：零件点击（含类别及 `n`）、悬停、面板按钮、按键、相机运动、应用事件 |
-| 查询 | `panels()`、`partId(family, n)`、`parts()`、`camera()`、`views()`、`connected()` |
+| 查询 | `panels()`、`partId(family, n)`、`parts()`、`camera()`、`views()`、`connected()`、`activeBackend()` |
 
 在查看器准备就绪前发出的调用会在其就绪后按顺序执行。连接运行时后，孪生体也将其事件发给运行时。仅当输入、数据、动画或待处理的拾取需要时，元素才渲染一帧。
 
@@ -512,7 +515,7 @@ Web 应用通过 `<digital-twin>` 元素（`packages/web`）或 `<DigitalTwin>` 
 
 | | 原生 | 浏览器 |
 |---|---|---|
-| GPU API | 通过 wgpu 使用 Vulkan、Metal、DX12 | WebGPU，无 WebGL2 回退 |
+| GPU API | 通过 wgpu 使用 Vulkan、Metal、DX12 | WebGPU，缺少时使用 WebGL2（D38） |
 | 线程 | 窗口线程、异步 I/O 运行时、解码工作线程池 | 单个 wasm32 线程及用于解码的 Web Workers |
 | 内存 | 主机 RAM | wasm32 限制为 4 GiB，各内存池大小不超过该限制 |
 | 资产访问 | 文件及 HTTP | HTTP Range 请求 |
