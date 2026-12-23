@@ -6,6 +6,8 @@
 //! own setting, and names that lead out of it are refused.
 
 use crate::twin::Twin;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
 use dt_data::{ScanColorSpec, ScanSpec};
 use dt_io::{Scan, ScanMeta};
 use dt_renderer::{Renderer, SCAN_CHUNK_DISKS, ScanBuffers, ScanColorBy, ScanDraw, ScanHit, Tier};
@@ -430,6 +432,17 @@ fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// The file `name` in `dir`. Links are followed, but not out of `dir`.
+#[cfg(not(target_arch = "wasm32"))]
+fn find(dir: &std::path::Path, name: &str) -> anyhow::Result<std::path::PathBuf> {
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("scan folder {}", dir.display()))?;
+    let path = dir.join(name).canonicalize()?;
+    anyhow::ensure!(path.starts_with(&dir), "it is a link that leads out of the scan folder");
+    Ok(path)
+}
+
 /// Loads `name` in the background and sends the result to `tx`.
 fn request(folder: &ScanFolder, name: &str, tx: Sender<Loaded>) {
     let name = name.to_owned();
@@ -443,10 +456,11 @@ fn request(folder: &ScanFolder, name: &str, tx: Sender<Loaded>) {
         }
         #[cfg(not(target_arch = "wasm32"))]
         ScanFolder::Dir(dir) => {
-            let path = dir.join(&name);
+            let dir = dir.clone();
             std::thread::spawn(move || {
                 // A reader that panics on a damaged file must not leave the scan loading forever.
-                let result = std::panic::catch_unwind(|| dt_io::open(&path, &dt_io::FitOptions::default()))
+                let load = || dt_io::open(&find(&dir, &name)?, &dt_io::FitOptions::default());
+                let result = std::panic::catch_unwind(load)
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("the reader failed on this file")))
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send((name, result));
@@ -492,6 +506,26 @@ mod tests {
         ] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_lead_out_of_the_folder() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("dt-viewer-{}-links", std::process::id()));
+        let scans = root.join("scans");
+        std::fs::create_dir_all(scans.join("site")).unwrap();
+        std::fs::write(root.join("secret.ply"), "").unwrap();
+        std::fs::write(scans.join("site/a.ply"), "").unwrap();
+        symlink(root.join("secret.ply"), scans.join("file.ply")).unwrap();
+        symlink(&root, scans.join("up")).unwrap();
+        symlink(scans.join("site"), scans.join("latest")).unwrap();
+        // The folder itself may be a link.
+        symlink(&scans, root.join("link")).unwrap();
+        let found = ["site/a.ply", "latest/a.ply", "file.ply", "up/secret.ply", "missing.ply"]
+            .map(|name| find(&root.join("link"), name).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [true, true, false, false, false]);
     }
 
     #[test]
