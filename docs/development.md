@@ -211,6 +211,7 @@ make particles-check      # four views with timed frames to shots/particles-nati
 
 ```sh
 make scan-viewer                          # runtime and native viewer with the two scans
+make hall-viewer                          # a hall scanned with 100 million points, beside the factory
 make scan-convert SRC=path/to/cloud.e57   # .e57, .las, .laz or .ply to .dtscan, beside the source
 ```
 
@@ -225,7 +226,9 @@ To show your own scan, put the file under `assets/scans/` (or pass the viewer `-
 }]
 ```
 
-`pivot` is the source point that lands on `at`; a georeferenced scan needs one near its middle. `color` is `rgb`, `intensity`, `height`, `class` or `solid`. The native viewer reads the source formats directly; the browser needs the `.dtscan` file under `target/web/scans/`.
+`pivot` is the source point that lands on `at`; a georeferenced scan needs one near its middle. `color` is `rgb`, `intensity`, `height`, `class` or `solid`. The native viewer reads the source formats directly, thinned to 20M points; the browser needs the `.dtscan` file under `target/web/scans/`.
+
+A `.dtscan` file can be larger than memory: the viewer reads the parts that the camera needs (D8). It takes 23 bytes a point, and converting a cloud of over 12M points takes 25 bytes a point more on disk for as long as it runs. A web server that hosts it has to answer HTTP range requests; `python3 -m http.server` does not. `make hall-viewer` first simulates a laser scanner in the generated factory and converts its cloud: 2 minutes, 2.5 GB in `assets/scans/hall`, or less with `HALL_POINTS=10000000`.
 
 ## Trained splats
 
@@ -241,6 +244,38 @@ A document names splat files under `splats`. The browser and the native viewer b
 ```
 
 The formats are `.ply` as trainers write it, `.spz`, and `.glb` with `KHR_gaussian_splatting` (no compressed extensions). SPZ and glTF have `"up": "y"`; PLY files from trainers mostly stand upright with `"-y"`. `scale` is meters per file unit, which photos alone do not give.
+
+## Live layers
+
+A program, such as an AI agent, draws in a running twin by sending shapes to the runtime (D41). `make layers-viewer` shows a scripted agent at work: click a shape and it answers. With that or `make runtime` running, send your own:
+
+```sh
+curl -X PUT http://127.0.0.1:8320/v1/layers/plan -H 'content-type: application/json' -d '{ "shapes": [
+  { "id": "zone", "form": { "box": { "size": [2, 2, 1.5] } }, "at": [102.5, 71, 0.8], "color": "#FF453A", "opacity": 0.2 },
+  { "id": "route", "form": { "tube": { "points": [[0, 0, 0], [2, 1, 0], [4, 0, 0]], "radius": 0.05, "smooth": true, "arrow": true } },
+    "at": [100, 71, 0.3], "color": "#0072BD" }
+] }'
+curl http://127.0.0.1:8320/v1/layers:schema        # every form and field, for an agent's tool definition
+curl -X DELETE http://127.0.0.1:8320/v1/layers/plan
+```
+
+`PATCH` with `{ "set": [...], "remove": ["zone"] }` changes single shapes. For motion, send `{ "type": "layer", "change": { "layer": "plan", "set": [...] } }` over `/v1/stream`, where `dt.layer.click` events arrive too. A color can follow signals: `"values": { "of": [{ "signal": "line/temp" }], "range": [20, 90] }`.
+
+## Site maps
+
+A `map` node in a panel shows a `.glb` mesh of the whole site (D46). `make map-viewer` opens one of the generated factory, `make site-viewer` a photographed one ("Site minier d'Arenberg" by nicolas-lissarrague, Zenodo 10235021, CC BY 4.0). Drag turns the map, right drag moves it, the wheel zooms and a click flies the main camera there.
+
+```json
+{ "map": "map/factory.glb", "width": 480, "height": 330, "from": { "yaw": -115, "pitch": 42 },
+  "places": [
+    { "name": "Line 0", "nodes": "Line 0", "signal": "line/0/state",
+      "colors": { "thresholds": [[0.5, "#9A9EA3"], [1.5, "#77AC30"]], "else": "#FF453A" },
+      "do": [{ "open": "line" }] },
+    { "name": "Gate", "area": { "at": [12, 40], "size": [8, 5], "yaw": 0 } }
+  ] }
+```
+
+`nodes` is the name of nodes in the file; `area` is a rectangle on the ground in world meters, for files without a node per building. Without `at`, `pivot`, `yaw` and `scale` the file is in world coordinates; `"fly": false` keeps the main camera where it is. Files lie in the folder of the scans: `--scans` natively, `target/web/scans/` for the browser viewer, and the `assets` attribute of `<digital-twin>`. Draco and meshopt compression and KTX2 images are not read.
 
 ## Web embedding
 
@@ -262,10 +297,13 @@ make docs          # agentdoc: structure, mirrors, claims, code pointers, route 
 make live-check    # runtime, signals, native viewer: click, panels, overlays (live-check-web in Chromium)
 make hud-check     # launch HUD widgets and frame and paint budgets (hud-check-web in Chromium)
 make scan-check    # scans in the factory: occlusion, picked point, particles, budgets (scan-check-web in Chromium)
+make hall-check    # a scan of 100 million points: the same, load times and share of the file read (hall-check-web in Chromium)
 make splat-check   # trained splats: pixels against a CPU rendering, picks, particles, budgets (splat-check-web in Chromium)
+make layers-check  # shapes from a scripted agent: pixels against a ray tracer, click and answer, snapshot (layers-check-web in Chromium)
+make map-check     # site map in a panel: colors by signal, click and flight, redraws, budgets (map-check-web in Chromium)
 make styles-check  # panel looks: colors, contrast, dither cells, budgets (styles-check-web in Chromium)
 make styles-page   # render the panel images of docs/design-panel-styles.html again
 make embed-test    # Playwright tests of the element and React component in Chromium
 ```
 
-Screenshots and UI trees from the checks go to `shots/`. Browser targets need Chromium/Vulkan on Linux or Google Chrome on macOS; `make embed-test` needs Linux.
+Screenshots and UI trees from the checks go to `shots/`. Browser targets need Chromium/Vulkan on Linux or Google Chrome on macOS.

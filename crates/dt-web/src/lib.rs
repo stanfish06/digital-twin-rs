@@ -20,6 +20,8 @@ pub struct Options {
     /// Runtime stream to join, e.g. ws://127.0.0.1:8320/v1/stream. Without it the page feeds the
     /// document and signals.
     pub runtime: Option<String>,
+    /// URL of the folder that the document's `scans`, `splats` and `map` files are in.
+    pub assets: Option<String>,
     /// CloudEvents `source` of the events this viewer sends.
     pub source: Option<String>,
     pub sun_elevation: Option<f32>,

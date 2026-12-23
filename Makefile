@@ -100,6 +100,7 @@ CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
 CHECK_STYLES := $(RUN) deno run --allow-read scripts/check-styles.ts
 CHECK_SCAN := $(RUN) deno run --allow-read scripts/check-scan.ts
 CHECK_SPLAT := $(RUN) deno run --allow-read scripts/check-splat.ts
+CHECK_LAYERS := $(RUN) deno run --allow-read --allow-net --allow-write scripts/check-layers.ts
 COMPARE_SHOTS := $(RUN) deno run --allow-read scripts/compare-shots.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
@@ -113,6 +114,7 @@ LIVE_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisl
 LIVE_CHECK = --marks-view aisle --marks 7 --follow aisle:agv-0
 # Motion checks: two views rendered about a second apart, 60 timed frames each.
 MOTION_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views aisle,closeup --frames 60 --connect $(STREAM)
+CHECK_MAP := $(RUN) deno run --allow-read scripts/check-map.ts
 CHECK_MOTION := $(RUN) deno run --allow-read scripts/check-motion.ts
 # Model checks: the runtime generates this many parts and serves their model (D33) on its own
 # port, so a running `make runtime` is left alone and never answers for it.
@@ -162,12 +164,26 @@ SCAN_PICK ?= 735,512
 SCAN_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(SCAN_CAMERAS) --views $(SCAN_VIEWS) --frames 90 --probe 20 --connect $(STREAM) --pick $(SCAN_PICK)
 SCAN_ROOM := assets/scans/tls-smf/stage2_no_wall
 SCAN_SITE := assets/scans/pdal/stadium-utm
+# A hall scanned from 24 places, 100 million points by default, beside the factory: seen from inside,
+# across the border to the factory, from above, and at the end of a flight through it.
+HALL_POINTS ?= 100000000
+HALL_VIEWS ?= station,border,above,flight
+HALL_CAMERAS = --camera station:246,46,2,212,45,1.2 --camera border:198,52,3.5,160,46,0.5 --camera above:140,-35,45,255,55,0 --camera flight:150,40,6,190,45,3/215,46,2.5,245,46,1.5/270,50,2.5,300,52,1.5/320,66,3,290,90,1
+HALL_PICK ?= 800,600
+HALL_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(HALL_CAMERAS) --views $(HALL_VIEWS) --frames 600 --probe 20 --connect $(STREAM) --pick $(HALL_PICK)
+SCAN_HALL := assets/scans/hall/hall
+HALL := crates/dt-runtime/documents/scan-hall.json
 SCAN_CONVERT = $(CARGO) run -q --release -p dt-io --features convert --bin scan-convert --
 # Reads the clicked point of events.jsonl in shots/$(1) from the source file and checks the run.
 define scan_verdict
 	p=$$(sed -n 's/.*"point":\([0-9]*\).*/\1/p' shots/$(1)/events.jsonl | head -1); \
 	at=$$($(SCAN_CONVERT) $(SCAN_ROOM).e57 --point $$p); \
 	$(CHECK_SCAN) shots/$(1) --document $(SCAN) --views $(SCAN_VIEWS) --point "$$at"
+endef
+define hall_verdict
+	p=$$(sed -n 's/.*"point":\([0-9]*\).*/\1/p' shots/$(1)/events.jsonl | head -1); \
+	at=$$($(SCAN_CONVERT) $(SCAN_HALL).laz --point $$p); \
+	$(CHECK_SCAN) shots/$(1) --document $(HALL) --reference shots/hall-native --views $(HALL_VIEWS) --most-read 0.6 --contested 5 --point "$$at"
 endef
 # Trained splats (record D9): a seashell in the airflow, seen from afar, close and from right beside it,
 # and a second one that the floor cuts.
@@ -176,6 +192,38 @@ SPLAT_CAMERAS = --camera front:97.5,62.5,2.4,102.5,68.3,1.2 --camera close:100.9
 SPLAT_PICK ?= 760,480
 SPLAT_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(SPLAT_CAMERAS) --views $(SPLAT_VIEWS) --frames 90 --probe 24 --connect $(STREAM) --pick $(SPLAT_PICK)
 SPLAT_SHELL := assets/scans/seashell/seashell_v4.spz
+# Live layers (record D41): shapes that scripts/layer-agent.ts draws, seen from above, from the side and
+# from behind a column.
+LAYERS_VIEWS ?= scene,low,behind
+LAYERS_CAMERAS = --camera scene:99.7,64.4,2.7,102.6,68.1,0.8 --camera low:102.4,64.4,1.3,102.4,68.2,0.9 --camera behind:94.6,73.5,1.6,99.5,69.04,1.1
+LAYERS_PICK ?= 850,430
+LAYERS_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 $(LAYERS_CAMERAS) --views $(LAYERS_VIEWS) --frames 90 --probe 30 --connect $(STREAM) --pick $(LAYERS_PICK)
+# Runtime that also renders snapshots, and the agent, which draws before a viewer joins.
+define layers_agent
+	./target/release/dt-runtime --listen $(API) --parts $(VIEW_PARTS) --render & rt=$$!; \
+	trap 'kill $$ag $$rt 2>/dev/null || true' EXIT; \
+	$(CHECK_SNAPSHOT) --url http://$(API) --wait; \
+	$(DENO) --allow-write scripts/layer-agent.ts --api http://$(API) $(1) & ag=$$!; \
+	sleep 2
+endef
+# Runtime, signals and event log of a map run into shots/$(1).
+define map_run
+	./target/release/dt-runtime --listen $(API) --document $(MAP) & rt=$$!; \
+	trap 'kill $$rt $$gen $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) $(MAP_GEN) > /dev/null & gen=$$!; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.map.click --count 1 --seconds 120 > shots/$(1)/events.jsonl & ev=$$!; \
+	sleep 2
+endef
+define map_verdict
+	$(CHECK_MAP) shots/$(1) --turned shots/$(1)/turned --map $(SITE_MAP) --pick $(MAP_PICK)
+endef
+MAP := crates/dt-runtime/documents/site.json
+SITE_MAP := assets/scans/map/factory.glb
+# A pixel of the map on line 2.
+SITE_SCAN := assets/scans/site/arenberg.glb
+MAP_PICK ?= 1245,236
+MAP_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 120 --connect $(STREAM)
+MAP_GEN = --mode site --hz 30 --seconds 120
 STYLES_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup,aisle --frames 120 --connect $(STREAM) --pick $(PICK)
 # Pixel on a motor in the closeup view at 1600x900, for the scripted click.
 PICK ?= 770,335
@@ -546,6 +594,51 @@ scan-check-web: scan-ready web-viewer ## scan-check with the viewer in Chromium 
 	wait $$ev; \
 	$(call scan_verdict,scan-web)
 
+# Large scans that load as the camera needs them (record D8).
+$(SCAN_HALL).laz:
+	$(CARGO) run --release -p dt-scenegen --features scan --bin scene-scan -- $@ --points $(HALL_POINTS) --parts $(VIEW_PARTS)
+
+$(SCAN_HALL).dtscan: $(SCAN_HALL).laz
+	$(SCAN_CONVERT) $<
+
+.PHONY: hall-ready
+hall-ready: $(SCAN_HALL).dtscan ## Make the large test scan with a simulated laser scanner in the generated factory: HALL_POINTS points (100 million: 2 minutes, 2.5 GB in assets/scans/hall, 5 GB more while it converts); delete the folder to make it anew
+
+.PHONY: hall-check
+hall-check: hall-ready ## A scan of 100 million points beside the factory: runtime with documents/scan-hall.json, native shots with a click and a flight; passes like scan-check, when no view loads for more than 3 s and at most 60% of the file is read (shots/hall-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/hall-native
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(HALL) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.scan.click --count 1 --seconds 120 > shots/hall-native/events.jsonl & ev=$$!; \
+	sleep 2; \
+	$(RUN) ./target/release/dt-viewer $(HALL_ARGS) --shots shots/hall-native $(ARGS); \
+	wait $$ev; \
+	$(call hall_verdict,hall-native)
+
+.PHONY: hall-check-web
+hall-check-web: hall-ready web-viewer $(if $(wildcard shots/hall-native/flight-probe.json),,hall-check) ## hall-check with the viewer in Chromium, which reads parts of the file over HTTP (shots/hall-web); compares pixels with the points that hall-check found in them and runs that first when it has not run
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/hall-web $(WEB)/scans/hall
+	@ln -f $(SCAN_HALL).dtscan $(WEB)/scans/hall/
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(HALL) & rt=$$!; \
+	trap 'kill $$rt $$ev 2>/dev/null || true' EXIT; sleep 2; \
+	$(DENO) scripts/events.ts --url $(STREAM) --types dt.scan.click --count 1 --seconds 240 > shots/hall-web/events.jsonl & ev=$$!; \
+	sleep 2; \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(HALL_ARGS) --shots hall-web $(ARGS)"; \
+	wait $$ev; \
+	$(call hall_verdict,hall-web)
+
+.PHONY: hall-viewer
+hall-viewer: hall-ready ## Interactive viewer with the scan of 100 million points: starts runtime and native viewer (fly in with the right mouse button and the wheel)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(HALL) & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(HALL_CAMERAS) --view station --connect $(STREAM) $(ARGS)
+
 .PHONY: scan-viewer
 scan-viewer: scan-ready ## Interactive viewer with the two scans: starts runtime and native viewer (click a scan point, hide the room with the panel button)
 	$(CARGO) build --release -p dt-runtime -p dt-viewer
@@ -596,6 +689,79 @@ splat-viewer: splat-assets ## Interactive viewer with the two seashells: starts 
 	trap 'kill $$rt 2>/dev/null || true' EXIT; sleep 2; \
 	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(SPLAT_CAMERAS) --view front --connect $(STREAM) $(ARGS)
 
+.PHONY: layers-check
+layers-check: ## Shapes that an agent draws in the running twin (D41): runtime, scripts/layer-agent.ts as the agent, native shots with a click; passes when pixels show the shapes that a ray tracer finds, CAD and shapes hide each other, the agent answers the click, a snapshot shows the shapes and frames stay in budget (shots/layers-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/layers-native
+	@set -e; \
+	$(call layers_agent,--log shots/layers-native/agent.jsonl); \
+	$(RUN) ./target/release/dt-viewer $(LAYERS_ARGS) --shots shots/layers-native $(ARGS); \
+	$(CHECK_LAYERS) shots/layers-native --api http://$(API) --views $(LAYERS_VIEWS) --pick $(LAYERS_PICK)
+
+.PHONY: layers-check-web
+layers-check-web: web-viewer ## layers-check with the viewer in Chromium (shots/layers-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/layers-web
+	@set -e; \
+	$(call layers_agent,--log shots/layers-web/agent.jsonl); \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(LAYERS_ARGS) --shots layers-web $(ARGS)"; \
+	$(CHECK_LAYERS) shots/layers-web --api http://$(API) --views $(LAYERS_VIEWS) --pick $(LAYERS_PICK)
+
+.PHONY: layers-viewer
+layers-viewer: ## Interactive viewer in which a scripted agent draws: click a shape and the agent answers (send your own shapes to http://127.0.0.1:8320/v1/layers, described at /v1/layers:schema)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(call layers_agent); \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) $(LAYERS_CAMERAS) --view scene --connect $(STREAM) $(ARGS)
+
+.PHONY: map-ready
+map-ready: ## Write the generated factory as a textured site map (assets/scans/map/factory.glb), the test data of the map targets
+	@mkdir -p $(dir $(SITE_MAP))
+	$(CARGO) run -q --release -p dt-scenegen --features map --bin scene-map -- $(SITE_MAP) --parts $(VIEW_PARTS)
+
+.PHONY: map-check
+map-check: map-ready ## 3D site map in a panel (D46): runtime with documents/site.json, signal-gen, native shots with a click on the map; passes when each line on the map has the color of its state, the click names the line and sends the camera there, a still map is not drawn again and frames stay in budget while it turns (shots/map-native)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/map-native/turned
+	@set -e; \
+	$(call map_run,map-native); \
+	$(RUN) ./target/release/dt-viewer $(MAP_ARGS) --pick $(MAP_PICK) --shots shots/map-native $(ARGS); \
+	$(RUN) ./target/release/dt-viewer $(MAP_ARGS) --turn-maps --shots shots/map-native/turned $(ARGS); \
+	wait $$ev; \
+	$(call map_verdict,map-native)
+
+.PHONY: map-check-web
+map-check-web: map-ready web-viewer ## map-check with the viewer in Chromium (shots/map-web)
+	$(CARGO) build --release -p dt-runtime
+	@mkdir -p shots/map-web/turned $(WEB)/scans/map
+	@ln -f $(SITE_MAP) $(WEB)/scans/map/
+	@set -e; \
+	$(call map_run,map-web); \
+	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(MAP_ARGS) --pick $(MAP_PICK) --shots map-web $(ARGS)"; \
+	DT_RESULTS=shots/map-web $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=$(MAP_ARGS) --turn-maps --shots turned $(ARGS)"; \
+	wait $$ev; \
+	$(call map_verdict,map-web)
+
+$(SITE_SCAN):
+	@mkdir -p $(@D)
+	curl -fL --retry 3 -o $@.part "https://zenodo.org/records/10235021/files/39177f2a8fbc40ee979bf4612faac3b5.glb?download=1" && mv $@.part $@
+
+.PHONY: site-assets
+site-assets: $(SITE_SCAN) ## Download a real site for the map into assets/scans: a mine photographed from the air (7 MB, "Site minier d'Arenberg" by nicolas-lissarrague, Zenodo 10235021, CC BY 4.0)
+
+.PHONY: site-viewer
+site-viewer: site-assets ## map-viewer with the photographed site: buildings are areas with the color of a signal (documents/site-scan.json)
+	$(MAKE) map-viewer MAP=crates/dt-runtime/documents/site-scan.json
+
+.PHONY: map-viewer
+map-viewer: map-ready ## Interactive viewer with a 3D map of the factory in a panel: drag turns the map, right drag moves it, the wheel zooms, a click flies the camera there (MAP=... for another document)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	./target/release/dt-runtime --listen $(API) --document $(MAP) & rt=$$!; \
+	trap 'kill $$rt $$gen 2>/dev/null || true' EXIT; sleep 1; \
+	$(DENO) scripts/signal-gen.ts --url $(STREAM) --mode site --hz 30 > /dev/null & gen=$$!; \
+	$(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --view closeup --connect $(STREAM) $(ARGS)
+
 # Viewer: dt-renderer on the generated factory. Screenshots land in shots/ (gitignored).
 VIEW_PARTS ?= 20000
 HDRI_URL := https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k
@@ -628,13 +794,15 @@ web-viewer: ## Build dt-viewer for the browser into target/web/viewer, with its 
 EMBED := examples/embed
 
 .PHONY: web-embed
-web-embed: ## Build the <digital-twin> element (dt-web wasm, packages/web, packages/react) and the example's scene
+web-embed: map-ready ## Build the <digital-twin> element (dt-web wasm, packages/web, packages/react) and the example's scene and site map
 	$(CARGO) build --release --target wasm32-unknown-unknown -p dt-web
 	$(RUN) wasm-bindgen --target web --out-dir packages/web/wasm $(WASM_OUT)/dt_web.wasm
 	pnpm install --frozen-lockfile --silent
 	pnpm -r --filter './packages/**' build
 	$(CARGO) run --release -p dt-viewer -- --parts $(VIEW_PARTS) --export-scene $(EMBED)/public/scenes
 	mv $(EMBED)/public/scenes/viewer-$(VIEW_PARTS)-s1-v8.bin $(EMBED)/public/scenes/factory.bin
+	@mkdir -p $(EMBED)/public/scans/map
+	ln -f $(SITE_MAP) $(EMBED)/public/scans/map/
 
 .PHONY: embed-dev
 embed-dev: web-embed ## Serve the embedding example on http://127.0.0.1:5173 (/ plain HTML, /react.html React); open it with dt-browser

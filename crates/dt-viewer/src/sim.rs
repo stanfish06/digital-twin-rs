@@ -70,11 +70,13 @@ impl SimManager {
 
     /// Rebuilds solvers whenever `Document.sim` or the scans and splats that block particles
     /// change; no-op otherwise. Waits for files that still load, so that solvers start once.
-    pub fn sync(&mut self, device: &wgpu::Device, twin: &mut Twin, assets: &Assets) {
+    pub fn sync(&mut self, device: &wgpu::Device, twin: &mut Twin, assets: &mut Assets) {
         let specs = &twin.world.document.sim;
-        if (self.specs == *specs && self.assets == assets.revision())
-            || (!specs.is_empty() && assets.obstacles_loading())
-        {
+        if self.specs == *specs && self.assets == assets.revision() {
+            return;
+        }
+        let domain = |s: &SimSpec| (Vec3::from(s.domain_min), Vec3::from(s.domain_max), s.sdf_dims);
+        if !specs.is_empty() && !assets.obstacles_ready(&specs.iter().map(domain).collect::<Vec<_>>()) {
             return;
         }
         self.specs = specs.clone();
@@ -105,7 +107,7 @@ impl SimManager {
                     })
                     .collect(),
             };
-            let mut obstacles = assets.obstacles(cfg.domain_min, cfg.domain_max, cfg.grid);
+            let mut obstacles = assets.obstacles(&domain(spec));
             let scan_cells = obstacles.len();
             if scan_cells > 0 {
                 log::info!("sim '{}': scans and splats fill {scan_cells} grid cells", spec.id);
@@ -149,6 +151,7 @@ impl SimManager {
                 warmed: false,
             });
         }
+        assets.obstacles_done();
         if !initial_signals.is_empty() {
             let refs: Vec<(&str, f64)> = initial_signals.iter().map(|(k, v)| (k.as_str(), *v)).collect();
             twin.write(refs, now);

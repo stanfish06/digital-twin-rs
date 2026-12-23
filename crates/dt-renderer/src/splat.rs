@@ -118,6 +118,16 @@ impl SplatBuffers {
         };
     }
 
+    /// Chunks there is room for.
+    pub fn chunk_count(&self) -> usize {
+        self.parts.iter().map(|p| p.chunks.len()).sum()
+    }
+
+    /// Splats in chunk `index`.
+    pub fn count(&self, index: usize) -> usize {
+        self.parts[index / PART_CHUNKS].chunks[index % PART_CHUNKS].count as usize
+    }
+
     pub fn splat_count(&self) -> usize {
         let chunks = self.parts.iter().flat_map(|p| &p.chunks);
         chunks.map(|c| c.count as usize).sum()

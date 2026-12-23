@@ -4,12 +4,14 @@
 //!
 //! [`Connection`] is the client on both targets: a socket thread natively, the browser's
 //! WebSocket in wasm32. The server, with the model endpoints of record D33, the snapshot
-//! endpoints of record D34 and the physics endpoints of record D35, is behind the `server`
-//! feature.
+//! endpoints of record D34, the physics endpoints of record D35 and the layer endpoints of record
+//! D41, is behind the `server` feature.
 
 mod client;
 mod wire;
 
+#[cfg(feature = "server")]
+mod layers;
 #[cfg(feature = "server")]
 mod model_api;
 #[cfg(feature = "server")]

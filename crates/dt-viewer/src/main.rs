@@ -22,8 +22,8 @@ use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
 use dt_viewer::{
-    AssetFolder, Assets, Backend, Button, Gpu, Meta, ScanManager, Screen, SimManager, Sky, SplatManager, Stage, Twin,
-    overlays,
+    AssetFolder, Assets, Backend, Button, Gpu, Meta, Orbit, ScanManager, Screen, SimManager, Sky, Stage, Twin,
+    overlays, show_panels,
 };
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
@@ -64,7 +64,7 @@ struct Args {
     look: Option<String>,
     /// Render every named view (or only those in --views) to DIR/<view>.png and exit. Shots with
     /// panels also write DIR/<view>-ui.json, shots with scene overlays DIR/<view>-scene.json,
-    /// shots with document motions DIR/<view>-motion.json.
+    /// shots with document motions DIR/<view>-motion.json, shots with maps DIR/<view>-map.json.
     #[arg(long)]
     shots: Option<String>,
     /// Comma-separated subset of views for --shots.
@@ -96,23 +96,27 @@ struct Args {
     /// 0 lit, 1 albedo, 2 normal, 3 roughness, 4 AO, 5 sun shadow.
     #[arg(long, default_value_t = 0)]
     debug: u32,
-    /// Folder of the files that a document's `scans` (LAS, LAZ, E57, PLY or .dtscan) and `splats`
-    /// (PLY, SPZ or GLB) name. The browser build loads .dtscan and splat files from ../scans/ instead.
+    /// Folder of the files that a document's `scans` (LAS, LAZ, E57, PLY or .dtscan), `splats` (PLY,
+    /// SPZ or GLB) and `map` nodes (GLB) name. The browser build loads .dtscan, splat and map files
+    /// from ../scans/ instead.
     #[arg(long, default_value = "assets/scans")]
     scans: String,
-    /// Adds a named view: NAME:ex,ey,ez,tx,ty,tz (eye and target in meters). Repeatable.
+    /// Adds a named view: NAME:ex,ey,ez,tx,ty,tz (eye and target in meters). More of these after a
+    /// slash each make a path: --frames flies along it and the shot is taken at its end. Repeatable.
     #[arg(long)]
     camera: Vec<String>,
     /// With --shots and scans or splats: check a grid of N x N pixels per view against a CPU search
     /// over every scan point (DIR/<view>-probe.json) and a CPU rendering of every splat
-    /// (DIR/<view>-splat-probe.json).
+    /// (DIR/<view>-splat-probe.json). With live layers, DIR/<view>-layers.json says which shape each
+    /// pixel shows.
     #[arg(long, default_value_t = 0)]
     probe: u32,
     /// Runtime stream to join, e.g. ws://127.0.0.1:8320/v1/stream.
     #[arg(long)]
     connect: Option<String>,
-    /// With --shots: click pixel X,Y in the first view (a panel button, a part or a scan), then also write <view>-picked.png and
-    /// <view>-moved.png (the camera turned 25 degrees) with their UI trees.
+    /// With --shots: click pixel X,Y in the first view (a panel button, a map, a part or a scan), then also write <view>-picked.png and
+    /// <view>-moved.png (the camera turned 25 degrees) with their UI trees. A click on a map moves
+    /// the camera of both to where it flies.
     #[arg(long)]
     pick: Option<String>,
     /// With --pick: after its click, click the button at node PATH of panel ID, given as ID:PATH
@@ -126,6 +130,16 @@ struct Args {
     /// their timings to DIR/<view>-timing.json.
     #[arg(long, default_value_t = 0)]
     frames: u32,
+    /// With --frames: take the shot as the last frame looked, without waiting for missing parts of
+    /// scans.
+    #[arg(long)]
+    no_wait: bool,
+    /// Most points of scans drawn in one frame; views that need more show coarser ones.
+    #[arg(long, default_value_t = dt_renderer::Settings::default().scan_budget)]
+    scan_budget: usize,
+    /// With --frames: turn every map a little in each frame, so that each frame draws them again.
+    #[arg(long)]
+    turn_maps: bool,
     /// Device pixels per logical pixel of the panels in --shots.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -140,17 +154,21 @@ struct Args {
 
 /// A view from "ex,ey,ez,tx,ty,tz" (eye and target in meters).
 fn parse_view(name: &str, pose: &str) -> Result<View> {
-    let n: Vec<f32> = pose.split(',').map(|v| v.trim().parse()).collect::<Result<_, _>>()?;
-    let [ex, ey, ez, tx, ty, tz] = n[..] else {
-        anyhow::bail!("{pose:?} needs six numbers");
-    };
-    anyhow::ensure!(
-        n.iter().all(|v| v.is_finite()),
-        "{pose:?} has a number that is not finite"
-    );
+    let mut keys = Vec::new();
+    for key in pose.split('/') {
+        let n: Vec<f32> = key.split(',').map(|v| v.trim().parse()).collect::<Result<_, _>>()?;
+        let [ex, ey, ez, tx, ty, tz] = n[..] else {
+            anyhow::bail!("{key:?} needs six numbers");
+        };
+        anyhow::ensure!(
+            n.iter().all(|v| v.is_finite()),
+            "{key:?} has a number that is not finite"
+        );
+        keys.push(([ex, ey, ez], [tx, ty, tz]));
+    }
     Ok(View {
         name: name.into(),
-        keys: vec![([ex, ey, ez], [tx, ty, tz])],
+        keys,
         fov_y_deg: 60.0,
     })
 }
@@ -372,7 +390,9 @@ async fn probe_scans(
     for p in &pixels {
         shown.push(pick_pixel(device, queue, renderer, cam, light, view, *p).await?);
     }
-    let points = scans.nearest(renderer.view_proj(), cam.eye, (w, h), &pixels);
+    let points = scans.nearest(renderer.view_proj(), cam.eye, (w, h), &pixels).await?;
+    let searched = points.is_some();
+    let points = points.unwrap_or_else(|| vec![None; pixels.len()]);
     scans.show(device, renderer, false);
     let mut parts = Vec::with_capacity(pixels.len());
     for p in &pixels {
@@ -406,6 +426,8 @@ async fn probe_scans(
                 "pixel_rgb": &shot[texel..texel + 3],
                 "part_distance": p.hit.map(|h| far(h.position)),
                 "nearest_point": point,
+                // Whether the scans were small enough to look for it.
+                "searched": searched,
             })
         })
         .collect())
@@ -452,7 +474,7 @@ async fn probe_splats(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &mut Renderer,
-    splats: &mut SplatManager,
+    assets: &mut Assets,
     cam: &Camera,
     light: &Lighting,
     tex: &wgpu::Texture,
@@ -473,7 +495,7 @@ async fn probe_splats(
         shown.push(pick_pixel(device, queue, renderer, cam, light, &view, *p).await?);
     }
     let with = read_pixels(device, queue, tex).await?;
-    splats.show(device, renderer, false);
+    assets.show_splats(device, renderer, false);
     let mut behind = Vec::with_capacity(pixels.len());
     for p in &pixels {
         let pick = pick_pixel(device, queue, renderer, cam, light, &view, *p).await?;
@@ -484,10 +506,10 @@ async fn probe_splats(
         );
     }
     let without = read_pixels(device, queue, tex).await?;
-    splats.show(device, renderer, true);
+    assets.show_splats(device, renderer, true);
     renderer.settings.fxaa = true;
     renderer.prepare(queue, cam, light);
-    let expected = splats.reference(cam, (w, h), &pixels, &behind);
+    let expected = assets.splats.reference(cam, (w, h), &pixels, &behind);
     Ok(pixels
         .iter()
         .zip(shown)
@@ -519,6 +541,76 @@ async fn probe_splats(
             })
         })
         .collect())
+}
+
+/// For an n x n grid of pixels: the shape of a live layer that the renderer shows, its color, and how
+/// far the scene is there without the layers; with the camera, so that a script can tell what should
+/// be there.
+#[allow(clippy::too_many_arguments)]
+async fn probe_layers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    assets: &mut Assets,
+    cam: &Camera,
+    light: &Lighting,
+    view: &wgpu::TextureView,
+    shot: &[u8],
+    n: u32,
+) -> Result<serde_json::Value> {
+    let (w, h) = renderer.size();
+    let pixels: Vec<(u32, u32)> = (0..n * n)
+        .map(|i| ((i % n * 2 + 1) * w / (2 * n), (i / n * 2 + 1) * h / (2 * n)))
+        .collect();
+    let mut shown = Vec::with_capacity(pixels.len());
+    for p in &pixels {
+        let pick = pick_pixel(device, queue, renderer, cam, light, view, *p).await?;
+        shown.push(pick.splat.and_then(|h| assets.describe_layer(&h)));
+    }
+    assets.show_splats(device, renderer, false);
+    let mut behind = Vec::with_capacity(pixels.len());
+    for p in &pixels {
+        let pick = pick_pixel(device, queue, renderer, cam, light, view, *p).await?;
+        behind.push(pick.hit.map(|h| h.position.distance(cam.eye)));
+    }
+    assets.show_splats(device, renderer, true);
+    renderer.prepare(queue, cam, light);
+    let list = pixels.iter().zip(shown).zip(behind).map(|(((x, y), shown), behind)| {
+        let at = 4 * (y * w + x) as usize;
+        serde_json::json!({ "pixel": [x, y], "shown": shown, "rgb": &shot[at..at + 3], "scene_distance": behind })
+    });
+    Ok(serde_json::json!({
+        "size": [w, h],
+        "camera": { "eye": cam.eye.to_array(), "target": cam.target.to_array(), "fov_y_deg": cam.fov_y_deg },
+        "pixels": list.collect::<Vec<_>>(),
+    }))
+}
+
+/// Runs frames without drawing until every part of the scans that `cam` needs is on the GPU. Returns
+/// how long that took, in ms.
+async fn settle(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    assets: &mut Assets,
+    twin: &mut Twin,
+    cam: &Camera,
+    light: &Lighting,
+) -> Result<f64> {
+    let start = web_time::Instant::now();
+    loop {
+        assets.sync(device, queue, renderer, twin, light.sun_direction);
+        renderer.prepare(queue, cam, light);
+        // Uploads pile up until a submit.
+        queue.submit([]);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = device.poll(wgpu::PollType::Poll);
+        if !assets.loading() && renderer.scan_stats().wanted == 0 {
+            return Ok(start.elapsed().as_secs_f64() * 1e3);
+        }
+        anyhow::ensure!(start.elapsed().as_secs() < 120, "the view did not load in 2 minutes");
+        sleep_ms(4).await;
+    }
 }
 
 /// Renders each view offscreen and returns (view name, PNG bytes).
@@ -568,13 +660,17 @@ async fn render_shots(
     // writing blank images.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     Renderer::check_scene(device, scene)?;
-    let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
+    let settings = Settings {
+        scan_budget: args.scan_budget,
+        ..Settings::default()
+    };
+    let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), settings);
     let mut ui = dt_viewer::new_ui(device)?;
     if let Some(ui) = &mut ui {
         ui.set_scale(args.scale);
     }
     let mut assets = Assets::new(args.asset_folder());
-    assets.sync(device, queue, &mut renderer, twin);
+    assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
     let load = web_time::Instant::now();
     while assets.loading() {
         anyhow::ensure!(
@@ -582,7 +678,7 @@ async fn render_shots(
             "scans and splats did not load in 2 minutes"
         );
         sleep_ms(20).await;
-        assets.sync(device, queue, &mut renderer, twin);
+        assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
     }
     if !assets.scans.is_empty() || !assets.splats.is_empty() {
         log::info!("scans and splats ready after {:.1} s", load.elapsed().as_secs_f32());
@@ -590,7 +686,18 @@ async fn render_shots(
     let mut sims = SimManager::new(scene);
     // A shot shows the developed flow, however long that takes.
     sims.warm_budget = std::time::Duration::MAX;
-    sims.sync(device, twin, &assets);
+    // What blocks particles loads on its own, whatever the camera sees.
+    let mut waited = 0;
+    loop {
+        sims.sync(device, twin, &mut assets);
+        if !sims.is_empty() || twin.world.document.sim.is_empty() {
+            break;
+        }
+        anyhow::ensure!(waited < 120_000, "the simulation's obstacles did not load in 2 minutes");
+        sleep_ms(20).await;
+        waited += 20;
+        assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
+    }
     if args.frames == 0 && !sims.is_empty() {
         sims.warm_steps(device, queue, &mut renderer, twin, 90);
     }
@@ -647,21 +754,39 @@ async fn render_shots(
             jobs.insert(2, (format!("{name}-pressed"), v, 0.0, false));
         }
     }
+    // Where a click on a map sent the camera, for the shots after it.
+    let mut flown: Option<Orbit> = None;
     let pressed_job = press_at.is_some().then_some(2);
     for (job, (name, v, yaw, picked)) in jobs.into_iter().enumerate() {
-        let (eye, target) = v.pose(0.0);
-        let eye = target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target);
-        let cam = Camera {
-            eye,
-            target,
-            fov_y_deg: v.fov_y_deg,
+        let pose = |t: f32, flown: Option<Orbit>| {
+            let (eye, target) = match flown.map(|o| o.camera()) {
+                Some(c) => (c.eye, c.target),
+                None => v.pose(t),
+            };
+            Camera {
+                eye: target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target),
+                target,
+                fov_y_deg: v.fov_y_deg,
+            }
         };
+        if job > 2 + usize::from(press_at.is_some()) {
+            flown = None;
+        }
+        let mut cam = pose(0.0, flown);
+        let mut before_ms = settle(device, queue, &mut renderer, &mut assets, twin, &cam, light).await?;
         if picked && let Some((x, y)) = pick_at {
             // Panels take the click before the scene, as in `Stage::pointer_up`.
             if let Some(hit) = ui.as_ref().and_then(|ui| ui.hit(x as f32, y as f32)) {
                 log::info!("click at ({x}, {y}): panel {}, button {:?}", hit.key, hit.button);
                 if let Some(path) = hit.button {
                     twin.press(&hit.key, &path);
+                } else if let Some(map) = hit.map
+                    && let Some(goal) = assets.maps.click(&hit.key, &map, twin)
+                {
+                    log::info!("the map sends the camera to {goal:?}");
+                    flown = Some(Orbit::from_view(v).at(&goal));
+                    cam = pose(0.0, flown);
+                    before_ms += settle(device, queue, &mut renderer, &mut assets, twin, &cam, light).await?;
                 }
             } else {
                 let pick = pick_pixel(device, queue, &mut renderer, &cam, light, &view, (x, y)).await?;
@@ -702,16 +827,24 @@ async fn render_shots(
         // Timed frames: data keeps arriving, springs move, panels repaint.
         let mut timing: Vec<(f64, f64)> = Vec::new();
         let mut last = web_time::Instant::now();
-        for _ in 0..args.frames {
+        // Frames that showed some part of a scan coarser than the view asks for.
+        let mut drawn_coarse = 0;
+        // CPU time to load and choose what is drawn.
+        let mut choosing = Vec::new();
+        for i in 0..args.frames {
             let t0 = web_time::Instant::now();
             let dt = (t0 - last).as_secs_f32();
             last = t0;
             twin.update();
             twin.upload(&mut renderer, queue);
             twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
+            let cam = pose((i + 1) as f32 / args.frames as f32, flown);
             let p0 = web_time::Instant::now();
+            if args.turn_maps {
+                assets.maps.drag_all(1.0);
+            }
             if let Some(ui) = &mut ui {
-                twin.sync_panels(ui);
+                show_panels(device, queue, twin, &mut assets, ui, &cam, (w, h));
                 ui.tick(dt);
                 ui.paint(device, queue);
             }
@@ -719,9 +852,12 @@ async fn render_shots(
             let time = clock.elapsed().as_secs_f32();
             renderer.settings.time = time;
             twin.sync_scene(&mut renderer, device, queue, time);
-            assets.sync(device, queue, &mut renderer, twin);
-            sims.sync(device, twin, &assets);
+            let c0 = web_time::Instant::now();
+            assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
+            sims.sync(device, twin, &mut assets);
             renderer.prepare(queue, &cam, light);
+            choosing.push(c0.elapsed().as_secs_f64() * 1e3);
+            drawn_coarse += (renderer.scan_stats().wanted > 0) as u32;
             if let Some(ui) = &mut ui {
                 ui.place(renderer.view_proj(), cam.eye, (w, h));
             }
@@ -748,24 +884,44 @@ async fn render_shots(
                 serde_json::to_vec_pretty(&timing_summary(&timing))?,
             ));
         }
+        let cam = pose(if args.frames > 0 { 1.0 } else { 0.0 }, flown);
+        let after_ms = if args.no_wait {
+            0.0
+        } else {
+            settle(device, queue, &mut renderer, &mut assets, twin, &cam, light).await?
+        };
         twin.update();
         twin.upload(&mut renderer, queue);
         twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
         if let Some(ui) = &mut ui {
-            twin.sync_panels(ui);
             // Without timed frames, settle springs and fade-ins so the shot shows final values.
-            ui.tick(if args.frames == 0 {
+            let mut passed = if args.frames == 0 {
                 10.0
             } else {
                 last.elapsed().as_secs_f32()
-            });
-            ui.paint(device, queue);
+            };
+            let load = web_time::Instant::now();
+            loop {
+                show_panels(device, queue, twin, &mut assets, ui, &cam, (w, h));
+                ui.tick(std::mem::take(&mut passed));
+                ui.paint(device, queue);
+                // A map needs its file, and one that grows with its panel a second drawing.
+                if !assets.maps.working(ui) {
+                    break;
+                }
+                anyhow::ensure!(load.elapsed().as_secs() < 120, "the maps did not load in 2 minutes");
+                sleep_ms(4).await;
+            }
         }
         let time = clock.elapsed().as_secs_f32();
         renderer.settings.time = time;
         twin.sync_scene(&mut renderer, device, queue, time);
-        assets.sync(device, queue, &mut renderer, twin);
-        sims.sync(device, twin, &assets);
+        assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
+        // The shot shows every shape, however many frames they take.
+        while assets.layers.working() {
+            assets.sync(device, queue, &mut renderer, twin, light.sun_direction);
+        }
+        sims.sync(device, twin, &mut assets);
         renderer.prepare(queue, &cam, light);
         if let Some(ui) = &mut ui {
             ui.place(renderer.view_proj(), cam.eye, (w, h));
@@ -831,6 +987,10 @@ async fn render_shots(
         {
             out.push((format!("{name}-ui.json"), serde_json::to_vec_pretty(&tree)?));
         }
+        let maps = assets.maps.report();
+        if maps.as_array().is_some_and(|m| !m.is_empty()) {
+            out.push((format!("{name}-map.json"), serde_json::to_vec_pretty(&maps)?));
+        }
         if twin.animating() {
             out.push((
                 format!("{name}-motion.json"),
@@ -847,22 +1007,36 @@ async fn render_shots(
             ));
         }
         if !assets.splats.is_empty() {
-            let splats = &mut assets.splats;
             out.push((
                 format!("{name}-splat.json"),
-                serde_json::to_vec_pretty(&splats.report(&renderer))?,
+                serde_json::to_vec_pretty(&assets.splats.report(&renderer))?,
             ));
             if args.probe > 0 {
-                let probe = probe_splats(device, queue, &mut renderer, splats, &cam, light, &tex, args.probe).await?;
+                let probe =
+                    probe_splats(device, queue, &mut renderer, &mut assets, &cam, light, &tex, args.probe).await?;
                 out.push((format!("{name}-splat-probe.json"), serde_json::to_vec(&probe)?));
             }
         }
+        if !assets.layers.is_empty() {
+            let mut report = assets.layers.report(twin);
+            if args.probe > 0 {
+                let n = args.probe;
+                report["probe"] =
+                    probe_layers(device, queue, &mut renderer, &mut assets, &cam, light, &view, &rgba, n).await?;
+            }
+            out.push((format!("{name}-layers.json"), serde_json::to_vec(&report)?));
+        }
         if !assets.scans.is_empty() {
             let scans = &mut assets.scans;
-            out.push((
-                format!("{name}-scan.json"),
-                serde_json::to_vec_pretty(&scans.report(&renderer))?,
-            ));
+            let mut report = scans.report(&renderer);
+            // Waiting time before the first frame and after the last one, for the parts that were
+            // still missing then.
+            report["load_ms"] = serde_json::json!({ "before": before_ms, "after": after_ms });
+            report["coarse_frames"] = drawn_coarse.into();
+            if !choosing.is_empty() {
+                report["choose_ms"] = percentiles(choosing);
+            }
+            out.push((format!("{name}-scan.json"), serde_json::to_vec_pretty(&report)?));
             if args.probe > 0 {
                 let n = args.probe;
                 let probe = probe_scans(device, queue, &mut renderer, scans, &cam, light, &view, &rgba, n).await?;
@@ -881,17 +1055,18 @@ async fn render_shots(
     Ok(out)
 }
 
+fn percentiles(mut v: Vec<f64>) -> serde_json::Value {
+    v.sort_by(f64::total_cmp);
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    serde_json::json!({ "p50": at(0.5), "p95": at(0.95), "max": at(1.0) })
+}
+
 /// Percentiles of (frame ms, UI paint ms) for `--frames`.
 fn timing_summary(t: &[(f64, f64)]) -> serde_json::Value {
-    let stats = |mut v: Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
-        serde_json::json!({ "p50": at(0.5), "p95": at(0.95), "max": at(1.0) })
-    };
     serde_json::json!({
         "frames": t.len(),
-        "frame_ms": stats(t.iter().map(|x| x.0).collect()),
-        "ui_paint_ms": stats(t.iter().map(|x| x.1).collect()),
+        "frame_ms": percentiles(t.iter().map(|x| x.0).collect()),
+        "ui_paint_ms": percentiles(t.iter().map(|x| x.1).collect()),
     })
 }
 

@@ -8,6 +8,7 @@
 //! - [`Event`] and [`Sink`]: UI events in CloudEvents attribute names, and the bounded queue
 //!   each event consumer reads from. [`Bus`]: the viewer's event queue with hooks.
 //! - [`Motions`]: document motion entries resolved to parts; moves parts and their children.
+//! - [`Layers`]: shapes that programs draw while the twin runs (record D41).
 //! - [`Document`]: bindings, panels and rules; [`Resolver`] fills panel templates from the
 //!   store.
 //! - [`Model`] and [`Graph`]: parts and groups in a containment graph that external systems
@@ -20,6 +21,8 @@ mod flow;
 mod force;
 mod groups;
 mod handling;
+mod layer;
+mod map;
 mod model;
 mod motion;
 mod physics;
@@ -38,6 +41,8 @@ pub use flow::{COUNT_SIGNAL, ExitSpec, Flow, SourceSpec, ZoneSpec};
 pub use force::{DragSpec, EndNow, ForceNow, ForceSpec, Forces, Frame, PushSpec, SpringEnd, SpringSpec};
 pub use groups::GroupKeys;
 pub use handling::{HOLD_SIGNAL, HoldNow, HoldSpec, Holds, SlideNow, SlideSpec, Slides, Surfaces};
+pub use layer::{Form, LayerChange, Layers, LayersSeen, MAX_PATH, SHAPE_SCHEMA, Shape, Values};
+pub use map::{MapArea, MapFrom, MapPlace, MapSpec};
 pub use model::{
     Aabb, Fields, Graph, GroupSpec, Key, KeyList, Live, Member, Model, ModelGroup, ModelInput, ModelMesh, ModelPart,
     NodeRecord, PartRecord, Properties, SignalRecord, StateRecord, Subgraph, Totals, rows,
@@ -47,7 +52,7 @@ pub use physics::{
     Body as PhysicsBody, BodyKind, BodySpec, CONTACTS_SIGNAL, FORCE_SIGNAL, IgnoreSpec, KindSpec, MAX_IGNORE,
     POSE_SIGNAL, PhysicsSpec, Resolved as PhysicsBodies,
 };
-pub use scan::{ScanColorSpec, ScanSpec, UpAxis};
+pub use scan::{ScanColorSpec, ScanSpec, UpAxis, ramp_stops};
 pub use shape::{SHAPE_SIGNAL, Shapes, StageSpec, YieldSpec, Yields};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use sim::{

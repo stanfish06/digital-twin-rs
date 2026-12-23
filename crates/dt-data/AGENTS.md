@@ -11,6 +11,8 @@ Signals in, instance state and UI events out: the signal store, the document's e
 - `src/motion.rs`: `MotionSpec` (`motions`: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31. A `pose` step replaces the transform once all seven `POSE_FIELDS` signals have values.
 - `src/sim.rs`: `SimSpec` and its parts (`sim`).
 - `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
+- `src/layer.rs`: live layers: `Shape` and `Form` with their checks and limits, `LayerChange`, `Layers` (`apply` with limits, `changes` since a `LayersSeen`, `follow` for those changes elsewhere). `src/layer.schema.json` is the schema that agents read; a test keeps both in step.
+- `src/map.rs`: `MapSpec` (`map` nodes): file, stand in the world, first view and `MapPlace`s (nodes or a ground rectangle, color mapping, actions).
 - `src/physics.rs`: `PhysicsSpec` (the document's `physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
 - `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, `evaluate` per step, `signals` that drive it). Amounts are motion `Drive`s.
 - `src/handling.rs`: `Surfaces` (belt speeds), `HoldSpec` with `Holds` (grippers) and `SlideSpec` with `Slides` (rams, lifts), resolved and evaluated like `Forces`.
