@@ -11,25 +11,6 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32>
 @group(0) @binding(0) var<uniform> light: Lighting;
 @group(0) @binding(1) var hdr: texture_2d<f32>;
 
-// Khronos PBR Neutral: hue-preserving, keeps base colors under normal exposure unchanged.
-fn pbr_neutral(c0: vec3<f32>) -> vec3<f32> {
-    let start = 0.8 - 0.04;
-    let desat = 0.15;
-    var c = c0;
-    let x = min(c.r, min(c.g, c.b));
-    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
-    c -= offset;
-    let peak = max(c.r, max(c.g, c.b));
-    if (peak < start) {
-        return c;
-    }
-    let d = 1.0 - start;
-    let new_peak = 1.0 - d * d / (peak + d - start);
-    c *= new_peak / peak;
-    let g = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0);
-    return mix(c, vec3<f32>(new_peak), g);
-}
-
 @fragment
 fn fs_tonemap(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let c = textureLoad(hdr, vec2<i32>(frag.xy), 0).rgb * light.post.x;
@@ -74,6 +55,11 @@ fn fs_fxaa(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(a, 1.0);
     }
     return vec4<f32>(b, 1.0);
+}
+
+@fragment
+fn fs_copy(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(ldr, vec2<i32>(frag.xy), 0);
 }
 
 //@ downsample

@@ -23,9 +23,11 @@ mod handling;
 mod model;
 mod motion;
 mod physics;
+mod scan;
 mod shape;
 mod signal;
 mod sim;
+mod splat;
 mod state;
 mod station;
 mod ui;
@@ -46,20 +48,22 @@ pub use physics::{
     Body as PhysicsBody, BodyKind, BodySpec, CONTACTS_SIGNAL, FORCE_SIGNAL, IgnoreSpec, KindSpec, MAX_IGNORE,
     POSE_SIGNAL, PhysicsSpec, Resolved as PhysicsBodies,
 };
+pub use scan::{ScanColorSpec, ScanSpec, UpAxis};
 pub use shape::{SHAPE_SIGNAL, Shapes, StageSpec, YieldSpec, Yields};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store};
 pub use sim::{
     EmitterSpec, ParamValue, ParticleColorBySpec, ParticleStyleSpec, ProbeSpec, SimParamsSpec, SimProvenance,
     SimSolverKind, SimSpec,
 };
+pub use splat::SplatSpec;
 pub use state::{InstanceState, InstanceStates};
 pub use station::{
     Condition, FailSpec, Failure, Poses, SensorSpec, Sensors, StationSpec, StationState, StationStep, StationTotals,
     Stations,
 };
 pub use ui::{
-    Action, Align, ArchEdge, BoxSpec, Coord, Dock, Document, GlassKind, GlassLook, GlassSpec, Justify, LineSpec,
-    MISSING, MarkerShape, Node, NumberFormat, Paint, PanelSpec, PanelStyle, Place, Resolver, Rule, SceneSpec,
-    SeriesSpec, ShapeSpec, Subject, SubjectFrom, SurfaceSpec, TextSize, VectorLayer, VectorSpec, action_sample, expand,
-    format_value, glob,
+    Action, Align, ArchEdge, BoxSpec, ButtonVariant, Coord, DeviceSpec, DitherSpec, Dock, Document, Finish, GlassKind,
+    GlassLook, GlassSpec, Justify, LineSpec, MISSING, MarkerShape, Mode, Node, NumberFormat, Paint, PanelSpec,
+    PanelStyle, Place, Preset, Resolver, Rule, SceneSpec, SeriesSpec, ShapeSpec, Subject, SubjectFrom, SurfaceSpec,
+    TextSize, VectorLayer, VectorSpec, action_sample, expand, format_value, glob,
 };

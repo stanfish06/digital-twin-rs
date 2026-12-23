@@ -30,6 +30,12 @@ pub struct Document {
     /// Simulation entries (record D17).
     #[serde(default)]
     pub sim: Vec<crate::SimSpec>,
+    /// Scanned point clouds in the scene (record D45).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scans: Vec<crate::ScanSpec>,
+    /// Trained Gaussian splats in the scene (record D9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splats: Vec<crate::SplatSpec>,
     /// Style every panel starts from; a panel's `style` overrides it field by field.
     #[serde(default)]
     pub theme: PanelStyle,
@@ -108,6 +114,26 @@ impl PanelSpec {
         }
         Some(node)
     }
+
+    /// Label and actions of what a click at `path` presses: a button, or an option of a choice
+    /// (the choice's path followed by the option's index).
+    pub fn pressed(&self, path: &[usize]) -> Option<(String, Vec<Action>)> {
+        if let Some(Node::Button { button, actions, .. }) = self.node_at(path) {
+            return Some((button.clone(), actions.clone()));
+        }
+        let (&i, parent) = path.split_last()?;
+        let Node::Choice { choice, options, .. } = self.node_at(parent)? else {
+            return None;
+        };
+        let (value, label) = options.get(i)?;
+        Some((
+            label.clone(),
+            vec![Action::Set {
+                signal: choice.clone(),
+                value: *value,
+            }],
+        ))
+    }
 }
 
 /// A world panel floats next to a point in the scene; a HUD panel is docked to the screen.
@@ -160,11 +186,93 @@ pub enum Paint {
     Gradient(Vec<String>),
 }
 
+/// A named look: defaults for the fields a style leaves unset (record D36).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    /// Material Design 3: opaque tonal surface, colors derived from `seed`, Material widgets.
+    Material,
+    /// Two-tone ordered dither on near-black.
+    Dither,
+    /// Fills that run through `ramp` with the value, on a dark green gradient.
+    Gradient,
+    /// A physical instrument: brushed metal plate, dials with needles, screens, lamps and keys.
+    Device,
+}
+
+/// A panel that looks like a physical instrument. A solid `background` colors its plate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceSpec {
+    /// Surface of the plate, brushed by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Finish>,
+    /// Screws in the corners, on by default; they need a `padding` of 18 or more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screws: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finish {
+    /// Metal with horizontal brush marks.
+    Brushed,
+    /// Matte powder coat.
+    Painted,
+}
+
+/// Light or dark Material colors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// Ordered dither of a panel; `{}` dithers everything it can. Lengths are logical pixels.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DitherSpec {
+    /// Side of a cell, 2 by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell: Option<f32>,
+    /// Chart areas, bars, gauge arcs and buttons; on by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fills: Option<bool>,
+    /// A gradient `background` steps between its colors by cell; on by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    /// The scene behind a translucent panel in `levels` tones between `tones`, instead of blur;
+    /// on by default. Glass takes precedence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene: Option<bool>,
+    /// Darkest and lightest tone of the scene.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tones: Option<[String; 2]>,
+    /// Number of tones, 3 by default, at least 2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels: Option<u32>,
+    /// The panel opens cell by cell over `fade` seconds instead of fading; on by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<bool>,
+}
+
 /// Panel look and effects. Every field is optional so a panel style can override the theme
-/// field by field (`PanelStyle::over`). Lengths are logical pixels.
+/// field by field (`PanelStyle::layered`). Lengths are logical pixels.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelStyle {
+    /// Look whose defaults fill the fields left unset here. A panel's `preset` replaces the
+    /// theme's fields too, except `seed` and `mode`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Preset>,
+    /// Color the Material scheme is derived from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+    /// Material colors for a dark or a light panel; dark by default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
     /// Background color or gradient; `"none"` for no background.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<Paint>,
@@ -210,6 +318,18 @@ pub struct PanelStyle {
     /// Outer panel silhouette; absent uses a rounded rectangle with `radius`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<ShapeSpec>,
+    /// Physical instrument look. A panel's `device` replaces the theme's whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceSpec>,
+    /// Colors, low to high, that gauges, bars, chart lines and the pressed button run through. The
+    /// color at a value tells its level; widgets with `colors` keep them. Material, device and
+    /// dithered fills do not use it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ramp: Option<Vec<String>>,
+    /// Ordered dither of fills, background, backdrop and opening. A panel's `dither` replaces
+    /// the theme's whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dither: Option<DitherSpec>,
 }
 
 /// Which edge(s) of a panel an `Arch` bows along.
@@ -431,13 +551,96 @@ impl GlassSpec {
     }
 }
 
+impl Preset {
+    /// The preset's fields. Material leaves its colors unset: they come from `seed` and `mode`.
+    pub fn style(self) -> PanelStyle {
+        match self {
+            // A medium-corner card on the 4 px grid.
+            Preset::Material => PanelStyle {
+                radius: Some(12.0),
+                padding: Some(16.0),
+                gap: Some(8.0),
+                spring: Some(0.3),
+                fade: Some(0.2),
+                ..Default::default()
+            },
+            Preset::Dither => PanelStyle {
+                background: Some(Paint::Gradient(vec!["#0D0F0F".into(), "#0D0F0F30".into()])),
+                border: Some("#E6E8E340".into()),
+                accent: Some("#E6E8E3".into()),
+                text: Some("#F2F3EF".into()),
+                label: Some("#A9AFAA".into()),
+                radius: Some(2.0),
+                padding: Some(14.0),
+                gap: Some(8.0),
+                spring: Some(0.3),
+                fade: Some(0.35),
+                dither: Some(DitherSpec {
+                    tones: Some(["#0D0F0F".into(), "#3A413E".into()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            // Aluminum with dark engraving; screens and lit keys in the pale green of vacuum
+            // fluorescent displays, which no status color uses.
+            Preset::Device => PanelStyle {
+                device: Some(DeviceSpec::default()),
+                background: Some(Paint::Solid("#B9BDBF".into())),
+                accent: Some("#7DF2C6".into()),
+                text: Some("#17191A".into()),
+                label: Some("#23282A".into()),
+                radius: Some(10.0),
+                padding: Some(24.0),
+                gap: Some(10.0),
+                spring: Some(0.3),
+                fade: Some(0.2),
+                ..Default::default()
+            },
+            // The ramp gets lighter with the value, so it also reads without color vision.
+            Preset::Gradient => PanelStyle {
+                background: Some(Paint::Gradient(vec!["#14403B".into(), "#0C1A1C".into()])),
+                ramp: Some(["#1FA39A", "#7FD069", "#F2E65A"].map(String::from).to_vec()),
+                accent: Some("#7FD069".into()),
+                text: Some("#F1F5F3".into()),
+                label: Some("#A9BDB7".into()),
+                radius: Some(16.0),
+                padding: Some(16.0),
+                gap: Some(8.0),
+                spring: Some(0.3),
+                fade: Some(0.2),
+                ..Default::default()
+            },
+        }
+    }
+}
+
 impl PanelStyle {
+    /// A panel's style over the document's `theme` and the preset either names. A preset on the
+    /// panel leaves the theme's look behind, so a Material panel does not inherit a glass theme.
+    pub fn layered(&self, theme: &PanelStyle) -> PanelStyle {
+        let own = match self.preset {
+            Some(_) => PanelStyle {
+                seed: self.seed.clone().or_else(|| theme.seed.clone()),
+                mode: self.mode.or(theme.mode),
+                ..self.clone()
+            },
+            None => self.over(theme),
+        };
+        match own.preset {
+            Some(p) => own.over(&p.style()),
+            None => own,
+        }
+    }
+
     /// `self` with unset fields taken from `base`.
     pub fn over(&self, base: &PanelStyle) -> PanelStyle {
         macro_rules! pick {
             ($($f:ident),*) => { PanelStyle { $($f: self.$f.clone().or_else(|| base.$f.clone()),)* } };
         }
         pick!(
+            preset,
+            seed,
+            mode,
             background,
             border,
             accent,
@@ -453,7 +656,10 @@ impl PanelStyle {
             fade,
             mono,
             glass,
-            shape
+            shape,
+            device,
+            ramp,
+            dither
         )
     }
 }
@@ -758,11 +964,22 @@ pub enum Node {
     },
     /// One field per binding that drives the subject part.
     Bound { bound: bool },
+    /// Joined buttons that write one of the values of `options` to signal `choice` in the
+    /// viewer's store. The one matching the signal is selected; an unset signal counts as 0.
+    Choice {
+        choice: String,
+        options: Vec<(f64, String)>,
+        #[serde(flatten)]
+        boxed: BoxSpec,
+    },
     /// A button that runs `do` with this panel's subject.
     Button {
         button: String,
         #[serde(default)]
         active: bool,
+        /// Emphasis in the Material preset; filled when `active` and tonal otherwise by default.
+        #[serde(default)]
+        variant: Option<ButtonVariant>,
         #[serde(rename = "do")]
         actions: Vec<Action>,
         #[serde(flatten)]
@@ -787,6 +1004,16 @@ pub enum Node {
     },
     /// A hairline across the parent.
     Divider { divider: bool },
+}
+
+/// Emphasis of a Material button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonVariant {
+    Filled,
+    Tonal,
+    Outlined,
+    Text,
 }
 
 fn default_window() -> f64 {
@@ -1398,5 +1625,53 @@ mod tests {
         ));
         let s3: ShapeSpec = serde_json::from_str(r#"{"polygon":{"points":[[0,0],[1,0],[1,1]],"radius":4}}"#).unwrap();
         assert!(matches!(s3, ShapeSpec::Polygon { radius: Some(4.0), .. }));
+    }
+
+    #[test]
+    fn a_preset_fills_unset_fields_and_a_panel_preset_replaces_the_theme() {
+        let style = |j: &str| serde_json::from_str::<PanelStyle>(j).unwrap();
+        // The theme names a preset: explicit fields win, on the panel first.
+        let theme = style(r##"{"preset": "material", "seed": "#D95319", "mode": "light", "padding": 20}"##);
+        let st = style(r#"{"radius": 4}"#).layered(&theme);
+        assert_eq!((st.radius, st.padding, st.gap), (Some(4.0), Some(20.0), Some(8.0)));
+        assert_eq!((st.preset, st.mode), (Some(Preset::Material), Some(Mode::Light)));
+        // The panel names its own: nothing of the theme's look stays but seed and mode.
+        let glass = style(r##"{"glass": {}, "glow": 6, "seed": "#D95319", "mode": "light"}"##);
+        let st = style(r#"{"preset": "material"}"#).layered(&glass);
+        assert_eq!((st.glass, st.glow), (None, None));
+        assert_eq!((st.seed.as_deref(), st.mode), (Some("#D95319"), Some(Mode::Light)));
+        // Without a preset, layering is `over`.
+        let plain = style(r#"{"gap": 3}"#);
+        assert_eq!(plain.layered(&glass), plain.over(&glass));
+        // The dither preset brings tones; `{}` adds dither to any other look.
+        let st = style(r#"{"preset": "dither"}"#).layered(&PanelStyle::default());
+        assert!(st.dither.unwrap().tones.is_some());
+        let st = style(r#"{"dither": {}}"#).layered(&theme);
+        assert_eq!(
+            (st.preset, st.dither),
+            (Some(Preset::Material), Some(DitherSpec::default()))
+        );
+        assert!(serde_json::from_str::<PanelStyle>(r#"{"dither": {"sell": 2}}"#).is_err());
+    }
+
+    #[test]
+    fn a_choice_presses_like_buttons_that_set_its_signal() {
+        let p: PanelSpec = serde_json::from_str(
+            r#"{"id": "p", "body": {"column": [
+                {"choice": "local/mode", "options": [[0, "Auto"], [2, "Hold"]]},
+                {"button": "Reset", "variant": "outlined", "do": [{"set": {"signal": "local/mode", "value": 0}}]}
+            ]}}"#,
+        )
+        .unwrap();
+        let set = |value: f64| {
+            vec![Action::Set {
+                signal: "local/mode".into(),
+                value,
+            }]
+        };
+        assert_eq!(p.pressed(&[0, 0, 1]), Some(("Hold".into(), set(2.0))));
+        assert_eq!(p.pressed(&[0, 1]), Some(("Reset".into(), set(0.0))));
+        assert_eq!(p.pressed(&[0, 0, 2]), None);
+        assert_eq!(p.pressed(&[0, 0]), None);
     }
 }

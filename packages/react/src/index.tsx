@@ -21,6 +21,8 @@ export interface DigitalTwinProps {
   wasm?: string;
   hdr?: string;
   exposure?: number;
+  /** `auto` (default) uses WebGPU, or WebGL2 where the browser has no WebGPU. */
+  backend?: "auto" | "webgpu" | "webgl";
   /** Loaded when it changes (compared by reference). */
   document?: TwinDocument;
   /** Written when it changes (compared by reference), stamped with the time of the write. */
@@ -74,6 +76,7 @@ export const DigitalTwin = forwardRef<DigitalTwinElement, DigitalTwinProps>(
       wasm: props.wasm,
       hdr: props.hdr,
       exposure: props.exposure,
+      backend: props.backend,
       class: props.className,
       style: props.style,
     });

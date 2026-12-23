@@ -17,6 +17,11 @@ use dt_renderer::{Camera, GpuInstance, InstanceStyle, Pick, RenderScene, Rendere
 use glam::{Affine3A, Vec3};
 use std::collections::HashMap;
 
+/// Entries of parts that force gives another mesh (record D39).
+fn yields(document: &Document) -> &[dt_data::YieldSpec] {
+    document.physics.as_ref().map_or(&[], |p| &p.yields)
+}
+
 /// A panel on screen: the document's panel `spec`, about part `subject`, at `anchor`.
 #[derive(Clone, Debug)]
 pub struct Open {
@@ -109,9 +114,13 @@ impl World {
             }
         };
         self.states.mark_all();
-        // Preserve integrated motion state across HUD-only document reloads.
-        if document.motions != self.document.motions || document.physics != self.document.physics {
+        // Integrated motions keep their state unless the reload changes a motion: the panels or
+        // the physics settings alone do not.
+        if document.all_motions() != self.document.all_motions() {
             self.load_motions(&document);
+        }
+        if yields(&document) != yields(&self.document) {
+            self.load_shapes(&document);
         }
         self.open = document
             .panels
@@ -145,41 +154,37 @@ impl World {
         self.document = document;
     }
 
-    fn load_motions(&mut self, document: &Document) {
-        // Entries select by the meshes of the scene.
-        for (i, mesh) in std::mem::take(&mut self.scene_mesh) {
-            self.tails[i][0] = mesh;
-            self.stale.push(i);
-        }
+    /// Runs `f` on the parts, the mesh names and the catalog. Document entries select parts by the
+    /// meshes of the scene, also those that force gave another one.
+    fn resolve<T>(&mut self, f: impl FnOnce(&[MotionPart], &[String], &mut Catalog) -> T) -> T {
+        let scene_mesh = |i: usize| self.scene_mesh.get(&i).copied().unwrap_or(self.tails[i][0]);
         let parts: Vec<MotionPart> = (0..self.part_ids.len())
             .map(|i| MotionPart {
                 part_id: self.part_ids[i],
                 family: &self.families[i],
                 mesh: self
                     .mesh_names
-                    .get(self.tails[i][0] as usize)
+                    .get(scene_mesh(i) as usize)
                     .map_or(&self.families[i], |m| m),
                 n: self.ordinals[i],
                 parent: self.parents[i],
                 groups: self.groups.of(i),
             })
             .collect();
-        for &i in self.motions.affected() {
-            self.poses[i] = self.rest[i];
+        f(&parts, &self.mesh_names, &mut self.catalog)
+    }
+
+    /// Gives parts their own mesh back and follows the document's `yields` from here on.
+    fn load_shapes(&mut self, document: &Document) {
+        for (i, mesh) in std::mem::take(&mut self.scene_mesh) {
+            self.tails[i][0] = mesh;
             self.stale.push(i);
         }
-        // With the poses of the runtime's dynamic bodies (record D35).
-        let specs = document.all_motions();
-        self.motions = match Motions::resolve(&specs, &parts, &mut self.catalog) {
-            Ok(m) => m,
-            Err(e) => {
-                log::error!("motions rejected: {e}");
-                Motions::default()
-            }
-        };
-        let yields = document.physics.as_ref().map_or(&[][..], |p| &p.yields);
-        let mesh = |name: &str| self.mesh_names.iter().position(|m| m == name);
-        self.shapes = match Shapes::resolve(yields, &parts, mesh, &mut self.catalog) {
+        let shapes = self.resolve(|parts, names, catalog| {
+            let mesh = |name: &str| names.iter().position(|m| m == name);
+            Shapes::resolve(yields(document), parts, mesh, catalog)
+        });
+        self.shapes = match shapes {
             Ok(s) => {
                 s.problems().iter().for_each(|p| log::warn!("{p}"));
                 s
@@ -187,6 +192,22 @@ impl World {
             Err(e) => {
                 log::error!("yields rejected: {e}");
                 Shapes::default()
+            }
+        };
+    }
+
+    fn load_motions(&mut self, document: &Document) {
+        for &i in self.motions.affected() {
+            self.poses[i] = self.rest[i];
+            self.stale.push(i);
+        }
+        // With the poses of the runtime's dynamic bodies (record D35).
+        let specs = document.all_motions();
+        self.motions = match self.resolve(|parts, _, catalog| Motions::resolve(&specs, parts, catalog)) {
+            Ok(m) => m,
+            Err(e) => {
+                log::error!("motions rejected: {e}");
+                Motions::default()
             }
         };
         self.motion_time = None;
@@ -311,10 +332,9 @@ impl World {
         let Some(spec) = self.document.panels.iter().find(|p| p.id == panel) else {
             return;
         };
-        let Some(Node::Button { actions, .. }) = spec.node_at(&path) else {
+        let Some((_, actions)) = spec.pressed(&path) else {
             return;
         };
-        let actions = actions.clone();
         let subject = self.event_part(e);
         for a in &actions {
             self.run(a, subject, None);
@@ -715,7 +735,7 @@ impl Twin {
     /// Moves parts to their motion poses at `time` seconds and gives yielding ones their mesh:
     /// updates poses and centers and rewrites the changed instances. Runs after `update`, so it
     /// sees this frame's signals.
-    pub fn animate(&mut self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, time: f64) {
+    pub fn animate(&mut self, renderer: &mut Renderer, queue: &wgpu::Queue, time: f64) {
         let w = &mut self.world;
         w.reshape();
         if w.motions.is_empty() && w.stale.is_empty() {
@@ -742,7 +762,7 @@ impl Twin {
                 k += 1;
             }
             let run: Vec<GpuInstance> = (first..=last).map(|i| gpu_instance(&w.poses[i], w.tails[i])).collect();
-            renderer.set_instances(device, queue, first, &run);
+            renderer.set_instances(queue, first, &run);
         }
     }
 
@@ -821,7 +841,7 @@ impl Twin {
             let nodes: Vec<Node> = spec.nodes().cloned().collect();
             let body = ctx.nodes(&nodes, &[], s.as_ref());
             let content = dt_ui::Content {
-                look: present::look(&spec.style.over(&w.document.theme), spec.place == Place::World),
+                look: present::look(&spec.style.layered(&w.document.theme), spec.place == Place::World),
                 title: expand_title(&spec.title, s.as_ref()),
                 body,
                 surface: spec.surface.as_ref().map(present::surface),
@@ -884,6 +904,34 @@ impl Twin {
         }
     }
 
+    /// Sends `dt.scan.click` and writes the clicked point to `scan/<id>/pick/{x,y,z}` (its
+    /// coordinates in the source file) and `scan/<id>/pick/point`, for panels to show.
+    pub fn on_scan_click(&mut self, data: serde_json::Value) {
+        self.write_pick("scan", "point", &data);
+        self.bus.emit("dt.scan.click", data);
+    }
+
+    /// The same for splats: `dt.splat.click`, `splat/<id>/pick/{x,y,z}` and `splat/<id>/pick/splat`.
+    pub fn on_splat_click(&mut self, data: serde_json::Value) {
+        self.write_pick("splat", "splat", &data);
+        self.bus.emit("dt.splat.click", data);
+    }
+
+    /// `index` names the field of `data` that holds the point's place in the file.
+    fn write_pick(&mut self, kind: &str, index: &str, data: &serde_json::Value) {
+        let id = if kind == "scan" { &data["scan"] } else { &data["splats"] };
+        let (Some(id), Some(p)) = (id.as_str(), data["source_position"].as_array()) else {
+            return;
+        };
+        let mut signals: Vec<(String, f64)> = ["x", "y", "z"]
+            .iter()
+            .zip(p)
+            .filter_map(|(axis, v)| Some((format!("{kind}/{id}/pick/{axis}"), v.as_f64()?)))
+            .collect();
+        signals.extend(data[index].as_f64().map(|v| (format!("{kind}/{id}/pick/{index}"), v)));
+        self.write(signals.iter().map(|(k, v)| (k.as_str(), *v)), crate::sim::unix_now_ns());
+    }
+
     /// A click on a panel button at node `path` of panel `key`.
     pub fn press(&mut self, key: &str, path: &[usize]) {
         let w = &self.world;
@@ -897,10 +945,8 @@ impl Twin {
             .panels
             .iter()
             .find(|p| p.id == key)
-            .and_then(|p| match p.node_at(path) {
-                Some(Node::Button { button, .. }) => Some(button.clone()),
-                _ => None,
-            });
+            .and_then(|p| p.pressed(path))
+            .map(|(label, _)| label);
         self.bus.emit(
             "dt.ui.button",
             serde_json::json!({
@@ -1020,6 +1066,14 @@ mod tests {
         // The new document picks by the scene's mesh, then finds the part at stage 1 as before.
         twin.load_document(doc(200));
         assert_eq!((twin.world.mesh(0), stage(&mut twin, 1.0).0), (0, 1));
+        // A reload that leaves the yields as they are keeps its mesh.
+        let mut moved = doc(200);
+        moved.motions = serde_json::from_value(serde_json::json!([{
+            "id": "m", "select": { "mesh": "roller_0" }, "motion": [{ "rotate": "y", "angle": 1.0 }]
+        }]))
+        .unwrap();
+        twin.load_document(moved);
+        assert_eq!((twin.world.mesh(0), twin.world.motions.affected()), (1, &[0][..]));
         assert_eq!(stage(&mut twin, 0.0).0, 0);
         assert!(twin.world.scene_mesh.is_empty());
     }
@@ -1057,6 +1111,31 @@ mod tests {
 
         let doc_c: Document = serde_json::from_str(r#"{ "motions": [] }"#).unwrap();
         twin.load_document(doc_c);
+        assert_eq!(twin.world.motion_time, None);
+    }
+
+    #[test]
+    fn a_physics_reload_resets_motions_only_when_it_changes_which_bodies_are_dynamic() {
+        let mut twin = test_twin();
+        let doc = |gravity: f32, kind: &str| -> Document {
+            serde_json::from_value(serde_json::json!({
+                "motions": [{
+                    "id": "rollers",
+                    "select": { "family": "roller" },
+                    "motion": [{ "rotate": "y", "angle": { "signal": "belt/speed", "integrate": true } }]
+                }],
+                "physics": {
+                    "gravity": [0.0, 0.0, gravity],
+                    "bodies": [{ "id": "crates", "select": { "family": "crate" }, "kind": kind }]
+                }
+            }))
+            .unwrap()
+        };
+        twin.load_document(doc(-9.81, "dynamic"));
+        twin.world.motion_time = Some(12.5);
+        twin.load_document(doc(-1.62, "dynamic"));
+        assert_eq!(twin.world.motion_time, Some(12.5));
+        twin.load_document(doc(-1.62, "static"));
         assert_eq!(twin.world.motion_time, None);
     }
 }

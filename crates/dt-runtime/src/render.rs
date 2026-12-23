@@ -182,7 +182,7 @@ impl Render {
         self.twin.receive_batch(c.samples);
         self.twin.update();
         let time = self.clock.elapsed().as_secs_f64();
-        self.twin.animate(&mut self.renderer, &self.device, &self.queue, time);
+        self.twin.animate(&mut self.renderer, &self.queue, time);
     }
 
     fn shoot(&mut self, shot: &Shot) -> Result<Image, ShotError> {

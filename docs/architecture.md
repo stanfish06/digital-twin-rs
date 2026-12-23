@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh.md)
 
 The framework renders 3D digital twins. A scene holds CAD-derived meshes, point clouds and Gaussian splats, with screen-space and world-space UI (labels, panels, dashboards) drawn over it. Declarative bindings map live signals from external systems to scene and UI properties. UI events go back out to those systems. A simulation module computes wind, water and rigid-body motion.
 
-Records D1 to D34 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, embedding, model walks and snapshots. The converter and CAD/point/splat loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
+Records D1 to D38 and D45 in `design.md` give the reason for each choice. `research/` holds the sources. This document describes the target architecture as well as the current implementation. The working scene path uses the deterministic factory generator and a prepared mesh scene, with live signals, panel documents, part motion, GPU particle simulation, laser scans, trained splats, embedding, model walks and snapshots. The converter, CAD loading, protocol adapters, general field solvers and the illustrative Rust builder are planned. Claim fences describe implemented interfaces and design constraints; they check logical consistency and resolve literal code pointers. Behavioral verification uses the checks in `testing.md`.
 
 ## Scope
 
@@ -18,7 +18,7 @@ Records D1 to D34 in `design.md` give the reason for each choice. `research/` ho
 
 **Decided.**
 
-- Targets are native desktop (Vulkan, Metal, DX12) and browser (wasm32 + WebGPU).
+- Targets are native desktop (Vulkan, Metal, DX12) and browser (wasm32 + WebGPU, with WebGL2 as the fallback).
 - The framework ships as library crates plus a runtime binary driven by a scene file.
 - First CAD sources are STEP and IGES, IFC, and tessellated formats (glTF, USD, FBX, OBJ).
 - The first twin is a factory or production line: thousands to about 1M parts, live PLC and sensor signals, local coordinates.
@@ -33,7 +33,7 @@ Records D1 to D34 in `design.md` give the reason for each choice. `research/` ho
 - 10k to 1M signals at 1 Hz to 1 kHz.
 - "Simple physics" means signal-driven fields for visualization and what-if exploration, not certified analysis.
 
-**Out of the first version.** WebGL2, geospatial reference systems and terrain, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
+**Out of the first version.** Geospatial reference systems and terrain, a scene editor, CAD import inside the browser, 3D free-surface liquids, XR, server-side pixel streaming.
 
 ## Processes
 
@@ -55,7 +55,7 @@ The target processes share one set of library crates. Today `dt-viewer` owns the
 |---|---|---|
 | `dt-convert` | native CLI | Converts source assets into packs and COPC files. It is the only process that links a CAD kernel. |
 | `dt-runtime` | native | Serves a document, signals and events, with an optional factory part model, rigid-body contacts and offscreen rendering. With `--study` it compares variants of the document's line and ends (D42). Protocol adapters are planned. |
-| `dt-web` | wasm32 + WebGPU | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
+| `dt-web` | wasm32 + WebGPU or WebGL2 | Renders in a browser canvas inside a web application, as a client of a `dt-runtime` server or fed by the application (Web embedding). |
 
 ```mermaid
 flowchart LR
@@ -78,21 +78,21 @@ flowchart LR
 
 ## Workspace
 
-One Cargo workspace holds every Rust crate. The table and dependency diagram below describe the intended split; `dt-core`, `dt-io`, `dt-adapters` and `dt-app` are planned.
+One Cargo workspace holds every Rust crate. The table and dependency diagram below describe the intended split; `dt-core`, `dt-adapters` and `dt-app` are planned, and `dt-io` holds the point cloud readers so far.
 
 | Crate | Responsibility | Builds for wasm32 |
 |---|---|---|
 | `dt-core` | Scene model, identifiers, f64 transforms, scene-file types, capability tiers | yes |
 | `dt-renderer` | wgpu renderer for meshes, points, splats, fields and labels; picking and outlines | yes |
 | `dt-ui` | Retained UI tree, layout, text shaping, glyph atlas, widgets, charts, 2D painter | yes |
-| `dt-io` | Pack reader and builder, glTF loader, COPC streaming, splat and field readers, file and HTTP-range fetch | reader yes, builder native |
+| `dt-io` | Point cloud readers, disk fit and packed scans (D45), splat readers (D9). Planned: pack reader and builder, glTF loader, COPC streaming, field readers, file and HTTP-range fetch | reader yes, builder native |
 | `dt-data` | Signal catalog and store, derived signals, bindings, event bus | yes |
 | `dt-sim` | Fields, solver scheduler, compute solvers, rigid bodies | yes |
 | `dt-api` | Wire types, API client, API server behind the `server` feature | client yes, server no |
 | `dt-adapters` | MQTT and Sparkplug B, OPC UA, Modbus | no |
 | `dt-app` | App builder, frame loop, window and input integration | yes |
 
-In the current workspace, `dt-scenegen` generates factory scenes and carries their instance and group metadata. `dt-viewer` integrates `dt-data`, `dt-renderer`, `dt-ui`, `dt-sim` and the API client in the shared `Stage` used in native and browser views. `dt-runtime` also uses its scene preparation and renderer for snapshots.
+In the current workspace, `dt-scenegen` generates factory scenes and carries their instance and group metadata. `dt-viewer` integrates `dt-data`, `dt-io`, `dt-renderer`, `dt-ui`, `dt-sim` and the API client in the shared `Stage` used in native and browser views. `dt-runtime` also uses its scene preparation and renderer for snapshots.
 
 ```mermaid
 flowchart BT
@@ -196,6 +196,9 @@ section "Renderer"
   depends D20
   depends D21
   depends D22
+  depends D38
+  conclude cull_processor(webgl2, cpu)
+  conclude scene_table(webgl2, data_texture)
   conclude device_limits(webgpu_default)
   conclude mesh_draw_scheme(cluster_vertex_pulling)
   conclude wgpu_major(30)
@@ -208,7 +211,7 @@ section "Renderer"
 
 `dt-renderer` is a GPU-driven renderer on wgpu. Scene data lives in GPU storage buffers and compute passes decide what to draw.
 
-**Capability tiers.** `Core` uses only WebGPU core features and default limits and runs on every target. `Native` turns on a fast path when the adapter reports the feature it needs (indirect count, 64-bit atomics, mesh shaders). Both tiers share one code path, and a fast path replaces a single pass.
+**Capability tiers.** `Core` uses only WebGPU core features and default limits and runs on every target that has them. `WebGl2` is the browser fallback without storage buffers and compute (D38): scene tables are integer textures, the CPU culls, and UI panels are not drawn yet. `Native` is planned and turns on a fast path when the adapter reports the feature it needs (indirect count, 64-bit atomics, mesh shaders). All tiers share the raster and shading shaders, and a fast path replaces a single pass.
 
 **GPU scene.** Storage buffers hold instances (transform, mesh, material, per-instance state), clusters (bounds, offsets, LOD error), quantized vertices, indices and materials. The pack builder cuts each mesh into clusters of at most 128 triangles and builds a chain of simplified LODs.
 
@@ -222,14 +225,14 @@ flowchart LR
   VIS --> HIZ["Hi-Z pyramid for the next cull"]
   CULL --> SHD["Shadow cascades: cull and depth per cascade"]
   SHD --> SHADE
-  VIS --> PTS["Point clouds write ID and depth"]
-  PTS --> SHADE["Shade opaque, edge lines, ambient occlusion"]
-  SHADE --> PAN["World-space panels"]
+  VIS --> SHADE["Shade opaque, edge lines, ambient occlusion"]
+  SHADE --> PTS["Scans: ID and depth, then color"]
+  PTS --> SPL["Splats: projected, sorted, blended, composited"]
+  SPL --> PAN["World-space panels"]
   PAN --> FLD["Fields: water surface, particles, slices, volumes"]
   FLD --> OIT["Ghosted parts and section caps"]
   OIT --> TONE["Tone map"]
-  TONE --> SPL["Splats: sorted, blended, composited"]
-  SPL --> OVL["Selection outlines and labels"]
+  TONE --> OVL["Selection outlines and labels"]
   OVL --> SUI["Screen UI"]
 ```
 
@@ -295,9 +298,12 @@ GPU memory is a set of fixed pools with least-recently-used eviction. Uploads st
 
 ## Point clouds and splats
 
-- **Points.** The runtime streams COPC: octree nodes are fetched by byte range, decoded on worker threads, and selected each frame by projected point spacing until a point budget is spent. Nodes draw as instanced quads that write ID and depth, followed by eye-dome lighting. A compute rasterizer is a `Native` fast path.
-- **Splats.** Readers accept PLY, SPZ and glTF `KHR_gaussian_splatting` and repack into one chunked GPU layout. A compute pass projects, culls and clips splats, a GPU radix sort orders them, and instanced quads blend back to front with depth test against opaque depth and no depth write. Splat color is display-referred, so splats blend in their own target and composite after tone mapping. Ordering between splats and ghosted parts is approximate.
-- **Picking.** Points resolve to a point index and the f64 source coordinate. Splats use a separate pass, run on demand, that writes splat ID and depth above an alpha threshold.
+- **Points (D45).** `dt-io` reads LAS, LAZ, E57 and PLY and fits each point with an oriented Gaussian disk. `scan-convert` writes the result as a packed `.dtscan` file, the only form the browser loads; the native viewer also converts when it loads. `Renderer::set_scans` takes the disks and their placements. Each frame the CPU culls chunks and picks how many disks of each to draw; one pass writes depth and disk id, one adds weighted colors near that depth, and one writes their mean into HDR.
+- **Scans in the viewer.** `ScanManager` follows the document's `scans`: it loads the files in the background, writes `scan/<id>/loaded` and `scan/<id>/points`, and gives `SimManager` the grid cells that scans fill.
+- **Streaming (D8, planned).** The runtime streams COPC: octree nodes are fetched by byte range, decoded on worker threads, and selected each frame by projected point spacing until a point budget is spent. A compute rasterizer is a `Native` fast path.
+- **Splats (D9).** `dt-io` reads PLY, SPZ and glTF `KHR_gaussian_splatting` into one chunked GPU layout, natively and in the browser. `Renderer::set_splats` takes the buffers and their placements. Each frame the CPU culls chunks, a compute pass projects their splats, a GPU radix sort orders them over all placements, and indexed quads blend back to front, hidden by the depth of parts and scans. The result is composited into HDR, and where splats cover most of a pixel their mean depth is written.
+- **Splats in the viewer.** `SplatManager` follows the document's `splats` as `ScanManager` does its scans, and writes `splat/<id>/loaded` and `splat/<id>/count`. `Assets` holds both.
+- **Picking.** Points resolve to the point's index in the source file and its f64 source coordinate. Where splats cover most of the pixel, a pass that runs only for picks lists the splats over it and names the one that adds the most light.
 
 ## UI
 
@@ -310,6 +316,7 @@ section "UI"
   depends D28
   depends D29
   depends D32
+  depends D36
   conclude panel_content(widget_tree)
   conclude ui_backend(paint, vello)
   conclude world_panel_occlusion(fade)
@@ -317,6 +324,7 @@ section "UI"
   conclude panel_animation(springs_and_fade)
   conclude glass_composition(renderer_overlay)
   conclude curved_panel_hit(inverse_projection)
+  conclude panel_look(preset)
 ```
 
 `dt-ui` keeps a retained tree of UI nodes. The scene file and the Rust builder both produce that tree.
@@ -336,7 +344,7 @@ flowchart TD
 ```
 
 - **Layout and paint.** A bound value that keeps a node the same size triggers a repaint of that node and no layout. The painter draws rectangles, paths, glyph runs and images through vello into any texture view, so one tree targets the screen or a world-space panel. A panel texture is redrawn only when its subtree is dirty.
-- **Built so far.** A panel's `body` is a tree of rows, columns, grids, stacks, parabolic arcs and widgets (readout, gauge, tape, bar, chart, flat or parabolic timeline, vector, status, field, button, text, divider), declared in the document's `panels` with a `theme`, per-panel `style` (including `shape`: rect, pill, chamfer, parabolic arch, polygon or SVG path) and optional 3D curved/perspective `surface` (`bend`, `curve_y`, `pitch`, `yaw`, or `world_size`), resolved from the signal store and history by `dt_data::Resolver` (D25, D26, D32). `dt-ui` lays the tree out with taffy, shapes text with parley (Geist, Geist Mono), paints each changed panel with vello into its own texture (plus a cached `R16Float` silhouette SDF for non-rect blurred/glass shapes), and places world panels next to an anchor point (or as 3D world surfaces) and HUD panels at one of nine docks (D24, D32). Springs, fade-in, glow, backdrop blur and gradients come from the style (D28); `style.glass` makes the background liquid glass (D29). The renderer draws panels in `encode_overlays`. The document's `scene` adds paths, trails and markers drawn by the renderer (D27).
+- **Built so far.** A panel's `body` is a tree of rows, columns, grids, stacks, parabolic arcs and widgets (readout, gauge, tape, bar, chart, flat or parabolic timeline, vector, status, field, button, choice, text, divider), declared in the document's `panels` with a `theme`, per-panel `style` (including `shape`: rect, pill, chamfer, parabolic arch, polygon or SVG path) and optional 3D curved/perspective `surface` (`bend`, `curve_y`, `pitch`, `yaw`, or `world_size`), resolved from the signal store and history by `dt_data::Resolver` (D25, D26, D32). `dt-ui` lays the tree out with taffy, shapes text with parley (Geist, Geist Mono), paints each changed panel with vello into its own texture (plus a cached `R16Float` silhouette SDF for non-rect blurred/glass shapes), and places world panels next to an anchor point (or as 3D world surfaces) and HUD panels at one of nine docks (D24, D32). Springs, fade-in, glow, backdrop blur and gradients come from the style (D28); `style.glass` makes the background liquid glass (D29). `style.preset` names a look (`material`, `dither`, `gradient`, `device`) that supplies defaults, `dither` and `ramp` can be set on their own, and `documents/styles.json` compares the looks (D36). The renderer draws panels in `encode_overlays`. The document's `scene` adds paths, trails and markers drawn by the renderer (D27).
 - **Widgets.** Container (flex, grid), scroll, text, value readout, gauge, bar, time-series chart, table, image, button, toggle, slider, select. Charts reduce history to one min and max per pixel column.
 - **Labels.** Labels are a renderer pass: instanced glyph quads from a coverage atlas at device pixel size, anchored to nodes, depth-tested or always on top. A screen-space grid drops overlapping labels by priority.
 - **Input.** Hit order is screen UI, then world-space panels (pointer mapped to panel coordinates), then the scene pick. A click on a panel button emits `dt.ui.button`.
@@ -449,6 +457,8 @@ flowchart LR
 | Event | Data |
 | --- | --- |
 | `dt.part.click` | `part_id` (null on empty space), `instance`, `position`, `pixel` |
+| `dt.scan.click` | `scan`, `source`, `point` (index in the source file), `source_position`, `position`, `normal`, and `rgb`, `intensity`, `class` where the scan has them |
+| `dt.splat.click` | `splats`, `source`, `splat` (index in the source file), `source_position`, `position` (its center), `hit` (the clicked place), `opacity`, `rgb` |
 | `dt.part.hover` | `part_id`; sent when the hovered part changes |
 | `dt.camera.move` | `eye`, `target`; at most 10 per second |
 | `dt.ui.button` | `panel`, `node` (index path in the panel body), `label`, `part_id`, `instance` |
@@ -672,6 +682,8 @@ Signals: `physics/{part_id}/contacts`, `physics/{part_id}/force` (sum of its con
 section "Web embedding"
   depends D2
   depends D30
+  depends D38
+  conclude browser_fallback(webgl2)
   conclude common_frame_path(browser)
   conclude frame_driver(browser, stage)
   conclude browser_input(page_or_runtime)
@@ -689,12 +701,12 @@ Web applications embed the twin with the `<digital-twin>` element (`packages/web
 
 | Direction | Element API |
 |---|---|
-| Scene and look | attributes `scene` (scene file URL), `view`, `hdr`, `exposure`, `wasm` (module URL override) |
+| Scene and look | attributes `scene` (scene file URL), `view`, `hdr`, `exposure`, `wasm` (module URL override), `backend` (`auto`, `webgpu`, `webgl`) |
 | Data in, from the app | `load(document)`, `write({path: value}, time?)` |
 | Data in, from a runtime | attribute `runtime` (stream URL); the runtime sends the document and signals |
 | Commands | `select(partId)`, `focusPart(partId)`, `goTo(view)`, `emit(type, data)` |
 | Events out | `twin-event` DOM events and `on(pattern, handler)` (`*`, `dt.part.*`, or one type): part clicks (with family and `n`) and hovers, panel buttons, keys, camera moves, app events |
-| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `connected()` |
+| Queries | `panels()`, `partId(family, n)`, `parts()`, `camera()`, `views()`, `connected()`, `activeBackend()` |
 
 Calls made before the viewer is ready run in order once it is. With a runtime the twin also sends its events to the runtime. The element renders a frame only when input, data, animation or a pending pick needs one.
 
@@ -702,7 +714,7 @@ Calls made before the viewer is ready run in order once it is. With a runtime th
 
 | | Native | Browser |
 |---|---|---|
-| GPU API | Vulkan, Metal, DX12 through wgpu | WebGPU, no WebGL2 fallback |
+| GPU API | Vulkan, Metal, DX12 through wgpu | WebGPU, or WebGL2 where it is missing (D38) |
 | Threads | Window thread, async I/O runtime, worker pool for decode | One wasm32 thread plus Web Workers for decode |
 | Memory | Host RAM | 4 GiB wasm32 limit, pools sized below it |
 | Asset access | Files and HTTP | HTTP range requests |

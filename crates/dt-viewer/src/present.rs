@@ -2,11 +2,11 @@
 //! reading the signal store, the history and the bindings.
 
 use dt_data::{
-    Align, ArchEdge, Bindings, BoxSpec, Catalog, Coord, Dock, GlassKind, History, Justify, LineSpec, Node,
-    NumberFormat, Paint, PanelStyle, Resolver, SceneSpec, Selector, SeriesSpec, ShapeSpec, Store, Subject, SurfaceSpec,
-    TextSize, VectorSpec, expand, format_value, map_color, parse_color,
+    Align, ArchEdge, Bindings, BoxSpec, ButtonVariant, Catalog, Coord, DitherSpec, Dock, Finish, GlassKind, History,
+    Justify, LineSpec, Mode, Node, NumberFormat, Paint, PanelStyle, Preset, Resolver, SceneSpec, Selector, SeriesSpec,
+    ShapeSpec, Store, Subject, SurfaceSpec, TextSize, VectorSpec, expand, format_value, map_color, parse_color,
 };
-use dt_ui::{Background, Boxed, Format, Kind, Look, Shape, Surface, Value, VectorLayer};
+use dt_ui::{Background, Boxed, Dither, Format, Kind, Look, Material, Shape, Surface, Tones, Value, VectorLayer};
 use glam::Vec3;
 
 /// What resolution reads, borrowed from the twin's world.
@@ -22,9 +22,28 @@ fn rgba(s: &Option<String>) -> Option<[u8; 4]> {
     s.as_deref().and_then(parse_color)
 }
 
-/// A panel style (already layered over the theme) as a \`dt_ui::Look\`.
+/// Seed of a Material theme without a valid one.
+const DEFAULT_SEED: [u8; 4] = [0x4D, 0xBE, 0xEE, 255];
+
+/// The option of a choice with value `v`; a press writes an option's own value.
+fn selected(options: &[(f64, String)], v: f64) -> Option<usize> {
+    options.iter().position(|(k, _)| (v - k).abs() < 1e-6)
+}
+
+/// A panel style (already layered over the theme) as a `dt_ui::Look`.
 pub fn look(st: &PanelStyle, world: bool) -> Look {
-    let d = Look::default();
+    let mut d = Look::default();
+    let material = (st.preset == Some(Preset::Material)).then(|| {
+        let dark = st.mode.unwrap_or_default() == Mode::Dark;
+        Material::from_seed(rgba(&st.seed).unwrap_or(DEFAULT_SEED), dark)
+    });
+    // The scheme's colors take the place of the defaults, so explicit colors still win.
+    if let Some(m) = material {
+        d.background = Background::Solid(m.surface_container);
+        d.accent = m.primary;
+        d.text = m.on_surface;
+        d.label = m.on_surface_variant;
+    }
     Look {
         background: match &st.background {
             None => d.background,
@@ -68,6 +87,34 @@ pub fn look(st: &PanelStyle, world: bool) -> Look {
             }
         }),
         shape: st.shape.as_ref().map_or(Shape::Rect, shape),
+        dither: st.dither.as_ref().map(dither),
+        material,
+        device: st.device.map(|d| dt_ui::Device {
+            finish: match d.finish.unwrap_or(Finish::Brushed) {
+                Finish::Brushed => dt_ui::Finish::Brushed,
+                Finish::Painted => dt_ui::Finish::Painted,
+            },
+            screws: d.screws.unwrap_or(true),
+        }),
+        ramp: st.ramp.iter().flatten().filter_map(|c| parse_color(c)).collect(),
+    }
+}
+
+fn dither(s: &DitherSpec) -> Dither {
+    let [dark, light] = match &s.tones {
+        Some([a, b]) => [a, b].map(|c| parse_color(c)),
+        None => [None, None],
+    };
+    Dither {
+        cell: s.cell.unwrap_or(2.0).max(0.5),
+        fills: s.fills.unwrap_or(true),
+        background: s.background.unwrap_or(true),
+        scene: s.scene.unwrap_or(true).then(|| Tones {
+            dark: dark.unwrap_or([0, 0, 0, 255]),
+            light: light.unwrap_or([90, 90, 90, 255]),
+            levels: s.levels.unwrap_or(3).max(2),
+        }),
+        reveal: s.reveal.unwrap_or(true),
     }
 }
 
@@ -526,16 +573,39 @@ impl Ctx<'_> {
             Node::Button {
                 button,
                 active,
+                variant,
                 boxed: b,
                 ..
             } => push(
                 Kind::Button {
                     label: self.text(button, s),
                     active: *active,
+                    variant: variant.map(|v| match v {
+                        ButtonVariant::Filled => dt_ui::ButtonVariant::Filled,
+                        ButtonVariant::Tonal => dt_ui::ButtonVariant::Tonal,
+                        ButtonVariant::Outlined => dt_ui::ButtonVariant::Outlined,
+                        ButtonVariant::Text => dt_ui::ButtonVariant::Text,
+                    }),
                     path: path.to_vec(),
                 },
                 b,
             ),
+            Node::Choice {
+                choice,
+                options,
+                boxed: b,
+            } => {
+                // Unset counts as 0, as for `toggle`.
+                let v = self.value(choice, s).unwrap_or(0.0);
+                push(
+                    Kind::Choice {
+                        options: options.iter().map(|(_, label)| self.text(label, s)).collect(),
+                        selected: selected(options, v),
+                        path: path.to_vec(),
+                    },
+                    b,
+                )
+            }
             Node::Field { label, text, boxed: b } => push(
                 Kind::Field {
                     label: self.text(label, s),
@@ -750,5 +820,91 @@ impl Ctx<'_> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast of two opaque sRGB colors.
+    fn contrast(a: [u8; 4], b: [u8; 4]) -> f32 {
+        let l = |c: [u8; 4]| {
+            let v = [c[0], c[1], c[2]].map(|v| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+        };
+        let (a, b) = (l(a), l(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn a_choice_selects_the_option_whose_value_was_written() {
+        let options = [0.25, 0.5, 1.0].map(|v| (v, v.to_string()));
+        for (i, (v, _)) in options.iter().enumerate() {
+            assert_eq!(selected(&options, *v), Some(i));
+        }
+        assert_eq!(selected(&options, 0.0), None);
+    }
+
+    #[test]
+    fn preset_text_reads_on_every_color_its_panel_can_show() {
+        for (preset, mode) in [
+            (Preset::Material, Mode::Light),
+            (Preset::Material, Mode::Dark),
+            (Preset::Dither, Mode::Dark),
+            (Preset::Gradient, Mode::Dark),
+            (Preset::Device, Mode::Dark),
+        ] {
+            let st = PanelStyle {
+                preset: Some(preset),
+                mode: Some(mode),
+                ..Default::default()
+            };
+            let look = look(&st.layered(&PanelStyle::default()), false);
+            let mut under = match &look.background {
+                Background::None => vec![],
+                Background::Solid(c) => vec![*c],
+                Background::Gradient(cs) => cs.clone(),
+            };
+            // A plate is darkest and lightest under its sheen and grain.
+            if look.device.is_some() {
+                let plate = under.clone();
+                for finish in [dt_ui::Finish::Brushed, dt_ui::Finish::Painted] {
+                    under.extend(plate.iter().flat_map(|c| finish.shades(*c)));
+                }
+            }
+            // A translucent background is at worst the lightest tone of the scene.
+            if let Some(t) = look.dither.and_then(|d| d.scene) {
+                under.push(t.light);
+            }
+            for bg in under {
+                for ink in [look.text, look.label] {
+                    let k = contrast(ink, bg);
+                    assert!(k >= 4.5, "{preset:?} {mode:?}: {ink:?} on {bg:?} is {k:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_style_reaches_the_look() {
+        let st: PanelStyle = serde_json::from_str(
+            r##"{"preset": "material", "accent": "#FF0000", "ramp": ["#000000", "#FFFFFF"], "dither": {"scene": false}}"##,
+        )
+        .unwrap();
+        let look = look(&st.layered(&PanelStyle::default()), false);
+        let m = look.material.unwrap();
+        // Explicit colors win over the scheme's.
+        assert_eq!((look.accent, look.text), ([255, 0, 0, 255], m.on_surface));
+        assert_eq!(look.ramp, [[0, 0, 0, 255], [255; 4]]);
+        let d = look.dither.unwrap();
+        assert!(d.fills && d.background && d.reveal && d.scene.is_none());
     }
 }
