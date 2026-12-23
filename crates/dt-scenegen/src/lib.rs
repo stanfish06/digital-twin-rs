@@ -136,9 +136,10 @@ impl Surface {
         let kind = family(mesh_name);
         match kind {
             "bolt" | "nut" => Surface::ZincPlated,
-            "roller" | "handle" => Surface::Stainless,
+            "roller" | "handle" | "rod" => Surface::Stainless,
             "post" if color == color::STEEL => Surface::Aluminum,
             "motor" => Surface::CastPaint,
+            "ram" => Surface::Paint,
             "button" | "crate" => Surface::Plastic,
             "pallet" => Surface::Wood,
             "tray" | "pipe" if color == color::STEEL || color == color::STEEL_LIGHT => Surface::Galvanized,

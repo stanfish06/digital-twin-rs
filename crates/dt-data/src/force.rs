@@ -371,6 +371,7 @@ mod tests {
             mesh: family,
             n,
             parent: None,
+            groups: &[],
         };
         vec![
             p(10, "crate", 0),

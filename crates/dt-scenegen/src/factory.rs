@@ -2,7 +2,7 @@
 //! Each line has a conveyor, machines, robots, an overhead pipe rack, a cable tray, a safety
 //! fence and storage racks. Fasteners make up most of the part count, as in real CAD assemblies.
 
-use crate::geom::{MeshData, bend, block, cuboid, prism, tube};
+use crate::geom::{MeshData, bend, block, cuboid, prism, stack, tube};
 use crate::{Group, Instance, Properties, Scene, Surface, View, color, palette_hex, role};
 use glam::{Affine3A, Quat, Vec3};
 use serde_json::json;
@@ -25,6 +25,14 @@ pub struct FactoryParams {
     pub detail: f32,
     /// Dimension variants per part family. Each line draws one, so unique meshes grow with it.
     pub variety: u32,
+    /// Adds the handling cell to line 0: a small and a large crate on the conveyor ahead of its
+    /// first robot, an empty pallet beside that robot and a press over the conveyor after it. It
+    /// takes the place of parts at the end. The library gets the crates' crushed meshes.
+    pub cell: bool,
+    /// Adds a stock of this many small crates to line 0, a hood where they come onto its conveyor and
+    /// one where they leave it, the cell's press between them and a pallet beside its second and its
+    /// third robot. Parts as for `cell`.
+    pub stock: u32,
 }
 
 impl Default for FactoryParams {
@@ -34,6 +42,8 @@ impl Default for FactoryParams {
             seed: 1,
             detail: 1.0,
             variety: 8,
+            cell: false,
+            stock: 0,
         }
     }
 }
@@ -49,6 +59,8 @@ struct Builder {
     rng: fastrand::Rng,
     detail: f32,
     variety: u32,
+    cell: bool,
+    stock: u32,
     /// Parent of the instances `put` adds, set by `under`.
     parent: Option<u32>,
     /// Group of the instances and groups added, set by `group`.
@@ -105,6 +117,8 @@ impl Builder {
             rng: fastrand::Rng::with_seed(params.seed),
             detail: params.detail,
             variety: params.variety,
+            cell: params.cell,
+            stock: params.stock,
             parent: None,
             group: None,
             groups: Vec::new(),
@@ -471,6 +485,33 @@ impl Builder {
         })
     }
 
+    /// `crate_box` of `size_mm` pressed down to `h_mm`, with the same origin: its walls fold out
+    /// twice between the two bands.
+    fn crushed_crate(&mut self, size_mm: u32, h_mm: u32) -> u32 {
+        self.mesh(format!("crate_{size_mm}_p{h_mm}"), |_| {
+            let (s, h) = (size_mm as f32 / 1000.0, h_mm as f32 / 1000.0);
+            // The walls below and above the folds stand as before.
+            let end = 0.23 * s;
+            // Each fold keeps the length of its wall, so it goes out as far as the height it lost.
+            let (wall, fold) = ((s - 2.0 * end) / 2.0, (h - 2.0 * end) / 2.0);
+            let out = 0.5 * (wall * wall - fold * fold).sqrt();
+            let w = s * 0.5;
+            let mut m = stack(&[
+                (w, w, 0.0),
+                (w, w, end),
+                (w + out, w + out * 0.85, end + 0.5 * fold),
+                (w, w, end + fold),
+                (w + out * 0.85, w + out, end + 1.5 * fold),
+                (w, w, h - end),
+                (w, w, h),
+            ]);
+            for z in [0.2 * s, h - 0.2 * s] {
+                m.append(&cuboid(Vec3::new(s * 1.02, s * 1.02, s * 0.06)), at(Vec3::Z * z));
+            }
+            m
+        })
+    }
+
     fn pallet(&mut self) -> u32 {
         self.mesh("pallet".into(), |_| {
             let mut m = MeshData::default();
@@ -514,7 +555,7 @@ impl Builder {
     }
 
     fn conveyor_segment(&mut self, o: Affine3A, len: f32, v: u32) {
-        let width = 0.8 + 0.05 * v as f32;
+        let width = conveyor_width(v);
         let rail = self.channel((len * 1000.0) as u32, 160 + 10 * v);
         let leg = self.post(60, 760);
         let roller = self.roller(60 + 5 * (v % 3), (width * 1000.0) as u32 - 20);
@@ -847,6 +888,111 @@ impl Builder {
         }
     }
 
+    /// Hood over the conveyor of width variant `v`, open on one side along the line: parts come out of
+    /// the `infeed` and go into the `outfeed`. Its origin is on the rollers, in the middle.
+    fn hood(&mut self, o: Affine3A, v: u32, infeed: bool) {
+        let (len, height, t) = (1.2, 0.75, 0.03);
+        let width = conveyor_width(v) + 0.14;
+        let (name, back, c) = if infeed {
+            ("infeed", -1.0, color::GREEN)
+        } else {
+            ("outfeed", 1.0, color::ORANGE)
+        };
+        let mesh = self.mesh(format!("{name}_1200x{}", (width * 1000.0).round()), |_| {
+            // The side walls hang over the rails.
+            let mut m = MeshData::default();
+            for s in [-1.0, 1.0] {
+                let wall = block(Vec3::new(len, t, height + 0.1));
+                m.append(&wall, at(Vec3::new(0.0, s * (width - t) * 0.5, -0.1)));
+            }
+            m.append(&block(Vec3::new(len, width, t)), at(Vec3::Z * height));
+            let end = block(Vec3::new(t, width - 2.0 * t, height - 0.02));
+            m.append(&end, at(Vec3::new(back * (len - t) * 0.5, 0.0, 0.02)));
+            m
+        });
+        self.put(mesh, o * at(Vec3::Z * conveyor_top(v)), c);
+    }
+
+    /// `n` small crates on pallets, 24 to each, the highest first.
+    fn stock(&mut self, o: Affine3A, n: u32) {
+        let (crate_box, pallet) = (self.crate_box(400), self.pallet());
+        let mut left = n;
+        for k in 0..n.div_ceil(24) {
+            let po = o * at(Vec3::new(0.0, k as f32 * 1.1, 0.0));
+            self.put(pallet, po, color::CONCRETE);
+            let here = left.min(24);
+            left -= here;
+            for i in (0..here).rev() {
+                let (x, y, z) = (i % 3, i / 3 % 2, i / 6);
+                let p = Vec3::new(
+                    x as f32 * 0.41 - 0.41,
+                    y as f32 * 0.41 - 0.205,
+                    0.123 + z as f32 * 0.401,
+                );
+                self.put(crate_box, po * at(p), color::GREEN);
+            }
+        }
+    }
+
+    /// Crates on the conveyor and a pallet for the line's first robot, which stands at x = 9 m.
+    fn cell(&mut self, o: Affine3A, v: u32) {
+        let top = conveyor_top(v);
+        for (size, x, c) in [(400, 6.5, color::GREEN), (600, 4.5, color::ORANGE)] {
+            let mesh = self.crate_box(size);
+            self.put(mesh, o * at(Vec3::new(x, 0.0, top)), c);
+        }
+        let pallet = self.pallet();
+        self.put(pallet, o * at(Vec3::new(6.8, -2.2, 0.0)), color::CONCRETE);
+    }
+
+    /// Press over the conveyor, its ram raised. The ram's rods hang on the ram; the frame spans the
+    /// widest conveyor and stands clear of its legs.
+    fn press(&mut self, o: Affine3A) {
+        // Shapes the parts it presses take.
+        for (size, h) in [(400, 300), (400, 200), (600, 450), (600, 300)] {
+            self.crushed_crate(size, h);
+        }
+        let (x, y, clear, ram_z) = (0.45, 0.85, 2.3, 1.75);
+        let column = self.mesh("press_column_2300".into(), |_| {
+            block(Vec3::new(0.32, 0.32, 0.03)).with(&block(Vec3::new(0.16, 0.16, clear)), Affine3A::IDENTITY)
+        });
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let c = o * at(Vec3::new(sx * x, sy * y, 0.0));
+            let id = self.put(column, c, color::STEEL_DARK);
+            self.under(id, |b| {
+                let turned = c * at_rot(Vec3::Z * 0.03, Quat::from_rotation_z(PI / 4.0));
+                b.bolt_circle(turned, 4, 0.18, 20, 60)
+            });
+        }
+        // Beams under the rollers take the ram's force to the columns.
+        let beam = self.mesh("press_beam_1540".into(), |_| {
+            block(Vec3::new(0.12, 2.0 * y - 0.16, 0.12))
+        });
+        for sx in [-1.0, 1.0] {
+            self.put(beam, o * at(Vec3::new(sx * 0.32, 0.0, 0.62)), color::STEEL_DARK);
+        }
+        let head = self.mesh("press_head_1100x1900".into(), |b| {
+            block(Vec3::new(1.1, 1.9, 0.22))
+                .with(&prism(0.15, 0.68, b.seg(24), true, true), at(Vec3::Z * 0.2))
+                .with(&prism(0.19, 0.05, b.seg(24), true, true), at(Vec3::Z * 0.88))
+        });
+        self.put(head, o * at(Vec3::Z * clear), color::BLUE);
+        let ram = self.mesh("ram_700x700x100".into(), |_| {
+            // The upper plate is smaller, so the pressing one reads as a plate.
+            block(Vec3::new(0.7, 0.7, 0.06)).with(&block(Vec3::new(0.56, 0.56, 0.05)), at(Vec3::Z * 0.05))
+        });
+        let ram = self.put(ram, o * at(Vec3::Z * ram_z), color::STEEL_LIGHT);
+        // Long enough to stay in the head over the ram's whole way.
+        let piston = self.mesh("rod_1200x45".into(), |b| prism(0.045, 1.2, b.seg(16), true, true));
+        let guide = self.mesh("rod_1300x20".into(), |b| prism(0.02, 1.3, b.seg(12), true, true));
+        self.under(ram, |b| {
+            b.put(piston, o * at(Vec3::Z * (ram_z + 0.1)), color::STEEL_LIGHT);
+            for s in [-1.0, 1.0] {
+                b.put(guide, o * at(Vec3::new(0.0, s * 0.24, ram_z + 0.1)), color::STEEL_LIGHT);
+            }
+        });
+    }
+
     /// The `index`th production line with its origin at the conveyor start, X along the line.
     /// Each conveyor segment, machine and robot, and the line-long rack, tray, fence and storage,
     /// is a station: a group of the line that also joins the zone it stands in.
@@ -893,6 +1039,44 @@ impl Builder {
             let p = props(json!({"type": "storage rack", "bays": 3, "levels": 4}));
             let (k, n) = (format!("{key}/storage"), format!("{name} storage"));
             b.station(k, n, p, st, |b| b.storage(st));
+            if b.cell && index == 0 {
+                let p = props(json!({"type": "handling cell"}));
+                b.station(format!("{key}/cell"), format!("{name} handling cell"), p, o, |b| {
+                    b.cell(o, v)
+                });
+            }
+            if b.stock > 0 && index == 0 {
+                let n = b.stock;
+                let so = o * at(Vec3::new(-1.6, 0.0, 0.0));
+                let p = props(json!({"type": "crate stock", "crates": n}));
+                b.station(format!("{key}/stock"), format!("{name} stock"), p, so, |b| {
+                    b.stock(so, n)
+                });
+                // Beside the second and the third robot, where the cell's pallet is beside the first.
+                for r in 1..3 {
+                    let po = o * at(Vec3::new(6.8 + r as f32 * 13.0, -2.2, 0.0));
+                    let p = props(json!({"type": "bin", "robot": r}));
+                    let (k, n) = (format!("{key}/bin/{r}"), format!("{name} bin {r}"));
+                    b.station(k, n, p, po, |b| {
+                        let pallet = b.pallet();
+                        b.put(pallet, po, color::CONCRETE)
+                    });
+                }
+                for (part, x) in [("infeed", 1.0), ("outfeed", 42.0)] {
+                    let ho = o * at(Vec3::X * x);
+                    let p = props(json!({"type": part}));
+                    b.station(format!("{key}/{part}"), format!("{name} {part}"), p, ho, |b| {
+                        b.hood(ho, v, part == "infeed")
+                    });
+                }
+            }
+            if (b.cell || b.stock > 0) && index == 0 {
+                // Over the middle of a conveyor segment, so it can stop by itself, unless the crates of the
+                // cell need the press nearer.
+                let ro = o * at(Vec3::X * if b.cell { 12.0 } else { 13.5 });
+                let p = props(json!({"type": "press", "stroke_m": 0.7}));
+                b.station(format!("{key}/press"), format!("{name} press"), p, ro, |b| b.press(ro));
+            }
         });
     }
 
@@ -935,6 +1119,16 @@ impl Builder {
             }
         });
     }
+}
+
+/// Between the rails of a conveyor of width variant `v`, m.
+fn conveyor_width(v: u32) -> f32 {
+    0.8 + 0.05 * v as f32
+}
+
+/// Height of its rollers' tops, m: `conveyor_segment` puts their axes at 0.9 m.
+fn conveyor_top(v: u32) -> f32 {
+    0.9 + (60 + 5 * (v % 3)) as f32 / 2000.0
 }
 
 /// Drops group members cut off by the part count, then the groups with no part below them,
@@ -980,7 +1174,12 @@ pub(crate) fn prune(mut groups: Vec<Group>, parts: usize) -> Vec<Group> {
 pub fn factory(params: &FactoryParams) -> Scene {
     // Measure one line to size the hall grid.
     let per_line = {
-        let mut probe = Builder::new(params);
+        // Without the cell and the stock, which must not change the layout.
+        let mut probe = Builder::new(&FactoryParams {
+            cell: false,
+            stock: 0,
+            ..params.clone()
+        });
         probe.line(Affine3A::IDENTITY, 0);
         probe.instances.len().max(1)
     };
@@ -1165,6 +1364,124 @@ mod tests {
             );
         }
         assert!(s.meshes.iter().all(|m| m.triangle_count() > 0));
+    }
+
+    #[test]
+    fn the_cell_adds_crates_a_pallet_and_a_press_to_the_first_line() {
+        let plain = FactoryParams {
+            parts: 5_000,
+            ..Default::default()
+        };
+        let cell = factory(&FactoryParams {
+            cell: true,
+            ..plain.clone()
+        });
+        let plain = factory(&plain);
+        assert_eq!((plain.instances.len(), cell.instances.len()), (5_000, 5_000));
+        assert!(plain.groups.iter().all(|g| g.key != "line/0/cell"));
+        let g = cell.groups.iter().find(|g| g.key == "line/0/cell").unwrap();
+        let first = g.parts[0] as usize;
+        // Everything before the cell is as it was without it.
+        assert!(plain.names[..first] == cell.names[..first]);
+        let mesh = |&p: &u32| cell.meshes[cell.instances[p as usize].mesh as usize].name.as_str();
+        assert_eq!(
+            g.parts.iter().map(mesh).collect::<Vec<_>>(),
+            ["crate_400", "crate_600", "pallet"]
+        );
+        let press = cell.groups.iter().find(|g| g.key == "line/0/press").unwrap();
+        let of = |family: &str| -> Vec<usize> {
+            (press.parts.iter().map(|&p| p as usize))
+                .filter(|&p| crate::family(mesh(&(p as u32))) == family)
+                .collect()
+        };
+        assert_eq!((of("press").len(), of("ram").len(), press.parts.len()), (7, 1, 8));
+        let box_of = |p: usize| {
+            let (lo, hi) = cell.meshes[cell.instances[p].mesh as usize].bounds();
+            let t = Vec3::from(cell.instances[p].transform.translation);
+            (lo + t, hi + t)
+        };
+        // Lowered by its stroke, the ram clears the conveyor and its rods are still in the head.
+        let ram = of("ram")[0];
+        let (_, belt) = box_of(
+            cell.instances
+                .iter()
+                .position(|i| i.color == color::STEEL_LIGHT)
+                .unwrap(),
+        );
+        assert!(box_of(ram).0.z - 0.7 > belt.z + 0.1);
+        let head = (of("press").into_iter().map(box_of)).fold(0.0f32, |z, b| if b.0.z > 1.0 { b.0.z } else { z });
+        let rods: Vec<usize> = (0..cell.instances.len())
+            .filter(|&i| cell.instances[i].parent == Some(ram as u32))
+            .collect();
+        assert!(rods.len() == 3 && rods.iter().all(|&r| box_of(r).1.z - 0.7 > head));
+    }
+
+    #[test]
+    fn the_stock_adds_crates_two_hoods_and_a_press_to_the_first_line() {
+        let params = FactoryParams {
+            parts: 5_000,
+            ..Default::default()
+        };
+        let s = factory(&FactoryParams {
+            stock: 30,
+            ..params.clone()
+        });
+        let plain = factory(&params);
+        let group = |key: &str| s.groups.iter().find(|g| g.key == key).unwrap();
+        let first = group("line/0/stock").parts[0] as usize;
+        assert!(plain.names[..first] == s.names[..first] && s.instances.len() == 5_000);
+        let mesh = |p: u32| s.meshes[s.instances[p as usize].mesh as usize].name.as_str();
+        let origin = |p: u32| Vec3::from(s.instances[p as usize].transform.translation);
+        let crates: Vec<u32> = (group("line/0/stock").parts.iter().copied())
+            .filter(|&p| mesh(p) == "crate_400")
+            .collect();
+        assert_eq!((crates.len(), group("line/0/stock").parts.len()), (30, 32));
+        // None in another, and each pallet's highest first, so the stock goes down from the top.
+        for (i, &a) in crates.iter().enumerate() {
+            for &b in &crates[..i] {
+                let d = (origin(a) - origin(b)).abs();
+                assert!(d.max_element() >= 0.4, "{a} and {b} overlap: {d}");
+            }
+        }
+        assert!(origin(crates[0]).z > origin(crates[23]).z + 1.0);
+        // The hoods stand over the conveyor, one before and one after the press.
+        let [infeed, press, outfeed] = ["infeed", "press", "outfeed"].map(|k| group(&format!("line/0/{k}")).parts[0]);
+        assert!(crate::family(mesh(infeed)) == "infeed" && crate::family(mesh(outfeed)) == "outfeed");
+        assert!(origin(infeed).x + 5.0 < origin(press).x && origin(press).x + 5.0 < origin(outfeed).x);
+        let ram = |g: &Group| g.parts.iter().filter(|&&p| crate::family(mesh(p)) == "ram").count();
+        assert_eq!(ram(group("line/0/press")), 1);
+        // The press stands over one segment, and each bin in reach of its robot.
+        let at = origin(press) - origin(group("line/0/conveyor/4").parts[0]);
+        assert!((at.x - 1.5).abs() < 0.5, "{at}");
+        for r in [1, 2] {
+            let [bin, robot] = ["bin", "robot"].map(|k| origin(group(&format!("line/0/{k}/{r}")).parts[0]));
+            assert!((robot.x - bin.x - 2.2).abs() < 1e-3 && (robot.y - bin.y).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn crushed_crates_keep_their_footprint_and_have_the_height_in_their_name() {
+        let mut b = Builder::new(&FactoryParams::default());
+        for (size, h) in [(400, 300), (400, 200), (600, 450), (600, 300)] {
+            let m = b.crushed_crate(size, h);
+            let m = &b.meshes[m as usize];
+            let (lo, hi) = m.bounds();
+            assert!(
+                lo.z.abs() < 1e-6 && (hi.z - h as f32 / 1000.0).abs() < 1e-5,
+                "{lo} {hi}"
+            );
+            // It bulges, and still fits the narrowest conveyor.
+            assert!(
+                hi.x > size as f32 / 2000.0 * 1.05 && hi.x < 0.4 && lo.x == -hi.x,
+                "{lo} {hi}"
+            );
+            assert_eq!(crate::family(&m.name), "crate");
+            for t in m.indices.chunks(3) {
+                let p = [0, 1, 2].map(|k| Vec3::from(m.positions[t[k] as usize]));
+                let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+                assert!(n.dot(m.normals[t[0] as usize].into()) > 0.99, "{}: {p:?}", m.name);
+            }
+        }
     }
 
     #[test]

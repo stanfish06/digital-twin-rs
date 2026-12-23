@@ -9,7 +9,7 @@ use crate::gpu::{
     sampler, shader, storage, target, texture, uniform, wgsl_section, wgsl_sections,
 };
 use crate::scan::{ScanDraw, ScanKey, ScanPass, ScanPoolFull, ScanStats, ScanTree};
-use crate::scene::{CLASS_TRIS, GpuInstance, RenderScene};
+use crate::scene::{CLASS_TRIS, ClusterCost, GpuInstance, RenderScene};
 use crate::shadow::{self, CASCADES};
 use crate::splat::{SplatDraw, SplatPass, SplatStats};
 use crate::table::{TABLE_WIDTH, Table, Tier, table};
@@ -295,19 +295,38 @@ impl Default for Lighting {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Capacities {
     work: u32,
     bucket_base: [u32; 4],
     bucket_cap: [u32; 4],
+    /// The visible list has the largest size a binding allows, which the classes share.
+    full: bool,
 }
 
-/// Sizes the work and visible lists from the scene's worst case, within one storage binding.
-fn capacities(scene: &RenderScene, max_binding: u64) -> Capacities {
+impl Capacities {
+    /// Whether lists for `want` would hold more than these. A full list only shifts room from one
+    /// class to another, so there a class must miss 1/16 of its share before that is worth new
+    /// buffers.
+    fn too_small_for(&self, want: &Self) -> bool {
+        let slack = |have: u32| if want.full { have / 16 } else { 0 };
+        want.work > self.work
+            || want
+                .bucket_cap
+                .iter()
+                .zip(self.bucket_cap)
+                .any(|(w, have)| *w > have.saturating_add(slack(have)))
+    }
+}
+
+/// Sizes the work and visible lists for the worst case `need`, within one storage binding.
+fn capacities(need: &ClusterCost, max_binding: u64) -> Capacities {
     let max_entries = (max_binding / 8).min(u32::MAX as u64);
-    let work = scene.worst_case_work().clamp(1, max_entries) as u32;
-    let worst = scene.worst_case_per_class();
+    let work = need.work.clamp(1, max_entries) as u32;
+    let worst = need.classes;
     let total: u64 = worst.iter().sum::<u64>().max(1);
-    let scale = (max_entries as f64 / total as f64).min(1.0);
+    // Leaves an entry per class, for the empty ones.
+    let scale = (max_entries.saturating_sub(4) as f64 / total as f64).min(1.0);
     let mut base = [0u32; 4];
     let mut cap = [0u32; 4];
     let mut next = 0u32;
@@ -320,6 +339,7 @@ fn capacities(scene: &RenderScene, max_binding: u64) -> Capacities {
         work,
         bucket_base: base,
         bucket_cap: cap,
+        full: scale < 1.0,
     }
 }
 
@@ -349,6 +369,19 @@ struct GpuCull {
     cull_clusters: wgpu::ComputePipeline,
     write_draws: wgpu::ComputePipeline,
     instance_groups: (u32, u32),
+    inputs: CullInputs,
+    /// What one instance of each mesh, and what all instances together, can put into the lists.
+    mesh_costs: Vec<ClusterCost>,
+    cost: ClusterCost,
+    max_binding: u64,
+}
+
+/// What the culls of all views read besides `SceneBuffers`.
+struct CullInputs {
+    cull_layout: wgpu::BindGroupLayout,
+    args_layout: wgpu::BindGroupLayout,
+    meshes: wgpu::Buffer,
+    lods: wgpu::Buffer,
 }
 
 /// Views culled per frame: the camera and the cascades.
@@ -1004,6 +1037,74 @@ fn bucket_bytes(buckets: impl ExactSizeIterator<Item = (u32, u32)>) -> Vec<u8> {
     out
 }
 
+impl CullInputs {
+    /// The lists of the main view and of the shadow cascades. Both culls run one after the other,
+    /// so they share the work scratch buffer, and each keeps full worst-case capacity.
+    fn lists(
+        &self,
+        device: &wgpu::Device,
+        l: &Layouts,
+        b: &SceneBuffers,
+        cameras: &wgpu::Buffer,
+        caps: Capacities,
+    ) -> [(GpuList, Lists); 2] {
+        let st = wgpu::BufferUsages::STORAGE;
+        let work = empty_buffer(device, "cull work", caps.work as u64 * 8, st);
+        let list = |label: &str| {
+            let visible_len: u64 = caps.bucket_cap.iter().map(|&c| c as u64).sum();
+            let visible = Table::empty(
+                device,
+                Tier::Core,
+                &format!("{label} visible"),
+                visible_len * 8,
+                VISIBLE_FORMAT,
+            );
+            let control = empty_buffer(
+                device,
+                &format!("{label} control"),
+                CONTROL_SIZE,
+                st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            );
+            let args = empty_buffer(
+                device,
+                &format!("{label} args"),
+                ARGS_SIZE,
+                st | wgpu::BufferUsages::INDIRECT,
+            );
+            let buckets = init_buffer(
+                device,
+                &format!("{label} buckets"),
+                &bucket_bytes(caps.bucket_base.into_iter().zip(CLASS_TRIS)),
+                wgpu::BufferUsages::UNIFORM,
+            );
+            let cull_bg = bind_group_entries(
+                device,
+                &self.cull_layout,
+                &[
+                    camera_binding(cameras),
+                    b.instances.binding(),
+                    self.meshes.as_entire_binding(),
+                    self.lods.as_entire_binding(),
+                    b.clusters.binding(),
+                    work.as_entire_binding(),
+                    visible.binding(),
+                    control.as_entire_binding(),
+                ],
+            );
+            let args_bg = bind_group_entries(device, &self.args_layout, &[args.as_entire_binding()]);
+            let gpu = GpuList {
+                caps,
+                control,
+                args,
+                cull_bg,
+                args_bg,
+            };
+            (gpu, Lists::new(device, l, b, cameras, visible, &buckets))
+        };
+        [list("main"), list("shadow")]
+    }
+}
+
 impl GpuCull {
     /// The compute culling of `Tier::Core` with the main and shadow lists it fills.
     fn new(
@@ -1034,66 +1135,23 @@ impl GpuCull {
         let lods = init_buffer(device, "lods", bytemuck::cast_slice(&scene.lods), st);
         let limits = device.limits();
         let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        // Main and shadow culls run sequentially, so both share the work scratch buffer and keep
-        // full worst-case capacity for every shadow cascade.
-        let work = empty_buffer(device, "cull work", capacities(scene, max_binding).work as u64 * 8, st);
-        let list = |label: &str| {
-            let caps = capacities(scene, max_binding);
-            let visible_len: u64 = caps.bucket_cap.iter().map(|&c| c as u64).sum();
-            let visible = Table::empty(
-                device,
-                Tier::Core,
-                &format!("{label} visible"),
-                visible_len * 8,
-                VISIBLE_FORMAT,
-            );
-            let control = empty_buffer(
-                device,
-                &format!("{label} control"),
-                CONTROL_SIZE,
-                st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            );
-            let args = empty_buffer(
-                device,
-                &format!("{label} args"),
-                ARGS_SIZE,
-                st | wgpu::BufferUsages::INDIRECT,
-            );
-            let buckets = init_buffer(
-                device,
-                &format!("{label} buckets"),
-                &bucket_bytes(caps.bucket_base.into_iter().zip(CLASS_TRIS)),
-                wgpu::BufferUsages::UNIFORM,
-            );
-            let cull_bg = bind_group_entries(
-                device,
-                &cull_layout,
-                &[
-                    camera_binding(cameras),
-                    b.instances.binding(),
-                    meshes.as_entire_binding(),
-                    lods.as_entire_binding(),
-                    b.clusters.binding(),
-                    work.as_entire_binding(),
-                    visible.binding(),
-                    control.as_entire_binding(),
-                ],
-            );
-            let args_bg = bind_group_entries(device, &args_layout, &[args.as_entire_binding()]);
-            let gpu = GpuList {
-                caps,
-                control,
-                args,
-                cull_bg,
-                args_bg,
-            };
-            (gpu, Lists::new(device, l, b, cameras, visible, &buckets))
+        let mesh_costs = scene.mesh_costs();
+        let mut cost = ClusterCost::default();
+        for i in &scene.instances {
+            cost.add(&mesh_costs[i.mesh as usize]);
+        }
+        let inputs = CullInputs {
+            cull_layout,
+            args_layout,
+            meshes,
+            lods,
         };
-        let (main, main_lists) = list("main");
-        let (shadow, shadow_lists) = list("shadow");
+        let [(main, main_lists), (shadow, shadow_lists)] =
+            inputs.lists(device, l, b, cameras, capacities(&cost, max_binding));
+        let (cull_layout, args_layout) = (&inputs.cull_layout, &inputs.args_layout);
         let module = shader(device, "cull", &[&source("cull", Tier::Core)]);
-        let cull_only = pipeline_layout(device, "cull", &[Some(&cull_layout)]);
-        let cull_args = pipeline_layout(device, "cull+args", &[Some(&cull_layout), Some(&args_layout)]);
+        let cull_only = pipeline_layout(device, "cull", &[Some(cull_layout)]);
+        let cull_args = pipeline_layout(device, "cull+args", &[Some(cull_layout), Some(args_layout)]);
         let groups = (scene.instances.len() as u32).div_ceil(64);
         let gx = groups.clamp(1, 65535);
         let cull = Self {
@@ -1104,8 +1162,37 @@ impl GpuCull {
             cull_clusters: compute_with_layout(device, &module, "cull_clusters", &cull_only),
             write_draws: compute_with_layout(device, &module, "write_draws", &cull_args),
             instance_groups: (gx, groups.div_ceil(gx)),
+            inputs,
+            mesh_costs,
+            cost,
+            max_binding,
         };
         (cull, main_lists, shadow_lists)
+    }
+
+    /// Counts an instance that changes from mesh `old` to `new`.
+    fn swap(&mut self, old: u32, new: u32) {
+        self.cost.remove(&self.mesh_costs[old as usize]);
+        self.cost.add(&self.mesh_costs[new as usize]);
+    }
+
+    /// New, larger lists for the main view and the cascades when the instances' meshes together
+    /// can need more than the present ones hold.
+    fn grow(
+        &mut self,
+        device: &wgpu::Device,
+        l: &Layouts,
+        b: &SceneBuffers,
+        cameras: &wgpu::Buffer,
+    ) -> Option<(Lists, Lists)> {
+        let need = capacities(&self.cost, self.max_binding);
+        if !self.main.caps.too_small_for(&need) {
+            return None;
+        }
+        let caps = capacities(&self.cost.with_room(), self.max_binding);
+        let [(main, main_lists), (shadow, shadow_lists)] = self.inputs.lists(device, l, b, cameras, caps);
+        (self.main, self.shadow) = (main, shadow);
+        Some((main_lists, shadow_lists))
     }
 
     fn encode(&self, encoder: &mut wgpu::CommandEncoder, view: u32) {
@@ -2689,22 +2776,40 @@ impl Renderer {
 
     /// Rewrites instances `first..first + instances.len()`: transform, mesh, material and
     /// PartId. Culling reads transforms on the GPU each frame, so this moves parts, shadows
-    /// included. Hidden instances stay hidden.
+    /// included. Hidden instances stay hidden. An instance may take any mesh of the scene; the
+    /// cull lists grow when the instances' meshes together need more than they hold.
     pub fn set_instances(&mut self, queue: &wgpu::Queue, first: usize, instances: &[GpuInstance]) {
         if instances.is_empty() {
             return;
         }
+        let mut swapped = false;
         let v = &mut self.instances[first..first + instances.len()];
-        v.copy_from_slice(instances);
-        for (k, inst) in v.iter_mut().enumerate() {
+        for (k, (old, new)) in v.iter_mut().zip(instances).enumerate() {
+            let was = old.mesh & !INSTANCE_HIDDEN;
+            if was != new.mesh
+                && let Cull::Gpu(g) = &mut self.cull
+            {
+                g.swap(was, new.mesh);
+                swapped = true;
+            }
+            *old = *new;
             if self.hidden[first + k] {
-                inst.mesh |= INSTANCE_HIDDEN;
+                old.mesh |= INSTANCE_HIDDEN;
             }
         }
         if let Cull::Cpu(c) = &mut self.cull {
             c.cull.moved(first, v);
         }
         self.upload_instances(queue, first, first + instances.len());
+        if swapped
+            && let Cull::Gpu(g) = &mut self.cull
+            && let Some((main, shadow)) = g.grow(&self.device, &self.layouts, &self.buffers, &self.cameras)
+        {
+            (self.main, self.shadow) = (main, Some(shadow));
+            // The pick pass reads the main view's list.
+            let device = self.device.clone();
+            self.rebuild_targets(&device);
+        }
     }
 
     /// Sends instances `first..end` to the GPU; on `Tier::WebGl2` the next `prepare` sends all
@@ -3064,6 +3169,31 @@ mod tests {
         for name in crate::map::SECTIONS {
             validate(name, &wgsl_section(crate::map::MAP, name));
         }
+    }
+
+    #[test]
+    fn cull_lists_grow_with_the_meshes_up_to_the_binding_limit() {
+        let cost = |work, classes| ClusterCost { work, classes };
+        let caps = capacities(&cost(10, [4, 0, 6, 0]), 1 << 20);
+        assert_eq!(
+            (caps.work, caps.bucket_cap, caps.bucket_base),
+            (10, [4, 1, 6, 1], [0, 4, 5, 11])
+        );
+        assert!(!caps.too_small_for(&capacities(&cost(9, [4, 1, 5, 0]), 1 << 20)));
+        assert!(caps.too_small_for(&capacities(&cost(9, [5, 0, 4, 0]), 1 << 20)));
+        assert!(caps.too_small_for(&capacities(&cost(11, [4, 0, 6, 0]), 1 << 20)));
+        // 100 entries of 8 bytes, which the classes share by what they need.
+        let full = capacities(&cost(200, [100, 0, 100, 0]), 800);
+        assert_eq!((full.work, full.bucket_cap), (100, [48, 1, 48, 1]));
+        assert!(!full.too_small_for(&capacities(&cost(300, [102, 0, 98, 0]), 800)));
+        assert!(full.too_small_for(&capacities(&cost(300, [200, 0, 100, 0]), 800)));
+        assert!(full.too_small_for(&capacities(&cost(90, [0, 60, 0, 0]), 800)));
+
+        let mut sum = cost(3, [1, 2, 0, 0]);
+        sum.add(&cost(20, [0, 20, 0, 0]));
+        sum.remove(&cost(3, [1, 2, 0, 0]));
+        assert_eq!(sum, cost(20, [0, 20, 0, 0]));
+        assert_eq!(sum.with_room(), cost(23, [0, 23, 0, 0]));
     }
 
     /// The WebGL2 modules bind no storage and translate to GLSL ES 3.00, as wgpu does in a browser.

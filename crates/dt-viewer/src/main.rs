@@ -44,6 +44,12 @@ struct Args {
     /// Unique mesh variants per part family.
     #[arg(long, default_value_t = 8)]
     variety: u32,
+    /// Add the handling cell to line 0, as dt-runtime's --cell does.
+    #[arg(long)]
+    cell: bool,
+    /// Add a stock of this many crates to line 0, as dt-runtime's --stock does.
+    #[arg(long, default_value_t = 0)]
+    stock: u32,
     /// Window or screenshot size.
     #[arg(long, default_value_t = 1920)]
     width: u32,
@@ -172,9 +178,17 @@ fn parse_view(name: &str, pose: &str) -> Result<View> {
 
 impl Args {
     fn scene_file(&self) -> String {
+        let cell = if self.cell { "-cell" } else { "" };
+        let stock = match self.stock {
+            0 => String::new(),
+            n => format!("-stock{n}"),
+        };
         let group = self.group.iter().map(|g| format!("-{}", g.replace('/', "-")));
         let group: String = group.collect();
-        format!("viewer-{}-s{}-v{}{group}.bin", self.parts, self.seed, self.variety)
+        format!(
+            "viewer-{}-s{}-v{}{cell}{stock}{group}.bin",
+            self.parts, self.seed, self.variety
+        )
     }
 
     fn asset_folder(&self) -> AssetFolder {
@@ -222,6 +236,7 @@ fn meta_json(meta: &Meta, parts: usize) -> serde_json::Value {
         "families": meta.families,
         "meshes": meta.meshes,
         "parents": meta.parents,
+        "groups": meta.groups,
     })
 }
 
@@ -232,6 +247,8 @@ fn build_scene(args: &Args) -> Result<(RenderScene, Meta)> {
         parts: args.parts,
         seed: args.seed,
         variety: args.variety,
+        cell: args.cell,
+        stock: args.stock,
         ..Default::default()
     });
     let scene = match &args.group {

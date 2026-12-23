@@ -16,7 +16,9 @@
 //! walk's optional `pose`, `state` and `signals` fields.
 
 use crate::binding::{Bindings, PartInfo};
+use crate::groups::GroupKeys;
 use crate::motion::{MotionPart, Motions};
+use crate::shape::Shapes;
 use crate::signal::{Catalog, Sample, SignalId, Store};
 use crate::state::{InstanceState, InstanceStates};
 use crate::ui::{Document, glob};
@@ -182,6 +184,7 @@ pub struct Model {
     group_names: Vec<String>,
     group_props: Vec<Properties>,
     group_index: HashMap<String, u32>,
+    keys_of: GroupKeys,
     property_sets: Vec<Properties>,
     /// (container, member) node indices: group members, then mounts.
     edges: Vec<(u32, u32)>,
@@ -314,6 +317,10 @@ impl Model {
         for s in &property_sets {
             h.str(&serde_json::to_string(s).unwrap_or_default());
         }
+        let keys_of = GroupKeys::new(
+            &mounts,
+            (groups.iter()).map(|g| (g.key.as_str(), g.groups.as_slice(), g.parts.as_slice())),
+        );
         let (group_keys, group_names, group_props) =
             groups
                 .into_iter()
@@ -340,6 +347,7 @@ impl Model {
             group_names,
             group_props,
             group_index,
+            keys_of,
             property_sets,
             edges,
             triangles,
@@ -355,6 +363,11 @@ impl Model {
     /// Number of the source's groups.
     pub fn groups(&self) -> usize {
         self.group_keys.len()
+    }
+
+    /// Keys of the source's groups part `i` is in, for selectors.
+    pub fn groups_of(&self, i: usize) -> &[String] {
+        self.keys_of.of(i)
     }
 
     pub fn meshes(&self) -> &[ModelMesh] {
@@ -874,6 +887,9 @@ impl Graph {
                 bounds: m.bounds[k],
                 rest: fields.rest.then(|| rows(&m.rest[k])),
                 pose: live.filter(|_| fields.pose).map(|l| rows(&l.poses[k])),
+                shape: (live.filter(|_| fields.pose))
+                    .and_then(|l| l.meshes.get(&k))
+                    .map(|&mesh| m.meshes[mesh].name.as_str()),
                 state: live.filter(|_| fields.state).map(|l| StateRecord::new(l.states.get(k))),
                 signals: live.filter(|_| fields.signals).map(|l| l.signals_of(k)),
             }
@@ -910,7 +926,7 @@ fn lookup(model: &Model, extra: &HashMap<String, u32>, key: &str) -> Option<u32>
 pub struct Fields {
     /// Transform at rest.
     pub rest: bool,
-    /// Transform now, after motions.
+    /// Transform now, after motions, and the mesh now of a part that changed its shape.
     pub pose: bool,
     /// Color override, highlight, hidden and outline from bindings.
     pub state: bool,
@@ -1012,6 +1028,9 @@ pub struct PartRecord<'a> {
     pub rest: Option<[f32; 12]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<[f32; 12]>,
+    /// With `pose`: name of the mesh the part has now, when force gave it another than `mesh`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<StateRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1045,7 +1064,7 @@ impl StateRecord {
 #[derive(Serialize)]
 pub struct SignalRecord<'a> {
     pub path: &'a str,
-    /// What reads it: "binding:<id>" or "motion:<id>".
+    /// What reads it: "binding:<id>", "motion:<id>" or "yield:<id>".
     pub via: &'a str,
     pub value: Option<f64>,
     pub time_ns: Option<i64>,
@@ -1062,6 +1081,9 @@ pub struct Live {
     states: InstanceStates,
     motions: Motions,
     poses: Vec<Affine3A>,
+    shapes: Shapes,
+    /// Mesh now of the parts that do not have their own.
+    meshes: HashMap<usize, usize>,
     time: Option<f64>,
     /// (what reads it, signal) per part.
     by_part: HashMap<u32, Vec<(String, SignalId)>>,
@@ -1094,6 +1116,7 @@ impl Live {
                 mesh: model.mesh_name(i),
                 n: model.ordinals[i] as usize,
                 parent: model.mounts[i].map(|m| m as usize),
+                groups: model.groups_of(i),
             })
             .collect();
         let motions = match Motions::resolve(&doc.all_motions(), &parts, &mut catalog) {
@@ -1101,6 +1124,17 @@ impl Live {
             Err(e) => {
                 problems.push(format!("motions rejected: {e}"));
                 Motions::default()
+            }
+        };
+        let yields = doc.physics.as_ref().map_or(&[][..], |p| &p.yields);
+        let shapes = match Shapes::resolve(yields, &parts, |name| model.find_mesh(name), &mut catalog) {
+            Ok(s) => {
+                problems.extend_from_slice(s.problems());
+                s
+            }
+            Err(e) => {
+                problems.push(format!("yields rejected: {e}"));
+                Shapes::default()
             }
         };
         let mut by_part: HashMap<u32, Vec<(String, SignalId)>> = HashMap::new();
@@ -1114,6 +1148,9 @@ impl Live {
         for (i, id, s) in motions.signals_by_part() {
             by_part.entry(i as u32).or_default().push((format!("motion:{id}"), s));
         }
+        for (i, id, s) in shapes.signals_by_part() {
+            by_part.entry(i as u32).or_default().push((format!("yield:{id}"), s));
+        }
         let live = Self {
             catalog,
             store: Store::default(),
@@ -1121,6 +1158,8 @@ impl Live {
             states: InstanceStates::new(p),
             motions,
             poses: model.rest.clone(),
+            shapes,
+            meshes: HashMap::new(),
             time: None,
             by_part,
         };
@@ -1149,6 +1188,12 @@ impl Live {
         let dirty = self.store.take_dirty();
         if let Some(b) = &self.bindings {
             b.apply(&self.store, &dirty, &mut self.states);
+        }
+        for (part, mesh) in self.shapes.update(&self.store) {
+            match mesh {
+                Some(m) => self.meshes.insert(part, m),
+                None => self.meshes.remove(&part),
+            };
         }
         if !self.motions.is_empty() {
             let dt = self.time.map_or(0.0, |t0| (t - t0).max(0.0));
@@ -1445,6 +1490,27 @@ mod tests {
         assert_eq!(s["kind"], "group");
         assert!(s.get("depth").is_none() && s.get("part_id").is_none() && s.get("properties").is_none());
         assert_eq!(s["extent"], serde_json::json!([0.0, 0.0, 0.0, 6.0, 1.0, 1.0]));
+        // A part that force gave another shape reports the mesh it has now (record D39).
+        let doc: Document = serde_json::from_str(
+            r#"{"physics": {"bodies": [], "yields": [{"id": "crush", "select": {"family": "box"},
+                "stages": [{"over": 100, "mesh": "arm_1"}]}]}}"#,
+        )
+        .unwrap();
+        let (mut live, problems) = Live::new(&m, &doc);
+        assert!(problems.is_empty(), "{problems:?}");
+        let stage = live.paths().find(|(_, p)| *p == "physics/10/shape").unwrap().0;
+        for (value, want) in [(1.0, serde_json::json!("arm_1")), (0.0, serde_json::Value::Null)] {
+            live.write(&[Sample {
+                id: stage,
+                time_ns: 7,
+                quality: Quality::Good,
+                value,
+            }]);
+            live.step(&m, 1.0);
+            let r = serde_json::to_value(g.record(g.find("part/10").unwrap(), None, all, Some(&live))).unwrap();
+            assert_eq!((&r["shape"], &r["mesh"]), (&want, &b["mesh"]));
+            assert_eq!(r["signals"][0]["via"], "yield:crush");
+        }
         assert!(Fields::parse("pose,colour").is_err());
         assert_eq!(Fields::from_bits(all.bits()), Some(all));
         assert_eq!(Fields::from_bits(16), None);
