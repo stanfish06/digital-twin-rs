@@ -111,6 +111,10 @@ pub struct FailSpec {
     /// Seconds until it runs again, from the step and time it stopped at.
     #[serde(rename = "for")]
     pub repair: TimeSpec,
+    /// What signals of its steps are meanwhile, such as 0 for the speed of its belt. After the repair
+    /// each is what it was, or follows what it followed. Any other signal stays as the steps left it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, f64>,
 }
 
 /// What a station's time goes to. The numbers are the values of its `state` signal.
@@ -203,6 +207,8 @@ struct Begun {
 struct Fails {
     after: Span,
     repair: Span,
+    /// Signals to set while it is down.
+    set: Vec<(String, SignalId, f64)>,
     /// Busy time left until the next breakdown as a multiple of the mean, once drawn, so a mean that
     /// changes counts at once.
     left: Option<f64>,
@@ -232,6 +238,8 @@ struct Station {
     begun: Option<Begun>,
     /// Seconds until the repair is done.
     down: Option<f64>,
+    /// Signals the breakdown set, with what each followed and its value from before.
+    held: Vec<(String, Option<Value>, f64)>,
     totals: StationTotals,
     /// `state`, `cycles` and `failures` last written.
     told: [Option<f64>; 3],
@@ -420,6 +428,12 @@ impl Stations {
                     Some(f) => Some(Fails {
                         after: span(&f.after, catalog, "after")?,
                         repair: span(&f.repair, catalog, "repair")?,
+                        set: (f.set.iter())
+                            .map(|(path, v)| match starts.contains_key(path) {
+                                true => Ok((path.clone(), catalog.intern(path), *v)),
+                                false => Err(fail(format!("a breakdown sets {path:?}, which no step does"))),
+                            })
+                            .collect::<Result<_, _>>()?,
                         left: None,
                     }),
                     None => None,
@@ -432,6 +446,7 @@ impl Stations {
                     at: 0,
                     begun: None,
                     down: None,
+                    held: Vec::new(),
                     totals: StationTotals::default(),
                     told: [None; 3],
                     starts,
@@ -524,6 +539,7 @@ impl Stations {
                 f.left = None;
             }
             (s.at, s.begun, s.down, s.totals) = (0, None, None, StationTotals::default());
+            s.held.clear();
             writes.extend(s.starts.iter().map(|(path, v)| (path.clone(), *v)));
             s.tell(writes);
         }
@@ -563,6 +579,14 @@ impl Station {
             }
             rest -= spent;
             self.down = None;
+            for (path, follow, was) in self.held.drain(..) {
+                let mut now = Some(was);
+                if let Some(mut v) = follow {
+                    now = v.eval(t, dt, 0.0, store);
+                    follows.insert(path.clone(), (v, now));
+                }
+                writes.extend(now.map(|v| (path, v)));
+            }
             failure(false, 0.0);
         }
         // Steps in a row that took no time: once through them all, they would go on forever.
@@ -654,6 +678,14 @@ impl Station {
                 rest -= spent;
                 if repair > spent {
                     self.down = Some(repair - spent);
+                    for (path, id, v) in self.fails.iter().flat_map(|f| &f.set) {
+                        // What was written since the store was read is newer.
+                        let written = writes.iter().rev().find(|w| w.0 == *path).map(|w| w.1);
+                        let was = written.or_else(|| store.get(*id)).unwrap_or(self.starts[path]);
+                        let follow = follows.remove(path).map(|(v, _)| v);
+                        self.held.push((path.clone(), follow, was));
+                        writes.push((path.clone(), *v));
+                    }
                     return;
                 }
                 failure(false, 0.0);
@@ -999,6 +1031,70 @@ mod tests {
                 .chunks(2)
                 .all(|w| w.len() == 2 && w[0].1.down && !w[1].1.down)
         );
+    }
+
+    #[test]
+    fn a_breakdown_holds_the_signals_it_names_until_the_repair() {
+        // Breaks down 2 s into the wait with the belt running, then 2 s into the one with it at 0.3.
+        let spec = r#"[{"id": "press", "steps": [
+            {"set": {"belt": {"signal": "speed"}, "lamp": 1}},
+            {"until": {"signal": "seen", "at_least": 1}, "as": "busy"},
+            {"set": {"belt": 0.3}},
+            {"until": {"signal": "seen", "below": 1}, "as": "busy"}],
+            "fails": {"after": 2, "for": 5, "set": {"belt": 0}}}]"#;
+        let mut l = Line::new(spec, 0).unwrap();
+        l.set("speed", 0.5);
+        l.run(1.5);
+        assert_eq!(l.get("belt"), Some(0.5));
+        l.run(1.5);
+        assert_eq!(
+            (l.stations.totals(0).state, l.get("belt")),
+            (StationState::Down, Some(0.0))
+        );
+        // Neither its speed nor a sensor moves it, and what it does not name stays.
+        l.set("speed", 0.7);
+        l.set("seen", 1.0);
+        l.run(3.0);
+        assert_eq!((l.get("belt"), l.get("lamp")), (Some(0.0), Some(1.0)));
+        // Repaired, the step ends that it stopped in.
+        l.run(1.5);
+        assert_eq!(
+            (l.stations.totals(0).state, l.get("belt")),
+            (StationState::Busy, Some(0.3))
+        );
+        l.run(2.0);
+        assert_eq!(
+            (l.stations.totals(0).state, l.get("belt")),
+            (StationState::Down, Some(0.0))
+        );
+        l.run(5.0);
+        assert_eq!(l.get("belt"), Some(0.3));
+        // One that followed another signal does so again.
+        l.set("seen", 0.0);
+        l.run(1.0);
+        assert_eq!(l.get("belt"), Some(0.7));
+        l.run(1.5);
+        assert_eq!(l.get("belt"), Some(0.0));
+        l.run(5.0);
+        l.set("speed", 0.6);
+        l.run(0.1);
+        assert_eq!(l.get("belt"), Some(0.6));
+        // A restart while it is down leaves nothing to put back.
+        l.run(2.0);
+        assert_eq!(l.stations.totals(0).state, StationState::Down);
+        let mut writes = Vec::new();
+        l.stations.restart(&mut writes);
+        l.write(&writes);
+        l.run(0.1);
+        assert_eq!(
+            (l.stations.totals(0).state, l.get("belt")),
+            (StationState::Busy, Some(0.6))
+        );
+        let e = Line::new(
+            r#"[{"id": "a", "steps": [{"for": 1}], "fails": {"after": 1, "for": 1, "set": {"x": 0}}}]"#,
+            0,
+        );
+        assert!(e.err().unwrap().contains("no step does"));
     }
 
     #[test]
