@@ -10,6 +10,7 @@
 mod cull;
 mod env;
 mod gpu;
+mod map;
 mod material;
 mod renderer;
 mod scan;
@@ -20,6 +21,9 @@ mod splat;
 mod table;
 
 pub use env::EnvImage;
+pub use map::{
+    MAX_MAP_AREAS, MapAreaTint, MapBuffers, MapImage, MapMaterial, MapModel, MapPass, MapTarget, MapVertex, MapView,
+};
 pub use material::{Material, Pattern};
 pub use renderer::{
     Backdrop, Camera, Glass, GlassBend, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, OverlayDither, OverlaySurface,

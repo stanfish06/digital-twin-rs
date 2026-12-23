@@ -3,6 +3,7 @@
 //! `render` on the surface texture of each frame.
 
 use crate::assets::{AssetFolder, Assets};
+use crate::map::Goal;
 use crate::sim::SimManager;
 use crate::twin::Twin;
 use anyhow::{Context, Result};
@@ -138,6 +139,56 @@ impl Orbit {
     }
 }
 
+/// Seconds that the camera takes to fly somewhere.
+const FLIGHT: f32 = 0.9;
+/// Lowest pitch that a flight ends at, in radians, so that halls in front do not hide the goal.
+const FLIGHT_PITCH: f32 = 0.45;
+
+/// The camera on its way between two views.
+#[derive(Clone, Copy, Debug)]
+struct Flight {
+    from: Orbit,
+    to: Orbit,
+    /// Share of the time that has passed.
+    t: f32,
+}
+
+impl Flight {
+    fn new(from: Orbit, goal: &Goal) -> Self {
+        Self {
+            from,
+            to: from.at(goal),
+            t: 0.0,
+        }
+    }
+
+    fn step(&mut self, dt: f32) -> Orbit {
+        self.t = (self.t + dt / FLIGHT).min(1.0);
+        let s = self.t * self.t * (3.0 - 2.0 * self.t);
+        let (a, b) = (self.from, self.to);
+        Orbit {
+            target: a.target.lerp(b.target, s),
+            pitch: a.pitch + (b.pitch - a.pitch) * s,
+            // Even steps in zoom.
+            distance: a.distance * (b.distance / a.distance).powf(s),
+            ..b
+        }
+    }
+}
+
+impl Orbit {
+    /// The view of `goal` from the same side.
+    pub fn at(&self, goal: &Goal) -> Self {
+        let half = (self.fov_y_deg.to_radians() * 0.5).tan();
+        Self {
+            target: goal.to,
+            pitch: self.pitch.max(FLIGHT_PITCH),
+            distance: goal.radius.map_or(self.distance, |r| (1.2 * r / half).max(1.0)),
+            ..*self
+        }
+    }
+}
+
 /// The UI panels as renderer overlays.
 pub fn overlays(ui: &dt_ui::Ui) -> Vec<dt_renderer::Overlay<'_>> {
     ui.drawn()
@@ -208,6 +259,23 @@ pub fn new_ui(device: &wgpu::Device) -> Result<Option<dt_ui::Ui>> {
     dt_ui::Ui::new(device).map(Some).map_err(anyhow::Error::msg)
 }
 
+/// Hands the open panels to `ui`, with their maps drawn as the main camera `cam` on a target of `size`
+/// pixels needs them.
+#[allow(clippy::too_many_arguments)]
+pub fn show_panels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    twin: &mut Twin,
+    assets: &mut Assets,
+    ui: &mut dt_ui::Ui,
+    cam: &Camera,
+    size: (u32, u32),
+) {
+    assets.maps.sync(device, queue, twin, ui, cam, cam.fov_x(size));
+    twin.sync_panels(ui);
+    assets.maps.draw(device, queue, ui);
+}
+
 /// Pointer buttons: left orbits and clicks, the others pan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -230,6 +298,9 @@ pub struct Stage {
     pub lighting: Lighting,
     pub views: Vec<View>,
     drag: Option<Button>,
+    /// Panel and node of the map that the drag started on.
+    drag_map: Option<(String, Vec<usize>)>,
+    flight: Option<Flight>,
     cursor: Option<(f64, f64)>,
     /// Left-button press position, to tell a click from an orbit drag.
     press_at: Option<(f64, f64)>,
@@ -296,6 +367,8 @@ impl Stage {
             lighting,
             views,
             drag: None,
+            drag_map: None,
+            flight: None,
             cursor: None,
             press_at: None,
             click_at: None,
@@ -309,7 +382,7 @@ impl Stage {
         })
     }
 
-    /// Sets where the document's scans and splats are loaded from.
+    /// Sets where the document's scans, splats and maps are loaded from.
     pub fn set_asset_folder(&mut self, folder: AssetFolder) {
         self.assets = Assets::new(folder);
         self.dirty = true;
@@ -346,6 +419,7 @@ impl Stage {
     pub fn go_to(&mut self, name: &str) -> bool {
         match self.views.iter().find(|v| v.name == name) {
             Some(v) => {
+                self.flight = None;
                 self.orbit = Orbit::from_view(v);
                 self.dirty = true;
                 true
@@ -360,6 +434,7 @@ impl Stage {
         let Some([x, y, z, r]) = self.twin.part_sphere(part_id) else {
             return false;
         };
+        self.flight = None;
         self.orbit.target = Vec3::new(x, y, z);
         let half = (self.orbit.fov_y_deg.to_radians() * 0.5).tan();
         self.orbit.distance = (4.0 * r / half).max(1.0);
@@ -372,9 +447,22 @@ impl Stage {
         self.dirty = true;
     }
 
-    /// Pointer at target pixel (x, y): orbits or pans while a button is down, else hovers.
+    /// Flies the camera to `goal`.
+    pub fn fly_to(&mut self, goal: &Goal) {
+        self.flight = Some(Flight::new(self.orbit, goal));
+        self.dirty = true;
+    }
+
+    /// Pointer at target pixel (x, y): orbits or pans while a button is down, else hovers. A drag that
+    /// started on a map turns or moves the map.
     pub fn pointer_move(&mut self, x: f64, y: f64) {
-        if let (Some(b), Some((x0, y0))) = (self.drag, self.cursor) {
+        let drag = self.drag.zip(self.cursor);
+        if let (Some((b, (x0, y0))), Some((panel, path))) = (drag, &self.drag_map) {
+            let (dx, dy) = ((x - x0) as f32, (y - y0) as f32);
+            self.assets.maps.drag(panel, path, b, dx, dy);
+            self.dirty = true;
+        } else if let Some((b, (x0, y0))) = drag {
+            self.flight = None;
             let (dx, dy) = ((x - x0) as f32, (y - y0) as f32);
             let o = &mut self.orbit;
             match b {
@@ -400,6 +488,7 @@ impl Stage {
     pub fn pointer_leave(&mut self) {
         self.cursor = None;
         self.drag = None;
+        self.drag_map = None;
         self.press_at = None;
         // Buttons drop their hover state.
         self.dirty = true;
@@ -407,6 +496,7 @@ impl Stage {
 
     pub fn pointer_down(&mut self, b: Button) {
         self.drag = Some(b);
+        self.drag_map = self.pointed().and_then(|h| Some((h.key, h.map?.path)));
         if b == Button::Left {
             self.press_at = self.cursor;
             // Buttons show their pressed state.
@@ -414,10 +504,18 @@ impl Stage {
         }
     }
 
+    /// The panel under the pointer.
+    fn pointed(&self) -> Option<dt_ui::Hit> {
+        let (x, y) = self.cursor?;
+        self.hit(x, y)
+    }
+
     /// A left release within 4 px of its press is a click: on a panel button it presses the
-    /// button, elsewhere on a panel it does nothing, and on the scene it picks a part.
+    /// button, on a map it flies to what is there, elsewhere on a panel it does nothing, and on the
+    /// scene it picks a part.
     pub fn pointer_up(&mut self, b: Button) {
         self.drag = None;
+        self.drag_map = None;
         if b != Button::Left {
             return;
         }
@@ -428,6 +526,10 @@ impl Stage {
                 Some(hit) => {
                     if let Some(path) = hit.button {
                         self.twin.press(&hit.key, &path);
+                    } else if let Some(map) = hit.map
+                        && let Some(goal) = self.assets.maps.click(&hit.key, &map, &mut self.twin)
+                    {
+                        self.fly_to(&goal);
                     }
                 }
                 None => self.click_at = Some((x as u32, y as u32)),
@@ -435,8 +537,14 @@ impl Stage {
         }
     }
 
-    /// Wheel steps (positive zooms in).
+    /// Wheel steps (positive zooms in), for the map under the pointer or else the scene.
     pub fn wheel(&mut self, steps: f32) {
+        if let Some((panel, map)) = self.pointed().and_then(|h| Some((h.key, h.map?))) {
+            self.assets.maps.wheel(&panel, &map, steps);
+            self.dirty = true;
+            return;
+        }
+        self.flight = None;
         self.orbit.distance = (self.orbit.distance * 0.88f32.powf(steps)).max(0.05);
         self.dirty = true;
     }
@@ -448,6 +556,7 @@ impl Stage {
             "1" | "2" | "3" | "4" | "5" => {
                 let i: usize = key.parse().unwrap_or(1);
                 if let Some(v) = self.views.get(i - 1) {
+                    self.flight = None;
                     self.orbit = Orbit::from_view(v);
                 }
             }
@@ -475,7 +584,9 @@ impl Stage {
             || self.animating
             || !self.twin.world.document.scene.is_empty()
             || self.twin.animating()
+            || self.flight.is_some()
             || self.assets.loading()
+            || self.ui.as_ref().is_some_and(|ui| self.assets.maps.working(ui))
             || self.sims.has_active()
             || !self.twin.world.document.sim.is_empty()
     }
@@ -484,9 +595,18 @@ impl Stage {
     /// texture in the format given to `new`). Call `finish` after presenting.
     pub fn render(&mut self, target: &wgpu::TextureView) {
         self.dirty = false;
+        let now = web_time::Instant::now();
+        let frame_dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        if let Some(f) = &mut self.flight {
+            self.orbit = f.step(frame_dt);
+            if f.t >= 1.0 {
+                self.flight = None;
+            }
+        }
         let cam = self.orbit.camera();
         // The pointer over a panel hovers no part.
-        let hit = self.cursor.and_then(|(x, y)| self.hit(x, y));
+        let hit = self.pointed();
         let over_panel = hit.is_some();
         if let Some(ui) = &mut self.ui {
             // A drag that leaves the click distance turns the camera and presses nothing.
@@ -519,12 +639,14 @@ impl Stage {
         if over_panel || self.cursor.is_none() {
             self.hover_moved = false;
         }
-        let now = web_time::Instant::now();
-        let frame_dt = (now - self.last_frame).as_secs_f32().min(0.1);
-        self.last_frame = now;
+        if self.drag.is_none() {
+            let map = hit.as_ref().and_then(|h| Some((h.key.as_str(), h.map.as_ref()?)));
+            self.assets.maps.hover(map);
+        }
         self.animating = false;
         if let Some(ui) = &mut self.ui {
-            twin.sync_panels(ui);
+            let size = self.renderer.size();
+            show_panels(&self.device, &self.queue, twin, &mut self.assets, ui, &cam, size);
             self.animating = ui.tick(frame_dt);
             ui.paint(&self.device, &self.queue);
         }
@@ -561,5 +683,41 @@ impl Stage {
                 self.assets.click(&p, &mut self.twin);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flight_ends_with_the_whole_goal_in_view() {
+        let from = Orbit {
+            target: Vec3::new(5.0, 0.0, 1.0),
+            yaw: 0.3,
+            pitch: 0.1,
+            distance: 4.0,
+            fov_y_deg: 50.0,
+        };
+        let goal = Goal {
+            to: Vec3::new(80.0, 40.0, 3.0),
+            radius: Some(12.0),
+        };
+        let mut f = Flight::new(from, &goal);
+        let mut last = from.target.distance(goal.to);
+        while f.t < 1.0 {
+            let o = f.step(1.0 / 60.0);
+            let left = o.target.distance(goal.to);
+            assert!(left <= last && o.yaw == from.yaw);
+            last = left;
+        }
+        let end = f.step(1.0);
+        assert_eq!(end.target, goal.to);
+        // A ball of that radius fits between the edges of the picture.
+        let reach = 25f32.to_radians().sin() * end.distance;
+        assert!(reach > 12.0 && reach < 16.0, "{reach}");
+        // Without a size the camera keeps its distance.
+        let near = Goal { radius: None, ..goal };
+        assert_eq!(from.at(&near).distance, from.distance);
     }
 }

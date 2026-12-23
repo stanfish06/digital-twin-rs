@@ -244,6 +244,12 @@ impl Camera {
             Vec3::Z
         }
     }
+
+    /// Horizontal field of view in radians on a target of `size` pixels.
+    pub fn fov_x(&self, size: (u32, u32)) -> f32 {
+        let aspect = size.0 as f32 / size.1.max(1) as f32;
+        2.0 * ((self.fov_y_deg.to_radians() / 2.0).tan() * aspect).atan()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2999,6 +3005,9 @@ mod tests {
         }
         for name in crate::env::SECTIONS {
             validate(name, &wgsl_section(crate::env::ENV_WGSL, name));
+        }
+        for name in crate::map::SECTIONS {
+            validate(name, &wgsl_section(crate::map::MAP, name));
         }
     }
 

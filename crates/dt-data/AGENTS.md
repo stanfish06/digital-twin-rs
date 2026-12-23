@@ -11,6 +11,7 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/motion.rs`: `MotionSpec` (`motions`: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms, parents first), D31. A `pose` step reads seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` (`POSE_FIELDS`) and replaces the transform once all seven have values.
 - `src/sim.rs`: `SimSpec` and its parts (`sim`), `ParamValue` (constant or signal binding).
 - `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
+- `src/map.rs`: `MapSpec` (`map` nodes): file, stand in the world, first view and `MapPlace`s (nodes or a ground rectangle, color mapping, actions).
 - `src/physics.rs`: `PhysicsSpec` (`physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.
 - `src/force.rs`: `ForceSpec` (the entry's `forces`: `push`, `spring`, `drag`), `Forces` (resolved against the bodies, `evaluate` per step, `signals` that drive it). Amounts are motion `Drive`s.
 - `src/model.rs`: the part model (D33): `ModelInput` (meshes, parts with mounts, groups, property sets) checked into `Model` (struct-of-arrays), `GroupSpec` and `Member` (`groups`), `Graph` (containment edges as compressed sparse rows, one topological order, extents, generation; `subgraph` for a root and depth), `NodeRecord` (what a walk reports per node), `Fields`, and `Live` (bindings and motions evaluated on a copy of the signals).

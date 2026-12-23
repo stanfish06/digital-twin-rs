@@ -4,7 +4,7 @@
 
 本框架用于渲染三维数字孪生。场景包含 CAD 模型生成的网格、点云和高斯泼溅，并在其上绘制屏幕空间和世界空间 UI（标签、面板、仪表盘）。声明式绑定将外部系统的实时信号映射到场景与 UI 属性。UI 事件回传给这些系统。仿真模块计算风、水及刚体运动。
 
-各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D38 及 D45。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、训练得到的泼溅、嵌入、模型遍历和截图。转换器与 CAD 加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
+各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D38、D45 及 D46。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、训练得到的泼溅、嵌入、模型遍历和截图。转换器与 CAD 加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
 
 ## 范围
 
@@ -33,7 +33,7 @@
 - 信号规模为 1 万至 100 万条，频率 1 Hz 至 1 kHz。
 - “简单物理”指用于可视化和假设情景探索的信号驱动场，暂不用于须认证的分析。
 
-**首版范围之外。** 地理空间参考系统和地形、场景编辑器、浏览器内 CAD 导入、三维自由液面、XR、服务端像素流。
+**首版范围之外。** 单个场地地图（D46）以外的地理空间参考系统和地形、场景编辑器、浏览器内 CAD 导入、三维自由液面、XR、服务端像素流。
 
 ## 进程
 
@@ -73,7 +73,7 @@ flowchart LR
 | `dt-core` | 场景模型、标识符、f64 变换、场景文件类型、能力级别 | 是 |
 | `dt-renderer` | 用于网格、点、泼溅、场和标签的 wgpu 渲染器，支持拾取及轮廓线 | 是 |
 | `dt-ui` | 保留式 UI 树、布局、文本塑形、字形图集、控件、图表及二维绘制 | 是 |
-| `dt-io` | 点云读取器、圆盘拟合和打包扫描（D45）、泼溅读取器（D9）。规划：资产包读写、glTF 加载器、COPC 流式加载、场读取器、文件与 HTTP Range 获取 | 读取器是，构建器仅原生 |
+| `dt-io` | 点云读取器、圆盘拟合和打包扫描（D45）、泼溅读取器（D9）、用于场地地图的 glTF 网格（D46）。规划：资产包读写、glTF 加载器、COPC 流式加载、场读取器、文件与 HTTP Range 获取 | 读取器是，构建器仅原生 |
 | `dt-data` | 信号目录和存储、派生信号、绑定、事件总线 | 是 |
 | `dt-sim` | 场、求解器调度器、计算求解器、刚体 | 是 |
 | `dt-api` | 传输类型、API 客户端及 `server` feature 下的 API 服务端 | 客户端是，服务端否 |
@@ -271,6 +271,7 @@ flowchart TD
 - **控件。** 容器（flex、grid）、滚动、文字、数值显示、仪表、条形图、时间序列图、表格、图像、按钮、切换开关、滑块、选择器。图表将历史数据缩减为每列像素的最小值和最大值。
 - **标签。** 标签由渲染器通道绘制，从覆盖率图集中以设备像素大小实例化字形四边形，锚定至节点，支持深度测试或始终置顶。屏幕空间网格根据优先级丢弃重叠标签。
 - **输入。** 命中检测顺序为屏幕 UI、世界空间面板（将指针映射到面板坐标），最后为场景拾取。点击面板按钮发出 `dt.ui.button`。
+- **场地地图（D46）。** `map` 节点显示网格文件。`dt-viewer` 中的 `MapManager` 负责加载文件，将指针输入转换为地图自身的视图，在内容变化时用 `MapPass` 将其绘制到纹理，并将名称和主相机标记交给 `dt-ui` 绘制在其上。
 - **检查器。** 在 feature 开关下使用 egui 提供开发者浮层，展示场景树、属性及帧耗时。
 
 ## 数据
@@ -344,6 +345,7 @@ flowchart LR
 | `dt.part.click` | `part_id`（空白区域为 null）、`instance`、`position`、`pixel` |
 | `dt.scan.click` | `scan`、`source`、`point`（源文件中的索引）、`source_position`、`position`、`normal`，以及扫描包含时的 `rgb`、`intensity`、`class` |
 | `dt.splat.click` | `splats`、`source`、`splat`（源文件中的索引）、`source_position`、`position`（其中心）、`hit`（点击位置）、`opacity`、`rgb` |
+| `dt.map.click` | `panel`、`node`、`map`（文件）、`place` 和 `place_index`、`object`（被点击节点的名称）、`position`、`source_position`（文件中的位置）（D46） |
 | `dt.part.hover` | `part_id`，悬停零件变化时发送 |
 | `dt.camera.move` | `eye`、`target`，每秒最多 10 次 |
 | `dt.ui.button` | `panel`、`node`（面板主体中的索引路径）、`label`、`part_id`、`instance` |
@@ -504,7 +506,7 @@ Web 应用通过 `<digital-twin>` 元素（`packages/web`）或 `<DigitalTwin>` 
 
 | 用途 | 元素 API |
 |---|---|
-| 场景及外观 | 属性 `scene`（场景文件 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL）、`backend`（`auto`、`webgpu`、`webgl`） |
+| 场景及外观 | 属性 `scene`（场景文件 URL）、`assets`（文档的扫描、泼溅和地图文件所在文件夹的 URL）、`view`、`hdr`、`exposure`、`wasm`（覆盖模块 URL）、`backend`（`auto`、`webgpu`、`webgl`） |
 | 应用数据输入 | `load(document)`、`write({path: value}, time?)` |
 | 运行时数据输入 | 属性 `runtime`（流 URL），由运行时发送文档及信号 |
 | 指令 | `select(partId)`、`focusPart(partId)`、`goTo(view)`、`emit(type, data)` |

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" href="data:," />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>digital-twin embed (site map)</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <digital-twin scene="/scenes/factory.bin" view="closeup" assets="/scans"></digital-twin>
+    <aside>
+      <label class="setting"
+        >Line with a fault <input id="fault" type="number" min="0" max="7" value="2"
+      /></label>
+      <ol id="events" reversed></ol>
+    </aside>
+    <script type="module" src="/src/site.ts"></script>
+  </body>
+</html>

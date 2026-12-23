@@ -47,6 +47,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
+| D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -1090,4 +1091,35 @@ decision D45
   at crates/dt-data/src/scan.rs "pub fn placement"
   at crates/dt-sim/src/obstacle.rs "pub fn occupied_cells"
   at crates/dt-viewer/src/assets.rs "fn check_name"
+```
+
+## D46. Site maps: a mesh file drawn inside a panel
+
+Context: a panel should show the whole site in 3D from a mesh, such as the export of a planning tool or a model made from aerial photos, and lead the user around the twin. The main scene holds the CAD model in full detail; the site around it is coarse, textured and often in another frame.
+
+Decision: `{ "map": "site.glb" }` is a widget. It draws a glTF file into the panel with its own small pass, apart from the scene.
+
+- **File.** `dt_io::mesh` reads `.glb`: triangles, node names, instances, colors, PNG and JPEG images, unlit materials, quantized positions. It refuses files that need an extension it does not know, and files over 4M vertices, 8M triangles or 268M pixels of images (1 GB decoded), counted before it reserves memory for them. Y up becomes Z up, and positions are kept relative to the middle of the file, so georeferenced files stay exact in f32.
+- **Frame.** `at`, `pivot`, `yaw` and `scale` stand the file in the world, as for scans. With none of them the file is in world coordinates.
+- **Places.** A place is a set of nodes by name, or a rectangle on the ground where the file has no nodes for its buildings. It has a name on the map, a color from a signal (the mappings of bindings) and actions.
+- **Pointer.** Left drag turns the map, right drag moves it, the wheel zooms towards the pointer. The map under the press keeps the drag. A click on a place or its name runs the actions of the place, emits `dt.map.click` and flies the main camera there in 0.9 s, unless `fly` is false. A click beside the site shows all of it again.
+- **Main camera.** A dot and a cone mark where the main camera stands and looks; it is hidden when the camera is not over the site.
+- **Drawing.** `dt_renderer::MapPass`: one vertex and index buffer, 4x multisampling, one light, a texture of colors by object, a uniform list of up to 64 rectangles. It writes sRGB with premultiplied alpha into a texture that vello paints as an image. A map is drawn again only when its view, size or colors change. It uses no storage buffers.
+
+Alternatives:
+
+- The site in the main scene, with a second camera: the renderer would run its culling, shadows and material passes twice, and the scene has no image textures.
+- A picture of the site from above: no depth, no turning, and places have to be drawn over it by hand.
+- A web map library over the canvas: only in the browser, and outside of panels in the 3D scene.
+- 3D Tiles and earth coordinates: needed for cities, not for a site that fits in one file.
+
+Consequences: on an Apple M1 Pro at 1600 x 900, a map of 1.4M triangles at 480 x 330 pixels adds about 1.5 ms to the median frame while it turns and nothing while it stands still. The first map compiles its shaders on a thread, which takes half a second on a machine that has not done so before. Browsers read the file on the page's thread: 0.2 s for that map. The whole file is in memory. A snapshot (D34) shows a note in place of the map, as the runtime has no folder of files. WebGL2 draws no panels (D38), so it shows no maps.
+
+```claim
+decision D46
+  at crates/dt-io/src/mesh.rs "pub fn from_bytes"
+  at crates/dt-data/src/map.rs "pub struct MapSpec"
+  at crates/dt-renderer/src/map.rs "pub struct MapPass"
+  at crates/dt-viewer/src/map.rs "pub fn click"
+  at crates/dt-ui/src/lib.rs "pub fn set_map"
 ```

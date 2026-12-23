@@ -24,4 +24,5 @@ Panels drawn over the 3D view: a tree of rows, columns, grids, stacks, arcs and 
 - `tree` is the JSON the viewer writes next to screenshots; `scripts/check-panels.ts` and `scripts/check-hud.ts` read its `key`, `rect`, `title` and `body` fields.
 - `dither::threshold` and `bayer` in `overlay.wgsl` are the same matrix; change both.
 - `set_pointer` gives the button under the pointer its hover and press state; call it before `paint`.
+- A `Kind::Map` leaf shows the texture given to `set_map`, with the names and camera mark of its `MapFace` painted over it. `map_size` is the pixel size to draw it at. `Hit::map` says which map and name is under the pointer.
 - With `Look.glass` set, `paint` draws no background or border: the renderer draws the glass under the texture. `drawn` scales glass lengths to target pixels.

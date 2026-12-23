@@ -16,6 +16,7 @@
 mod binding;
 mod event;
 mod force;
+mod map;
 mod model;
 mod motion;
 mod physics;
@@ -29,6 +30,7 @@ mod ui;
 pub use binding::{Binding, Bindings, Mapping, PartInfo, Selector, Target, map_color, parse_color};
 pub use event::{Bus, Emitter, Event, HookId, MAX_DISPATCH, Sink, rfc3339};
 pub use force::{DragSpec, EndNow, ForceNow, ForceSpec, Forces, Frame, PushSpec, SpringEnd, SpringSpec};
+pub use map::{MapArea, MapFrom, MapPlace, MapSpec};
 pub use model::{
     Aabb, Fields, Graph, GroupSpec, Key, KeyList, Live, Member, Model, ModelGroup, ModelInput, ModelMesh, ModelPart,
     NodeRecord, PartRecord, Properties, SignalRecord, StateRecord, Subgraph, Totals, rows,
