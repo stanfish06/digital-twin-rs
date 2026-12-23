@@ -431,8 +431,13 @@ async fn render_shots(
             let hit = ui
                 .hit((rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5)
                 .context("another panel or the screen edge covers the button")?;
-            let button = hit.button.context("the click missed the button")?;
-            twin.press(&hit.key, &button);
+            anyhow::ensure!(
+                hit.key == *panel && hit.button.as_ref() == Some(path),
+                "the middle of button {path:?} on panel {panel:?} hits button {:?} on panel {:?}",
+                hit.button,
+                hit.key
+            );
+            twin.press(panel, path);
         }
         // Timed frames: data keeps arriving, springs move, panels repaint.
         let mut timing: Vec<(f64, f64)> = Vec::new();
