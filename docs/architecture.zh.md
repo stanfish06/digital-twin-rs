@@ -346,7 +346,7 @@ flowchart LR
 | `dt.contact.begin` | 来自运行时（D35）：`a`、`b`（零件 id、名称、族、`n`、类型，动态刚体另含质量）、`point`、`normal`（由 a 指向 b）、`depth`、`speed`、`force`（N）、`sim_time` |
 | `dt.contact.end` | 来自运行时：`a`、`b`、`duration`、`sim_time` |
 | `dt.force.over`、`dt.force.clear` | 来自运行时（D37）：`body`、以 N 为单位的 `force` 和 `limit`、`sim_time` |
-| `dt.hold.begin`、`dt.hold.end` | 来自运行时（D38）：`by`、`body`、`limit`、`sim_time`；结束事件另含 `reason`（`release`、`over`、`reset`）和 `force` |
+| `dt.hold.begin`、`dt.hold.end` | 来自运行时（D47）：`by`、`body`、`limit`、`sim_time`；结束事件另含 `reason`（`release`、`over`、`reset`）和 `force` |
 | `dt.flow.in`、`dt.flow.out` | 来自运行时（D40）：`at`（入口或出口）、`body`、`count`、`sim_time`；离开事件另含 `stay`（s） |
 | `dt.shape.change` | 来自运行时（D39）：`body`、`stage`（0 为零件自身形状）、`mesh`、`force`、`reason`（`yield`、`reset`）、`sim_time` |
 
@@ -466,7 +466,7 @@ trait Solver {
 
 ### 刚体
 
-以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，把 `forces` 计算为作用于动态刚体的力（D37），驱动传送带表面，夹紧或松开 `holds`（D38），驱动 `slides`（D39），让零件从 `sources` 进入、从 `exits` 离开（D40），以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对以及超过限值的力转换为事件、规则写入和信号。零件所受挤压力超过其 `yields` 条目的某一阶段时，在求解器和所有查看器中换用该阶段的网格。不需要 GPU；浏览器构建不链接 rapier。
+以 `--parts` 启动且文档含 `physics` 条目时，`dt-runtime` 运行物理线程（D35）。该线程把运动计算为运动学姿态，把 `forces` 计算为作用于动态刚体的力（D37），驱动传送带表面，夹紧或松开 `holds`（D47），驱动 `slides`（D39），让零件从 `sources` 进入、从 `exits` 离开（D40），以固定频率步进 `dt_sim::rigid::RigidWorld`，并把开始或停止接触的对以及超过限值的力转换为事件、规则写入和信号。零件所受挤压力超过其 `yields` 条目的某一阶段时，在求解器和所有查看器中换用该阶段的网格。不需要 GPU；浏览器构建不链接 rapier。
 
 ```mermaid
 flowchart LR

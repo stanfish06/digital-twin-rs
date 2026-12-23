@@ -41,7 +41,7 @@ pub struct PhysicsSpec {
     /// Forces on dynamic bodies (record D37).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forces: Vec<ForceSpec>,
-    /// Grippers that hold dynamic bodies while a signal is on (record D38).
+    /// Grippers that hold dynamic bodies while a signal is on (record D47).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<HoldSpec>,
     /// Guided axes that drive dynamic bodies with a limited force (record D39).
@@ -98,7 +98,7 @@ pub struct BodySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_limit: Option<f32>,
     /// Velocity of the surface in m/s, in the part's frame: friction carries what lies on it, as
-    /// on a belt or a driven roller, while the part stays (record D38). Not for dynamic bodies.
+    /// on a belt or a driven roller, while the part stays (record D47). Not for dynamic bodies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<[Drive; 3]>,
 }
