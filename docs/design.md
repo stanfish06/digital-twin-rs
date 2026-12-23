@@ -46,6 +46,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D36 | Named panel looks: Material 3, ordered dither, color ramps and a device face | One instrument style with free fields only |
 | D37 | Forces from document entries, and contact forces from the solver | A route that applies a force for one step |
 | D38 | WebGL2 fallback with CPU culling over data textures | A second renderer for WebGL2 |
+| D41 | Live layers: shapes that a program sends, drawn as splats | Shader or script code from the agent |
 | D45 | Point clouds as oriented Gaussian disks, drawn without sorting | Converting points to splats and sorting them |
 | D46 | Site maps: a mesh file drawn inside a panel | The site in the main scene, with a second camera |
 | D55 | One device draws both scenes of a transition, and jumps leave stops to go back to | A second viewer under a CSS fade |
@@ -1058,6 +1059,38 @@ decision D38
   at crates/dt-sim/src/particles.rs "pub const MAX_CPU_PARTICLES: u32 = 16_384"
   at crates/dt-viewer/src/gpu.rs "drawing with WebGL2"
   at packages/web/src/element.ts "this.getAttribute(\"backend\")"
+```
+
+## D41. Live layers: shapes that a program sends, drawn as splats
+
+Context: an AI agent should be able to add graphics to a running twin, change them, and learn what the user clicked. It writes JSON well. It should not be able to stop the viewer or run code in it, and it does not know the scene's meshes and materials.
+
+Decision: a layer is a named set of shapes that any program sends over the API. The runtime checks and keeps them, and each viewer turns them into Gaussian splats.
+
+- **Shape.** An id, one form, a place (`at`, `turn`) and a look (`color` or `values`, `opacity`, `shade`, `visible`). The forms are `sphere`, `box`, `cylinder` (also cones), `tube` (pipes, routes, arrows), `sheet` (heat maps, height fields), `mesh`, `cloud` and `points`. A shape is data only; no field holds code.
+- **Values.** `values` maps numbers to a color ramp. Each number is a constant or a signal, so a shape follows live data after the program that sent it has gone.
+- **Changes.** `PUT /v1/layers/{id}` replaces a layer, `PATCH` sets and removes shapes by id, `DELETE` empties it, and the stream takes the same changes as `layer` messages for motion. A change applies whole or not at all, and the error names the shape and the field. `GET /v1/layers:schema` returns a JSON Schema with descriptions, which an agent can use as a tool definition.
+- **Limits.** 64 layers, 4,000 shapes, 1,000,000 list elements (a point of a tube counts 10, a dot 5, a cloud 400), 256 signals per shape and 10,000 in all, 256 colors in a ramp, 8 MB per request. The runtime checks them; viewers follow what it accepted without counting again, as one layer can grow before another shrinks.
+- **Drawing.** A surface becomes flat splats, one per cell of about 1/20,000 of its area, but no smaller than its edges or curvature need; long, thin shapes get long cells. Past 1M splats all shapes get coarser. All layers share one buffer; a change rewrites only the chunks that held or get the shape. A frame makes about 20,000 splats and leaves the rest to the next frames, oldest change first, so a large layer fills in while the twin keeps running. Shapes hold still for the frame or two in which a click waits for its answer; otherwise a shape that always moves could not be clicked.
+- **Answers.** A click on a shape emits `dt.layer.click` with the layer, the shape and the place. A snapshot (D34) shows the layers, so an agent can look at what it drew.
+
+Alternatives:
+
+- Shader or script code from the agent: it could stall the GPU of every viewer, and needs a sandbox and a review of each piece.
+- Triangles in the visibility buffer: cluster builds and material slots for shapes that change 30 times a second, and no soft or translucent ones. Splats give both, and hiding, picking and compositing with CAD exist already (D9).
+- Shapes in the document: a `PUT` of the document resolves all bindings and panels again and drops an agent's shapes when a person edits it.
+- Splats made in the runtime: a tube of 200 bytes of JSON would travel as 1 MB, on every change.
+
+Consequences: on an Apple M1 Pro at 1600 x 900, a scene of 13 shapes (170,000 splats) with one moving and one following signals at 30 Hz adds 1 to 3 ms to the median frame, and 1,000 more spheres (600,000 splats) another 0.5 ms. Edges are as soft as a cell is wide (0.6 cm or more), which shows from up close. Shapes cast and take no shadows; `shade` darkens faces that look away from the sun. Shapes have no text, which stays in panels, and do not follow moving parts. Layers end with the runtime. WebGL2 draws no splats (D38) and so no layers. Anyone who reaches the API can change them, as the rest of it (D12).
+
+```claim
+decision D41
+  at crates/dt-data/src/layer.rs "pub fn apply"
+  at crates/dt-data/src/layer.schema.json "One thing to draw in the 3D scene"
+  at crates/dt-viewer/src/shape.rs "pub fn splats"
+  at crates/dt-viewer/src/layer.rs "pub const PER_FRAME"
+  at crates/dt-viewer/tests/clicks.rs "fn a_click_finds_a_shape_that_changes_in_every_frame"
+  at crates/dt-api/tests/layers.rs "fn changes_reach_viewers_and_bad_shapes_do_not"
 ```
 
 ## D45. Point clouds as oriented Gaussian disks, drawn without sorting

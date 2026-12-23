@@ -4,7 +4,7 @@
 
 本框架用于渲染三维数字孪生。场景包含 CAD 模型生成的网格、点云和高斯泼溅，并在其上绘制屏幕空间和世界空间 UI（标签、面板、仪表盘）。声明式绑定将外部系统的实时信号映射到场景与 UI 属性。UI 事件回传给这些系统。仿真模块计算风、水及刚体运动。
 
-各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D38、D45 及 D46。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、训练得到的泼溅、嵌入、模型遍历和截图。转换器与 CAD 加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
+各项选型的理由见 [设计决策](design.zh.md) 中 D1 至 D38、D41、D45 及 D46。来源见 `research/`。本篇介绍目标架构及当前实现。已实现的场景路径使用确定性工厂场景生成器及预处理好的网格场景，支持实时信号、面板文档、零件运动、GPU 粒子仿真、激光扫描、训练得到的泼溅、嵌入、模型遍历和截图。转换器与 CAD 加载器，协议适配器，通用场求解器及示例中的 Rust 构建器均为规划内容。英文版 [架构](architecture.md) 中的 claim 代码块描述已实现接口与设计约束，用于检查逻辑一致性并解析指向代码的字面引用。具体行为通过 [测试标准](testing.zh.md) 中的检查验证。
 
 ## 范围
 
@@ -246,6 +246,7 @@ GPU 内存采用多个固定大小的内存池，实行最近最少使用（LRU�
 - **流式加载（D8，规划）。** 运行时采用 COPC 流式加载：按字节范围获取八叉树节点，由工作线程解码，每帧根据投影点间距选择节点直至达到点数预算。计算光栅化是 `Native` 级别的快速路径。
 - **泼溅（D9）。** `dt-io` 在原生平台和浏览器中将 PLY、SPZ 和 glTF `KHR_gaussian_splatting` 读入统一的分块 GPU 布局。`Renderer::set_splats` 接收缓冲区及其放置方式。CPU 每帧剔除数据块，计算通道投影其中的泼溅，GPU 基数排序对所有放置实例统一排序，再以索引四边形从远至近混合，并被零件和扫描的深度遮挡。结果合成到 HDR，泼溅覆盖像素大部分时写入其平均深度。
 - **查看器中的泼溅。** `SplatManager` 跟随文档的 `splats`，方式与 `ScanManager` 处理扫描相同，并写入 `splat/<id>/loaded` 和 `splat/<id>/count`。二者均由 `Assets` 持有。
+- **实时图层（D41）。** `dt_data::Layers` 保存程序发送的形状；Hub 和每个查看器的 `World` 各持有一份并传递修改。`LayerManager` 每帧将数量有限的形状转换为泼溅，并作为 `set_splats` 的最后一个放置实例统一绘制。运行时快照以同样方式处理，但没有数量限制。
 - **拾取。** 点云拾取返回该点在源文件中的索引及其 f64 源坐标。泼溅覆盖像素大部分时，一个只在拾取时运行的通道列出该像素上的泼溅，并返回贡献光线最多的一个。
 
 ## UI
@@ -345,6 +346,7 @@ flowchart LR
 | `dt.part.click` | `part_id`（空白区域为 null）、`instance`、`position`、`pixel` |
 | `dt.scan.click` | `scan`、`source`、`point`（源文件中的索引）、`source_position`、`position`、`normal`，以及扫描包含时的 `rgb`、`intensity`、`class` |
 | `dt.splat.click` | `splats`、`source`、`splat`（源文件中的索引）、`source_position`、`position`（其中心）、`hit`（点击位置）、`opacity`、`rgb` |
+| `dt.layer.click` | `layer`、`shape`、`position`（D41） |
 | `dt.map.click` | `panel`、`node`、`map`（文件）、`place` 和 `place_index`、`object`（被点击节点的名称）、`position`、`source_position`（文件中的位置）（D46） |
 | `dt.part.hover` | `part_id`，悬停零件变化时发送 |
 | `dt.camera.move` | `eye`、`target`，每秒最多 10 次 |
@@ -372,6 +374,7 @@ flowchart LR
 | `/v1/model/meshes`、`/v1/model/meshes/{name}` | 已实现：带数量和包围盒的网格列表，以及二进制 glTF 格式的单个网格 |
 | `/v1/snapshots` | 已实现：`POST` 渲染带实时状态的命名视角、自适应取景的子系统或指定相机的 PNG，`GET` 列出视角及渲染器状态（D34，运行时以 `--render` 启动） |
 | `/v1/physics`、`/v1/physics/contacts` | 已实现：仿真状态和当前接触的对及其力；`POST /v1/physics:impulse` 和 `:reset` 作用于动态刚体（D35） |
+| `/v1/layers`、`/v1/layers/{id}`、`/v1/layers:schema` | 已实现：由程序绘制到每个查看器的形状图层，可读取、替换、修改和移除，并提供形状的 JSON Schema（D41） |
 | `/v1/sinks/{id}` | 事件接收端 |
 | `/v1/commands` | 回写许可列表和请求 |
 | `/v1/stream` | 已实现：为数据面升级为 WebSocket |
@@ -380,7 +383,7 @@ flowchart LR
 
 | 帧 | 编码 | 内容 |
 |---|---|---|
-| 控制 | 文本，JSON | 含角色、信号筛选器、事件模式、最大速率的 `hello`，以及 `write`、`catalog`、`document`、`error` |
+| 控制 | 文本，JSON | 含角色、信号筛选器、事件模式、最大速率的 `hello`，以及 `write`、`layer`（一次修改）、`catalog`、`document`、`layers`（发给查看器的修改）、`error` |
 | 信号批 | 二进制：1 字节操作码、u32 流 ID、Arrow IPC 消息 | `signal_id: u32`、`time_ns: i64`、`quality: u8` 以及 `value: f64` |
 | 事件 | 文本，JSON | `id`、`source`、`type`、`time`、`data` |
 

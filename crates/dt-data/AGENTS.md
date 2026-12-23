@@ -11,6 +11,7 @@ Signals in, instance state and UI events out: the signal catalog and latest-valu
 - `src/motion.rs`: `MotionSpec` (`motions`: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms, parents first), D31. A `pose` step reads seven signals `<prefix>/{x,y,z,qx,qy,qz,qw}` (`POSE_FIELDS`) and replaces the transform once all seven have values.
 - `src/sim.rs`: `SimSpec` and its parts (`sim`), `ParamValue` (constant or signal binding).
 - `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
+- `src/layer.rs`: live layers: `Shape` and `Form` with their checks and limits, `LayerChange`, `Layers` (`apply` with limits, `changes` since a `LayersSeen`, `follow` for those changes elsewhere). `src/layer.schema.json` is the schema that agents read; a test keeps both in step.
 - `src/map.rs`: `MapSpec` (`map` nodes): file, stand in the world, first view and `MapPlace`s (nodes or a ground rectangle, color mapping, actions).
 - `src/view.rs`: `CameraSpec` (a name, `eye` and `target`, angles, a part), `ViewSpec`, `TransitionSpec`, and the targets of the `view`, `scene` and `back` actions (D55).
 - `src/physics.rs`: `PhysicsSpec` (`physics` entry), `resolve` (body kinds, mounted pairs, errors), `pose_motions`.

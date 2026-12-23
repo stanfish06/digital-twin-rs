@@ -5,11 +5,11 @@
 use anyhow::Result;
 use dt_api::server::Hub;
 use dt_api::snapshot::{Aim, CameraSpec, Image, Others, Shot, ShotError, ShotQueue, Status, ViewInfo};
-use dt_data::Document;
+use dt_data::{Document, LayersSeen};
 use dt_renderer::{Camera, InstanceStyle, Lighting, RenderScene, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, Settings};
 use dt_scenegen::View;
 use dt_viewer::camera::resolve;
-use dt_viewer::{Meta, Orbit, Twin};
+use dt_viewer::{LayerManager, Meta, Orbit, Twin};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::sync::mpsc::RecvTimeoutError;
@@ -112,6 +112,9 @@ struct Render {
     renderer: Renderer,
     ui: dt_ui::Ui,
     twin: Twin,
+    layers: LayerManager,
+    /// Live layers copied from the hub so far.
+    layers_seen: LayersSeen,
     light: Lighting,
     views: Vec<View>,
     instance_of: HashMap<u64, usize>,
@@ -158,6 +161,8 @@ impl Render {
             renderer,
             ui,
             twin,
+            layers: LayerManager::default(),
+            layers_seen: LayersSeen::default(),
             light,
             views: p.meta.views,
             instance_of,
@@ -172,7 +177,7 @@ impl Render {
         Ok(r)
     }
 
-    /// Copies a new document, catalog additions and samples written since the last copy, applies
+    /// Copies a new document, layer changes, catalog additions and samples written since the last copy, applies
     /// them to instance states, and advances motions. Idle syncs every IDLE_SYNC keep integrated
     /// motions (belt rollers) stepping at that interval, so a shot's poses do not depend on how
     /// long ago the previous shot was.
@@ -184,6 +189,7 @@ impl Render {
         let c = self.hub.changes(self.catalog_seen, self.epoch);
         self.catalog_seen = c.catalog_len;
         self.epoch = c.epoch;
+        self.twin.receive_layers(self.hub.layer_changes(&mut self.layers_seen));
         self.twin.receive_catalog(c.added);
         self.twin.receive_batch(c.samples);
         self.twin.update();
@@ -236,6 +242,11 @@ impl Render {
         } else {
             self.renderer.set_paths(&self.device, &self.queue, &[]);
         }
+        // Every shape is in the picture, however long its splats take.
+        let sun = self.light.sun_direction;
+        self.layers.sync(&self.device, &self.queue, &self.twin, sun, usize::MAX);
+        let shapes = self.layers.draw().filter(|_| shot.overlays);
+        self.renderer.set_splats(&self.device, shapes.as_slice());
         self.renderer.prepare(&self.queue, &cam, &self.light);
         let view_proj = self.renderer.view_proj();
         if shot.overlays {

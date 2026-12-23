@@ -6,6 +6,7 @@
 pub mod assets;
 pub mod camera;
 pub mod gpu;
+pub mod layer;
 pub mod map;
 #[cfg(not(target_arch = "wasm32"))]
 mod materials;
@@ -13,6 +14,7 @@ mod materials;
 mod prepare;
 pub mod present;
 pub mod scan;
+mod shape;
 pub mod show;
 pub mod sim;
 pub mod splat;
@@ -22,6 +24,7 @@ pub mod twin;
 pub use assets::{AssetFolder, Assets};
 pub use camera::{Ease, Flight, Orbit};
 pub use gpu::{Backend, Gpu, Screen, request_device};
+pub use layer::LayerManager;
 pub use map::MapManager;
 #[cfg(not(target_arch = "wasm32"))]
 pub use prepare::prepare;

@@ -11,8 +11,8 @@ use crate::present::{self, Ctx, Parts};
 use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg};
 use dt_data::{
     Action, BackTo, Bindings, Bus, CameraSpec, Catalog, Document, Event, History, InstanceState, InstanceStates,
-    MotionPart, Motions, Node, PanelSpec, PartInfo, Place, Quality, Resolver, Sample, SceneLink, SignalId, Store,
-    Subject, SubjectFrom, ViewLink, action_sample,
+    LayerChange, Layers, MotionPart, Motions, Node, PanelSpec, PartInfo, Place, Quality, Resolver, Sample, SceneLink,
+    SignalId, Store, Subject, SubjectFrom, ViewLink, action_sample,
 };
 use dt_renderer::{Camera, GpuInstance, InstanceStyle, Pick, RenderScene, Renderer, STATE_SELECTED};
 use glam::{Affine3A, Vec3};
@@ -94,6 +94,8 @@ pub struct World {
     bindings: Option<Bindings>,
     states: InstanceStates,
     pub document: Document,
+    /// Shapes that programs draw while the twin runs (record D41).
+    pub layers: Layers,
     pub selected: Option<usize>,
     /// Instances whose style changed outside `states` (selection).
     restyle: Vec<usize>,
@@ -581,6 +583,7 @@ impl Twin {
             bindings: None,
             states: InstanceStates::new(scene.instances.len()),
             document: Document::default(),
+            layers: Layers::default(),
             selected: None,
             restyle: Vec::new(),
             open: Vec::new(),
@@ -786,6 +789,15 @@ impl Twin {
         self.conn.is_some() && self.closed.is_none()
     }
 
+    /// Applies changes to the live layers, as the runtime sends them.
+    pub fn receive_layers(&mut self, changes: Vec<LayerChange>) {
+        for c in changes {
+            if let Err(e) = self.world.layers.follow(c) {
+                log::error!("layer change refused: {e}");
+            }
+        }
+    }
+
     /// Takes in catalog additions of a runtime's store: `(runtime signal id, path)` pairs, as a
     /// stream connection's `catalog` frame carries them. An in-process reader (the runtime's
     /// renderer) calls this and `receive_batch` instead of connecting.
@@ -832,6 +844,7 @@ impl Twin {
                     self.got_document = true;
                 }
                 Incoming::Control(ServerMsg::Catalog { signals }) => self.receive_catalog(signals),
+                Incoming::Control(ServerMsg::Layers { changes }) => self.receive_layers(changes),
                 Incoming::Batch(samples) => self.receive_batch(samples),
                 Incoming::Control(ServerMsg::Error { message }) => log::warn!("server: {message}"),
                 Incoming::Control(ServerMsg::Event { .. }) => {}

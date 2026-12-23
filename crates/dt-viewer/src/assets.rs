@@ -1,16 +1,18 @@
 //! Files that a document names: scans, splats and site maps. Loads them in the background from the viewer's own
-//! folder and answers for scans and splats what a pick hit and where they block particles.
+//! folder, hands them and the live layers to the renderer, and answers what a pick hit and where
+//! files block particles.
 //!
 //! The document comes from a runtime and only names files; names that lead out of the folder are
 //! refused.
 
+use crate::layer::{LayerManager, PER_FRAME};
 use crate::map::MapManager;
 use crate::scan::ScanManager;
 use crate::splat::SplatManager;
 use crate::twin::Twin;
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context;
-use dt_renderer::{Pick, Renderer, Tier};
+use dt_renderer::{Pick, Renderer, SplatHit, Tier};
 use dt_sim::ObstacleBox;
 use glam::Vec3;
 use std::collections::HashMap;
@@ -162,7 +164,7 @@ impl<R: Asset, T> Library<R, T> {
                 wasm_bindgen_futures::spawn_local(async move {
                     let result = match g1_common::web::fetch_bytes(&url).await {
                         Ok(bytes) => R::read(&name, &bytes).map_err(|e| format!("{e:#}")),
-                        Err(e) => Err(format!("{e}")),
+                        Err(e) => Err(e.to_string()),
                     };
                     let _ = tx.send((name, request, result));
                 });
@@ -210,10 +212,11 @@ pub(crate) fn unique<S: Clone>(given: &[S], id: impl Fn(&S) -> &str) -> Vec<S> {
     out
 }
 
-/// The document's scans, splats and site maps.
+/// The document's scans, splats and site maps, and the live layers.
 pub struct Assets {
     pub scans: ScanManager,
     pub splats: SplatManager,
+    pub layers: LayerManager,
     pub maps: MapManager,
 }
 
@@ -222,18 +225,43 @@ impl Assets {
         Self {
             scans: ScanManager::new(folder.clone()),
             splats: SplatManager::new(folder.clone()),
+            layers: LayerManager::default(),
             maps: MapManager::new(folder),
         }
     }
 
-    /// Follows the document and hands what changed to the renderer.
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, twin: &mut Twin) {
+    /// Follows the document and the layers, and hands what changed to the renderer. `sun` points to
+    /// the sun.
+    pub fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut Renderer,
+        twin: &mut Twin,
+        sun: Vec3,
+    ) {
         self.scans.sync(device, renderer, twin);
-        self.splats.sync(device, queue, renderer, twin);
+        let tier = renderer.tier();
+        let splats = self.splats.sync(device, queue, tier, twin);
+        // `Tier::WebGl2` draws no splats and so no shapes. Shapes that change all the time would make
+        // every pick start over, so they wait for its answer.
+        let layers =
+            tier == Tier::Core && !renderer.reading_pick() && self.layers.sync(device, queue, twin, sun, PER_FRAME);
+        if splats || layers {
+            self.show_splats(device, renderer, true);
+        }
+    }
+
+    /// Hands the splats of files and layers to the renderer, or none of them with `on` false.
+    pub fn show_splats(&mut self, device: &wgpu::Device, renderer: &mut Renderer, on: bool) {
+        // The layers come last, so a pick with a number past the files' is on them.
+        let mut draws = self.splats.draws();
+        draws.extend(self.layers.draw());
+        renderer.set_splats(device, if on { &draws } else { &[] });
     }
 
     pub fn loading(&self) -> bool {
-        self.scans.loading() || self.splats.loading()
+        self.scans.loading() || self.splats.loading() || self.layers.working()
     }
 
     /// A file that blocks particles is still loading.
@@ -253,13 +281,21 @@ impl Assets {
         out
     }
 
-    /// Reports a click on a scan or on splats to the twin.
+    /// The `dt.layer.click` event data of a pick on a layer.
+    pub fn describe_layer(&self, hit: &SplatHit) -> Option<serde_json::Value> {
+        (hit.draw == self.splats.drawn()).then(|| self.layers.describe(hit.splat, hit.position))?
+    }
+
+    /// Reports a click on a scan, on splats or on a layer to the twin.
     pub fn click(&self, pick: &Pick, twin: &mut Twin) {
         if let Some(data) = pick.scan.and_then(|h| self.scans.describe(&h)) {
             twin.on_scan_click(data);
         }
         if let Some(data) = pick.splat.and_then(|h| self.splats.describe(&h)) {
             twin.on_splat_click(data);
+        }
+        if let Some(data) = pick.splat.and_then(|h| self.describe_layer(&h)) {
+            twin.bus.emit("dt.layer.click", data);
         }
     }
 }
