@@ -58,6 +58,7 @@ struct Mesh {
 #[derive(Deserialize)]
 struct Primitive {
     attributes: HashMap<String, usize>,
+    indices: Option<usize>,
     #[serde(default)]
     extensions: HashMap<String, Value>,
 }
@@ -271,6 +272,7 @@ pub fn read(bytes: &[u8]) -> Result<Builder> {
         if let Some(name) = e.extensions.keys().next() {
             bail!("splats compressed with {name} are not supported");
         }
+        ensure!(p.indices.is_none(), "splats picked by an index list are not supported");
         ensure!(e.kernel == "ellipse", "splat kernel {:?} is not supported", e.kernel);
         ensure!(e.color_space == space, "splats in two color spaces");
         let values = |name: &str, kind: &str| {

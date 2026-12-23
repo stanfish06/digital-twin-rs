@@ -414,6 +414,37 @@ fn linear_colors_are_encoded_for_display() {
 }
 
 #[test]
+fn ply_comments_say_how_the_splats_were_trained() {
+    let file = ply(&random_splats(2, 0), 0);
+    let read = |comments: &str| {
+        let head = b"ply\n".len();
+        let with = [&file[..head], comments.as_bytes(), &file[head..]].concat();
+        Splats::from_bytes("a.ply", &with).unwrap().antialiased
+    };
+    assert!(!read(""));
+    assert!(!read("comment made by hand\ncomment SplatRenderMode: default\n"));
+    assert!(read("comment SplatRenderMode: mip\ncomment made by hand\n"));
+    assert!(read("comment postshot.anti_aliasing=1\n"));
+    assert!(!read(
+        "comment postshot.anti_aliasing=1\ncomment splatrendermode: 2dgs\n"
+    ));
+}
+
+#[test]
+fn indexed_glb_splats_are_refused() {
+    let file = glb(&random_splats(3, 0), 0, "{}");
+    let end = 20 + u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
+    let mut json: serde_json::Value = serde_json::from_slice(&file[20..end]).unwrap();
+    json["meshes"][0]["primitives"][0]["indices"] = 0.into();
+    let mut json = json.to_string().into_bytes();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let size = (json.len() as u32).to_le_bytes();
+    let indexed = [&file[..12], &size, &file[16..20], &json, &file[end..]].concat();
+    let e = Splats::from_bytes("a.glb", &indexed).err().unwrap();
+    assert!(e.to_string().contains("index list"), "{e}");
+}
+
+#[test]
 fn endless_ply_headers_are_refused() {
     let many: String = (0..5000).map(|k| format!("property char f_rest_{k}\n")).collect();
     let file = format!("ply\nformat binary_little_endian 1.0\nelement vertex 1\n{many}end_header\n");
