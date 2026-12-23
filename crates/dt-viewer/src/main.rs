@@ -7,18 +7,21 @@
 //! `--connect ws://host:port/v1/stream` joins a `dt-runtime`: bindings and signals restyle
 //! parts live, and hovering, clicking (selects the part) and moving the camera send
 //! `dt.part.hover`, `dt.part.click` and `dt.camera.move` events. With `--shots`, `--pick X,Y`
-//! clicks that pixel in the first view and also writes `<view>-picked.png`.
+//! clicks that pixel in the first view and also writes `<view>-picked.png`; `--press` then clicks a
+//! button of an open panel.
 //!
 //! Natively the viewer generates and prepares the scene itself. The browser build (wasm32) loads
 //! a scene file written by `--export-scene` and takes its arguments from the page URL.
 
 use anyhow::{Context, Result};
 use clap::Parser;
+#[cfg(target_arch = "wasm32")]
+use dt_renderer::Tier;
 use dt_renderer::{Camera, EnvImage, Lighting, RenderScene, Renderer, Settings};
 use dt_scenegen::View;
 #[cfg(target_arch = "wasm32")]
 use dt_viewer::parse_meta;
-use dt_viewer::{Button, Meta, SimManager, Sky, Stage, Twin, overlays, request_device};
+use dt_viewer::{Backend, Button, Gpu, Meta, Screen, SimManager, Sky, Stage, Twin, overlays};
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -46,6 +49,10 @@ struct Args {
     /// Named view to start at.
     #[arg(long, default_value = "closeup")]
     view: String,
+    /// Start at a camera of your own, in meters: EX,EY,EZ,TX,TY,TZ (eye, then target). --views
+    /// names it "look".
+    #[arg(long, allow_hyphen_values = true)]
+    look: Option<String>,
     /// Render every named view (or only those in --views) to DIR/<view>.png and exit. Shots with
     /// panels also write DIR/<view>-ui.json, shots with scene overlays DIR/<view>-scene.json,
     /// shots with document motions DIR/<view>-motion.json.
@@ -87,6 +94,10 @@ struct Args {
     /// <view>-moved.png (the camera turned 25 degrees) with their UI trees.
     #[arg(long)]
     pick: Option<String>,
+    /// With --pick: after its click, click the button at node PATH of panel ID, given as ID:PATH
+    /// (e.g. crate:2.1), render --frames frames and write <view>-pressed.png with its UI tree.
+    #[arg(long, requires = "pick")]
+    press: Option<String>,
     /// With --shots and --connect: how long to wait for the document and signals before rendering.
     #[arg(long, default_value_t = 3000)]
     wait_ms: u64,
@@ -97,6 +108,10 @@ struct Args {
     /// Device pixels per logical pixel of the panels in --shots.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
+    /// Graphics API: webgpu, webgl, or auto (webgpu, else webgl). Natively webgl draws through the
+    /// WebGL2 code path on the platform's own API, to compare the two without a browser.
+    #[arg(long, value_enum, default_value_t)]
+    backend: Backend,
     /// Write the prepared scene for the browser build into this directory and exit.
     #[arg(long)]
     export_scene: Option<String>,
@@ -105,6 +120,27 @@ struct Args {
 impl Args {
     fn scene_file(&self) -> String {
         format!("viewer-{}-s{}-v{}.bin", self.parts, self.seed, self.variety)
+    }
+
+    /// Adds the --look camera to the named views and starts there.
+    fn add_look(&mut self, views: &mut Vec<View>) -> Result<()> {
+        let Some(look) = &self.look else { return Ok(()) };
+        let v = look
+            .split(',')
+            .map(|x| x.trim().parse::<f32>())
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .filter(|v| v.iter().all(|x| x.is_finite()));
+        let Some(&[ex, ey, ez, tx, ty, tz]) = v.as_deref() else {
+            anyhow::bail!("--look takes EX,EY,EZ,TX,TY,TZ");
+        };
+        views.push(View {
+            name: "look".into(),
+            keys: vec![([ex, ey, ez], [tx, ty, tz])],
+            fov_y_deg: 60.0,
+        });
+        self.view = "look".into();
+        Ok(())
     }
 
     fn sky(&self) -> Sky {
@@ -159,18 +195,27 @@ fn environment(args: &Args, hdr: Option<Vec<u8>>) -> Result<(EnvImage, Lighting)
     Ok((env, light))
 }
 
-fn new_instance(display: Option<OwnedDisplayHandle>) -> wgpu::Instance {
-    #[allow(unused_mut)]
-    let mut desc = match display {
-        Some(d) => wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d)),
-        None => wgpu::InstanceDescriptor::new_without_display_handle(),
-    };
-    // In the browser use WebGPU only; never fall back to WebGL.
-    #[cfg(target_arch = "wasm32")]
-    {
-        desc.backends = wgpu::Backends::BROWSER_WEBGPU;
-    }
-    wgpu::Instance::new(desc)
+/// The device for `--shots`. In a browser WebGL2 needs a canvas even to draw offscreen.
+async fn offscreen_gpu(args: &Args) -> Result<Gpu> {
+    Gpu::open(
+        args.backend,
+        wgpu::InstanceDescriptor::new_without_display_handle,
+        |_instance| {
+            #[cfg(target_arch = "wasm32")]
+            {
+                use wasm_bindgen::JsCast;
+                let canvas = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.create_element("canvas").ok())
+                    .and_then(|c| c.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+                    .context("no canvas")?;
+                Ok(Some(_instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas))?))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(None)
+        },
+    )
+    .await
 }
 
 async fn sleep_ms(ms: u32) {
@@ -201,13 +246,22 @@ async fn map_read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<()> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = device;
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
         let mut resolve_slot = None;
         let promise = js_sys::Promise::new(&mut |resolve, _| resolve_slot = Some(resolve));
         let resolve = resolve_slot.expect("promise executor runs synchronously");
+        let mapped = done.clone();
         buffer.map_async(wgpu::MapMode::Read, .., move |_| {
+            mapped.set(true);
             let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
         });
+        // The browser completes WebGPU maps itself; on WebGL2 they complete when polled.
+        while Tier::of(device) == Tier::WebGl2 && !done.get() {
+            device.poll(wgpu::PollType::Poll)?;
+            if !done.get() {
+                sleep_ms(1).await;
+            }
+        }
         wasm_bindgen_futures::JsFuture::from(promise)
             .await
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -249,15 +303,27 @@ async fn render_shots(
         }
         None => None,
     };
+    let press_at: Option<(&str, Vec<usize>)> = match &args.press {
+        Some(p) => {
+            let (panel, path) = p.split_once(':').context("--press takes ID:PATH")?;
+            Some((panel, path.split('.').map(str::parse).collect::<Result<_, _>>()?))
+        }
+        None => None,
+    };
     let (w, h) = (args.width, args.height);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     // A validation error (e.g. a shader the browser's compiler rejects) fails the run instead of
     // writing blank images.
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    Renderer::check_scene(device, scene)?;
     let mut renderer = Renderer::new(device, queue, scene, env, format, (w, h), Settings::default());
-    let mut ui = dt_ui::Ui::new(device).map_err(anyhow::Error::msg)?;
-    ui.set_scale(args.scale);
+    let mut ui = dt_viewer::new_ui(device)?;
+    if let Some(ui) = &mut ui {
+        ui.set_scale(args.scale);
+    }
     let mut sims = SimManager::new(scene);
+    // A shot shows the developed flow, however long that takes.
+    sims.warm_budget = std::time::Duration::MAX;
     sims.sync(device, twin);
     if args.frames == 0 && !sims.is_empty() {
         sims.warm_steps(device, queue, &mut renderer, twin, 90);
@@ -311,8 +377,12 @@ async fn render_shots(
     {
         jobs.insert(1, (format!("{name}-picked"), v, 0.0, true));
         jobs.insert(2, (format!("{name}-moved"), v, 25.0, false));
+        if press_at.is_some() {
+            jobs.insert(2, (format!("{name}-pressed"), v, 0.0, false));
+        }
     }
-    for (name, v, yaw, picked) in jobs {
+    let pressed_job = press_at.is_some().then_some(2);
+    for (job, (name, v, yaw, picked)) in jobs.into_iter().enumerate() {
         let (eye, target) = v.pose(0.0);
         let eye = target + glam::Quat::from_rotation_z(yaw.to_radians()) * (eye - target);
         let cam = Camera {
@@ -330,6 +400,8 @@ async fn render_shots(
             let pick = loop {
                 #[cfg(not(target_arch = "wasm32"))]
                 device.poll(wgpu::PollType::wait_indefinitely())?;
+                #[cfg(target_arch = "wasm32")]
+                device.poll(wgpu::PollType::Poll)?;
                 if let Some(p) = renderer.take_pick() {
                     break p;
                 }
@@ -337,6 +409,35 @@ async fn render_shots(
             };
             log::info!("pick at ({x}, {y}): {:?}", pick.hit);
             twin.on_pick(pick, true);
+        }
+        if pressed_job == Some(job)
+            && let Some((panel, path)) = &press_at
+        {
+            // The middle of the button as the last shot placed it, through the same hit test as
+            // a pointer click.
+            let ui = ui
+                .as_ref()
+                .context("--press needs panels, which WebGL2 does not draw")?;
+            let tree = ui.tree();
+            let rect = tree
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["key"] == *panel)
+                .flat_map(|p| p["button_rects"].as_array().into_iter().flatten())
+                .find(|b| b["path"] == serde_json::json!(path))
+                .and_then(|b| serde_json::from_value::<[f32; 4]>(b["rect"].clone()).ok())
+                .with_context(|| format!("no button {path:?} on an open panel {panel:?}"))?;
+            let hit = ui
+                .hit((rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5)
+                .context("another panel or the screen edge covers the button")?;
+            anyhow::ensure!(
+                hit.key == *panel && hit.button.as_ref() == Some(path),
+                "the middle of button {path:?} on panel {panel:?} hits button {:?} on panel {:?}",
+                hit.button,
+                hit.key
+            );
+            twin.press(panel, path);
         }
         // Timed frames: data keeps arriving, springs move, panels repaint.
         let mut timing: Vec<(f64, f64)> = Vec::new();
@@ -348,21 +449,27 @@ async fn render_shots(
             twin.update();
             twin.upload(&mut renderer, queue);
             twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
-            twin.sync_panels(&mut ui);
-            ui.tick(dt);
             let p0 = web_time::Instant::now();
-            ui.paint(device, queue);
+            if let Some(ui) = &mut ui {
+                twin.sync_panels(ui);
+                ui.tick(dt);
+                ui.paint(device, queue);
+            }
             let paint_ms = p0.elapsed().as_secs_f64() * 1e3;
             let time = clock.elapsed().as_secs_f32();
             renderer.settings.time = time;
             twin.sync_scene(&mut renderer, device, queue, time);
             sims.sync(device, twin);
             renderer.prepare(queue, &cam, light);
-            ui.place(renderer.view_proj(), cam.eye, (w, h));
+            if let Some(ui) = &mut ui {
+                ui.place(renderer.view_proj(), cam.eye, (w, h));
+            }
             let mut enc = device.create_command_encoder(&Default::default());
             sims.step(device, queue, &mut enc, &mut renderer, twin, dt.max(1.0 / 60.0));
             renderer.encode(&mut enc, &view);
-            renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(&ui));
+            if let Some(ui) = &ui {
+                renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(ui));
+            }
             enc.clear_buffer(&fence, 0, None);
             queue.submit([enc.finish()]);
             sims.after_submit(device, twin);
@@ -383,20 +490,24 @@ async fn render_shots(
         twin.update();
         twin.upload(&mut renderer, queue);
         twin.animate(&mut renderer, queue, clock.elapsed().as_secs_f64());
-        twin.sync_panels(&mut ui);
-        // Without timed frames, settle springs and fade-ins so the shot shows final values.
-        ui.tick(if args.frames == 0 {
-            10.0
-        } else {
-            last.elapsed().as_secs_f32()
-        });
-        ui.paint(device, queue);
+        if let Some(ui) = &mut ui {
+            twin.sync_panels(ui);
+            // Without timed frames, settle springs and fade-ins so the shot shows final values.
+            ui.tick(if args.frames == 0 {
+                10.0
+            } else {
+                last.elapsed().as_secs_f32()
+            });
+            ui.paint(device, queue);
+        }
         let time = clock.elapsed().as_secs_f32();
         renderer.settings.time = time;
         twin.sync_scene(&mut renderer, device, queue, time);
         sims.sync(device, twin);
         renderer.prepare(queue, &cam, light);
-        ui.place(renderer.view_proj(), cam.eye, (w, h));
+        if let Some(ui) = &mut ui {
+            ui.place(renderer.view_proj(), cam.eye, (w, h));
+        }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shot readback"),
             size: row_pitch as u64 * h as u64,
@@ -406,7 +517,9 @@ async fn render_shots(
         let mut enc = device.create_command_encoder(&Default::default());
         sims.step(device, queue, &mut enc, &mut renderer, twin, 1.0 / 60.0);
         renderer.encode(&mut enc, &view);
-        renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(&ui));
+        if let Some(ui) = &ui {
+            renderer.encode_overlays(device, queue, &mut enc, &view, &overlays(ui));
+        }
         let sim_sample_bufs = if !sims.is_empty() {
             sims.encode_sample_readback(device, &mut enc, 1024)
         } else {
@@ -451,8 +564,9 @@ async fn render_shots(
             e.write_header()?.write_image_data(&rgba)?;
         }
         log::info!("shot {name}");
-        let tree = ui.tree();
-        if tree.as_array().is_some_and(|t| !t.is_empty()) {
+        if let Some(tree) = ui.as_ref().map(dt_ui::Ui::tree)
+            && tree.as_array().is_some_and(|t| !t.is_empty())
+        {
             out.push((format!("{name}-ui.json"), serde_json::to_vec_pretty(&tree)?));
         }
         if twin.animating() {
@@ -497,73 +611,43 @@ fn timing_summary(t: &[(f64, f64)]) -> serde_json::Value {
 }
 
 /// The window's surface and the stage that draws into it.
-struct Gpu {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+struct Open {
+    screen: Screen,
     stage: Stage,
 }
 
-async fn init_gpu(
+async fn open_window(
     window: Arc<Window>,
     display: OwnedDisplayHandle,
+    backend: Backend,
     parts: (RenderScene, EnvImage, Lighting, Meta, Twin, String),
     size: (u32, u32),
-) -> Result<Gpu> {
+) -> Result<Open> {
     let (scene, env, lighting, meta, twin, start) = parts;
-    let instance = new_instance(Some(display));
-    let surface = instance.create_surface(window)?;
-    let (device, queue) = request_device(&instance, Some(&surface)).await?;
-    let caps = surface.get_capabilities(
-        &instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await?,
-    );
-    let format = caps
-        .formats
-        .iter()
-        .copied()
-        .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-        .context("surface has no 8-bit unorm format")?;
-    let view_format = format.add_srgb_suffix();
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        color_space: wgpu::SurfaceColorSpace::Auto,
-        view_formats: vec![view_format],
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        width: size.0,
-        height: size.1,
-        desired_maximum_frame_latency: 2,
-        present_mode: wgpu::PresentMode::AutoVsync,
-    };
-    surface.configure(&device, &config);
+    let mut gpu = Gpu::open(
+        backend,
+        || wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display.clone())),
+        |instance| Ok(Some(instance.create_surface(window.clone())?)),
+    )
+    .await?;
+    let surface = gpu.surface.take().context("the window has no surface")?;
+    let screen = Screen::new(surface, &gpu.adapter, &gpu.device, size)?;
+    let format = screen.format;
     let stage = Stage::new(
-        device,
-        queue,
-        &scene,
-        &env,
-        lighting,
-        meta.views,
-        &start,
-        twin,
-        view_format,
-        size,
+        gpu.device, gpu.queue, &scene, &env, lighting, meta.views, &start, twin, format, size,
     )?;
-    Ok(Gpu { surface, config, stage })
+    Ok(Open { screen, stage })
 }
 
 #[cfg(target_arch = "wasm32")]
-type PendingGpu = std::rc::Rc<std::cell::RefCell<Option<Result<Gpu>>>>;
+type PendingGpu = std::rc::Rc<std::cell::RefCell<Option<Result<Open>>>>;
 
 struct App {
     args: Args,
     /// Handed to the stage when the window exists.
     parts: Option<(RenderScene, EnvImage, Lighting, Meta, Twin, String)>,
     window: Option<Arc<Window>>,
-    gpu: Option<Gpu>,
+    gpu: Option<Open>,
     #[cfg(target_arch = "wasm32")]
     pending: PendingGpu,
     error: Option<anyhow::Error>,
@@ -585,17 +669,9 @@ impl App {
 
     fn redraw(&mut self) {
         let Some(gpu) = &mut self.gpu else { return };
-        let frame = match gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => {
-                gpu.surface.configure(&gpu.stage.device, &gpu.config);
-                return;
-            }
+        let Some((frame, view)) = gpu.screen.frame(&gpu.stage.device) else {
+            return;
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(gpu.config.view_formats[0]),
-            ..Default::default()
-        });
         if let Some(w) = &self.window {
             gpu.stage.set_scale(w.scale_factor() as f32);
         }
@@ -605,12 +681,10 @@ impl App {
     }
 }
 
-impl Gpu {
+impl Open {
     fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width > 0 && size.height > 0 {
-            self.config.width = size.width;
-            self.config.height = size.height;
-            self.surface.configure(&self.stage.device, &self.config);
+            self.screen.resize(&self.stage.device, (size.width, size.height));
             self.stage.resize((size.width, size.height));
         }
     }
@@ -656,7 +730,13 @@ impl ApplicationHandler for App {
         } else {
             (self.args.width, self.args.height)
         };
-        let init = init_gpu(window.clone(), event_loop.owned_display_handle(), parts, size);
+        let init = open_window(
+            window.clone(),
+            event_loop.owned_display_handle(),
+            self.args.backend,
+            parts,
+            size,
+        );
         #[cfg(not(target_arch = "wasm32"))]
         match pollster::block_on(init) {
             Ok(gpu) => {
@@ -756,8 +836,8 @@ impl ApplicationHandler for App {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
-    let args = Args::parse();
-    let (scene, meta) = build_scene(&args);
+    let mut args = Args::parse();
+    let (scene, mut meta) = build_scene(&args);
     if let Some(dir) = &args.export_scene {
         let path = std::path::Path::new(dir).join(args.scene_file());
         std::fs::create_dir_all(dir)?;
@@ -769,13 +849,20 @@ fn main() -> Result<()> {
         Some(p) => Some(std::fs::read(p).with_context(|| format!("reading {p}"))?),
         None => None,
     };
+    args.add_look(&mut meta.views)?;
     let (env, light) = environment(&args, hdr)?;
     let mut twin = Twin::new("viewer-native", &scene, &meta, args.connect.as_deref());
     if let Some(dir) = &args.shots {
-        let instance = new_instance(None);
-        let (device, queue) = pollster::block_on(request_device(&instance, None))?;
+        let gpu = pollster::block_on(offscreen_gpu(&args))?;
         let shots = pollster::block_on(render_shots(
-            &device, &queue, &scene, &meta, &env, &light, &args, &mut twin,
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &meta,
+            &env,
+            &light,
+            &args,
+            &mut twin,
         ))?;
         std::fs::create_dir_all(dir)?;
         for (name, bytes) in shots {
@@ -795,7 +882,7 @@ fn main() {
     use winit::platform::web::EventLoopExtWebSys;
     g1_common::web::install_panic_hook();
     g1_common::web::init_logger(&["dt_viewer", "dt_renderer"]);
-    let args = match Args::try_parse_from(g1_common::web::url_args("dt-viewer")) {
+    let mut args = match Args::try_parse_from(g1_common::web::url_args("dt-viewer")) {
         Ok(a) => a,
         Err(e) => return g1_common::web::done(&e.to_string()),
     };
@@ -804,7 +891,8 @@ fn main() {
             let url = format!("../scenes/{}", args.scene_file());
             let bytes = g1_common::web::fetch_bytes(&url).await.map_err(anyhow::Error::msg)?;
             let (meta, scene) = RenderScene::from_bytes(&bytes).with_context(|| format!("parsing {url}"))?;
-            let meta = parse_meta(&meta)?;
+            let mut meta = parse_meta(&meta)?;
+            args.add_look(&mut meta.views)?;
             let hdr = match &args.hdr {
                 Some(name) => Some(
                     g1_common::web::fetch_bytes(&format!("../env/{name}"))
@@ -816,10 +904,9 @@ fn main() {
             let (env, light) = environment(&args, hdr)?;
             let mut twin = Twin::new("viewer-web", &scene, &meta, args.connect.as_deref());
             if let Some(dir) = &args.shots {
-                let instance = new_instance(None);
-                let (device, queue) = request_device(&instance, None).await?;
+                let gpu = offscreen_gpu(&args).await?;
                 for (name, bytes) in
-                    render_shots(&device, &queue, &scene, &meta, &env, &light, &args, &mut twin).await?
+                    render_shots(&gpu.device, &gpu.queue, &scene, &meta, &env, &light, &args, &mut twin).await?
                 {
                     g1_common::web::send(format!("/results/{dir}/{name}"), bytes);
                 }

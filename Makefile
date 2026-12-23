@@ -98,6 +98,7 @@ CHECK_HUD := $(RUN) deno run --allow-read scripts/check-hud.ts
 CHECK_SCIFI := $(RUN) deno run --allow-read scripts/check-scifi.ts
 CHECK_PARTICLES := $(RUN) deno run --allow-read scripts/check-particles.ts
 CHECK_STYLES := $(RUN) deno run --allow-read scripts/check-styles.ts
+COMPARE_SHOTS := $(RUN) deno run --allow-read scripts/compare-shots.ts
 LAUNCH := crates/dt-runtime/documents/launch.json
 SCIFI := crates/dt-runtime/documents/scifi.json
 PARTICLES := crates/dt-runtime/documents/particles.json
@@ -123,6 +124,8 @@ PHYSICS_PARTS ?= $(VIEW_PARTS)
 PHYSICS_API ?= 127.0.0.1:8323
 PHYSICS_DOC ?= crates/dt-runtime/documents/physics.json
 CHECK_PHYSICS := $(RUN) deno run --allow-net --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
+CHECK_PHYSICS_VIEWER := $(RUN) deno run --allow-net --allow-read --allow-write scripts/check-physics.ts --url http://$(PHYSICS_API)
+PHYSICS_VIEW = --parts $(PHYSICS_PARTS) --connect ws://$(PHYSICS_API)/v1/stream
 # The launch HUD: the flight clock runs 40 times faster so 4 s of frames cover the ascent.
 HUD_GEN = --mode launch --hz 30 --met -12 --rate 40 --seconds 40
 HUD_ARGS = --parts $(VIEW_PARTS) --width 1600 --height 900 --views closeup --frames 240 --connect $(STREAM)
@@ -206,16 +209,30 @@ snapshot-check: ## Snapshot API run: runtime with --render and a SNAPSHOT_PARTS 
 	$(CHECK_SNAPSHOT) --out shots/snapshot $(ARGS)
 
 .PHONY: physics-check
-physics-check: ## Rigid-body run: runtime with documents/physics.json, --render and a PHYSICS_PARTS factory; passes when crates settle on their pallets, a levelled robot arm swung across the fence begins and ends contacts and latches the fence alarm rule, a pushed crate falls to the floor and resets, errors answer with their codes and step p95 stays under 8 ms, half the 60 Hz period (shots/physics)
-	$(CARGO) build --release -p dt-runtime
-	@mkdir -p shots/physics
+physics-check: ## Rigid-body run: runtime with documents/physics.json, --render and a PHYSICS_PARTS factory; passes when crates settle on their pallets, a levelled robot arm swung across the fence begins and ends contacts and latches the fence alarm rule, a pushed crate falls to the floor and resets, crates read their weight and slide past the friction limit at the pushed acceleration, a spring holds one in the wind, a viewer's panel button pushes one, errors answer with their codes and step p95 stays under 8 ms, half the 60 Hz period (shots/physics)
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@mkdir -p shots/physics/viewer
 	@set -e; \
 	$(CHECK_PHYSICS) --free; \
 	$(RUN) ./target/release/dt-runtime --listen $(PHYSICS_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --render & rt=$$!; \
 	trap 'kill $$rt 2>/dev/null || true' EXIT; \
 	$(CHECK_PHYSICS) --wait; \
 	kill -0 $$rt; \
-	$(CHECK_PHYSICS) --out shots/physics $(ARGS)
+	$(CHECK_PHYSICS) --out shots/physics $(ARGS); \
+	look=$$($(CHECK_PHYSICS) --look); \
+	$(RUN) ./target/release/dt-viewer $(PHYSICS_VIEW) --look="$$look" --width 1280 --height 720 --views look --pick 640,360 --press crate:2.3 --frames 30 --shots shots/physics/viewer; \
+	$(CHECK_PHYSICS_VIEWER) --viewer --out shots/physics
+
+.PHONY: physics-viewer
+physics-viewer: ## Interactive rigid bodies: runtime with documents/physics.json and a viewer window in front of a rack crate; click a crate to read its contact force and push it
+	$(CARGO) build --release -p dt-runtime -p dt-viewer
+	@set -e; \
+	$(CHECK_PHYSICS) --free; \
+	$(RUN) ./target/release/dt-runtime --listen $(PHYSICS_API) --document $(PHYSICS_DOC) --parts $(PHYSICS_PARTS) --render & rt=$$!; \
+	trap 'kill $$rt 2>/dev/null || true' EXIT; \
+	$(CHECK_PHYSICS) --wait; \
+	look=$$($(CHECK_PHYSICS) --look); \
+	$(RUN) ./target/release/dt-viewer $(PHYSICS_VIEW) --look="$$look" $(ARGS)
 
 .PHONY: motion-check-web
 motion-check-web: web-viewer ## motion-check with the viewer in Chromium (shots/motion-web)
@@ -445,6 +462,16 @@ viewer-web: web-viewer ## Interactive viewer in Chromium (VIEW_PARTS=..., ARGS=.
 .PHONY: viewer-web-shots
 viewer-web-shots: web-viewer ## Render every named view in Chromium to shots/web (VIEW_PARTS=..., ARGS=...)
 	DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --shots web $(ARGS)"
+
+.PHONY: webgl-check
+webgl-check: web-viewer ## Render every named view with WebGPU and with WebGL2, natively (the WebGL2 code path on the native API) and in Chromium; passes when each pair is nearly the same picture (shots/webgl)
+	@rm -rf shots/webgl
+	@set -e; for b in webgpu webgl; do \
+	  $(RUN) ./target/release/dt-viewer --parts $(VIEW_PARTS) --width 1600 --height 900 --backend $$b --shots shots/webgl/native-$$b $(ARGS); \
+	  DT_RESULTS=shots $(CARGO) run -q --release -p g1-common --bin g1-serve -- --open "viewer/?args=--parts $(VIEW_PARTS) --width 1600 --height 900 --backend $$b --shots webgl/web-$$b $(ARGS)"; \
+	done
+	$(COMPARE_SHOTS) shots/webgl/native-webgpu shots/webgl/native-webgl
+	$(COMPARE_SHOTS) shots/webgl/web-webgpu shots/webgl/web-webgl
 
 .PHONY: g1-summary
 g1-summary: ## Print a Markdown table of all G1 reports in bench/results

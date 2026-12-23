@@ -1,4 +1,4 @@
-// Scanned surfaces drawn as oriented Gaussian disks (record D38). Two draws and a full-screen pass:
+// Scanned surfaces drawn as oriented Gaussian disks (record D45). Two draws and a full-screen pass:
 // the disks write depth and an id, then those near that depth add weight * color and weight, and
 // the resolve divides the two. Sums do not depend on order, so nothing is sorted.
 

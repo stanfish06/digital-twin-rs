@@ -1,13 +1,14 @@
 //! Scanned surfaces: the passes that draw oriented Gaussian disks into the HDR target, and the
-//! per-frame choice of chunks and disk counts (record D38 in `docs/design.md`).
+//! per-frame choice of chunks and disk counts (record D45 in `docs/design.md`).
 
 use crate::gpu::{
-    bind_group_entries, empty_buffer, init_buffer, layout, pipeline_layout, storage, target, texture, uniform,
+    bind_group_entries, empty_buffer, fullscreen_pipeline, init_buffer, layout, pipeline_layout, storage, target,
+    texture, uniform,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3, Vec4};
 
-const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+pub(crate) const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Disks per chunk; `CHUNK_SHIFT` in `scan.wgsl` is its logarithm.
 pub const SCAN_CHUNK_DISKS: usize = 4096;
@@ -160,8 +161,6 @@ pub(crate) struct ScanPass {
     parts: Vec<Part>,
     /// Allocated while there are scans to draw.
     targets: Option<Targets>,
-    /// Stands in for the id target in the pick pass when there are no scans: one zero texel.
-    no_ids: wgpu::TextureView,
     stats: ScanStats,
 }
 
@@ -286,23 +285,14 @@ impl ScanPass {
             },
             false,
         );
-        let resolve = crate::renderer::fullscreen_pipeline(
+        let resolve = fullscreen_pipeline(
             device,
             resolve_module,
-            &pipeline_layout(device, "scan resolve", &[Some(&resolve_layout)]),
+            Some(&pipeline_layout(device, "scan resolve", &[Some(&resolve_layout)])),
             "fs_resolve",
             hdr_format,
             None,
         );
-        let no_ids = target(
-            device,
-            "no scan ids",
-            (1, 1),
-            1,
-            ID_FORMAT,
-            wgpu::TextureUsages::TEXTURE_BINDING,
-        )
-        .create_view(&Default::default());
         Self {
             draw_layout,
             resolve_layout,
@@ -311,13 +301,13 @@ impl ScanPass {
             resolve,
             parts: Vec::new(),
             targets: None,
-            no_ids,
             stats: ScanStats::default(),
         }
     }
 
-    pub fn ids(&self) -> &wgpu::TextureView {
-        self.targets.as_ref().map_or(&self.no_ids, |t| &t.ids)
+    /// None without scans.
+    pub fn ids(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.ids)
     }
 
     pub fn is_empty(&self) -> bool {
