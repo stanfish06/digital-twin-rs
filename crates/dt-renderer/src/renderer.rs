@@ -1,6 +1,6 @@
 //! Frame graph: cull -> visibility buffer -> 4 shadow cascades (each culled and drawn depth-only)
-//! -> GTAO -> material and lighting pass into HDR -> part outlines -> scans -> scene paths
-//! -> particles -> tone map -> FXAA into the target. Overlays (UI panels) are drawn over the target afterwards.
+//! -> GTAO -> material and lighting pass into HDR -> part outlines -> scans -> see-through parts
+//! -> scene paths -> particles -> tone map -> FXAA into the target. Overlays (UI panels) are drawn over the target afterwards.
 
 use crate::cull::{CpuCull, Draw};
 use crate::env::{EnvGpu, EnvImage, SPEC_MIPS};
@@ -10,6 +10,7 @@ use crate::gpu::{
 };
 use crate::scan::{ScanDraw, ScanKey, ScanPass, ScanPoolFull, ScanStats, ScanTree};
 use crate::scene::{CLASS_TRIS, ClusterCost, GpuInstance, RenderScene};
+use crate::see_through::SeeThroughPass;
 use crate::shadow::{self, CASCADES};
 use crate::splat::{SplatDraw, SplatPass, SplatStats};
 use crate::table::{TABLE_WIDTH, Table, Tier, table};
@@ -121,12 +122,12 @@ const MODULES: [&str; 23] = [
     "downsample",
 ];
 
-const VIS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+pub(crate) const VIS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 /// Texture form of a visible list: (instance, cluster) per texel.
 const VISIBLE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 const PICK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 /// Ambient occlusion format. WebGL2 contexts with only half-float targets cannot draw to R32Float.
@@ -344,7 +345,7 @@ fn capacities(need: &ClusterCost, max_binding: u64) -> Capacities {
 }
 
 /// The visible clusters of a view and the bind groups that draw them. On `Tier::Core` the main view
-/// and the shadow cascades each have one; cascades reuse theirs one after another. On
+/// has one, and the shadow cascades and the see-through view reuse another one after the other. On
 /// `Tier::WebGl2` all views share one.
 struct Lists {
     visible: Table,
@@ -384,8 +385,18 @@ struct CullInputs {
     lods: wgpu::Buffer,
 }
 
-/// Views culled per frame: the camera and the cascades.
-const VIEWS: usize = 1 + CASCADES;
+/// The view of the see-through parts, from the same camera as view 0.
+const SEE_THROUGH_VIEW: usize = 1 + CASCADES;
+/// Views culled per frame: the camera, the cascades and the see-through parts.
+const VIEWS: usize = SEE_THROUGH_VIEW + 1;
+
+/// Which parts a view draws (`CameraUniform::counts`, w); `LAYER_*` in common.wgsl.
+#[derive(Clone, Copy)]
+pub(crate) enum Layer {
+    All = 0,
+    Solid = 1,
+    SeeThrough = 2,
+}
 
 struct CpuCullState {
     cull: CpuCull,
@@ -468,12 +479,17 @@ pub struct Renderer {
     lighting: wgpu::Buffer,
     ao_params: wgpu::Buffer,
     main: Lists,
-    /// None when the cascades share `main`.
+    /// Of the cascades and the see-through view; None when they share `main`.
     shadow: Option<Lists>,
     cull: Cull,
     geometry: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
     shade: wgpu::RenderPipeline,
+    raster_module: wgpu::ShaderModule,
+    shade_module: wgpu::ShaderModule,
+    /// While there are see-through parts.
+    see_through: Option<SeeThroughPass>,
+    see_through_count: usize,
     gtao: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     tonemap: wgpu::RenderPipeline,
@@ -503,9 +519,9 @@ pub struct Renderer {
     pick_slot: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
     last_inv_view_proj: glam::Mat4,
     last_view_proj: glam::Mat4,
-    /// CPU copy of the instance buffer, so hidden-bit changes upload as a few contiguous writes.
+    /// CPU copy of the instance buffer, so changes of the `INSTANCE_*` bits upload as a few
+    /// contiguous writes.
     instances: Vec<GpuInstance>,
-    hidden: Vec<bool>,
     overlay: wgpu::RenderPipeline,
     /// One `OverlayQuad` per overlay at `OVERLAY_STRIDE`.
     overlay_quads: wgpu::Buffer,
@@ -903,12 +919,18 @@ fn path_geometry(paths: &[Path], max_vertices: usize) -> (Vec<PathVertex>, Vec<u
 }
 /// `GpuInstance` size.
 const INSTANCE_BYTES: u64 = 64;
+/// Bits of `GpuInstance::mesh` above the mesh index, set from the instance's style.
 pub(crate) const INSTANCE_HIDDEN: u32 = 0x8000_0000;
+pub(crate) const INSTANCE_SEE_THROUGH: u32 = 0x4000_0000;
+pub(crate) const INSTANCE_MESH: u32 = 0x3fff_ffff;
 
 /// Flags of `InstanceStyle`.
 pub const STATE_HIDDEN: u32 = 1;
 pub const STATE_HIGHLIGHT: u32 = 2;
 pub const STATE_SELECTED: u32 = 4;
+/// The bits that `InstanceStyle::see_through` writes.
+pub const STATE_SEE_THROUGH: u32 = 0xff << STATE_SEE_THROUGH_SHIFT;
+const STATE_SEE_THROUGH_SHIFT: u32 = 24;
 
 /// How one instance is drawn, on top of its material.
 #[repr(C)]
@@ -916,13 +938,22 @@ pub const STATE_SELECTED: u32 = 4;
 pub struct InstanceStyle {
     /// Color override, sRGB RGBA8 with red in the low byte; alpha blends over the material color.
     pub color: u32,
-    /// `STATE_HIDDEN`, `STATE_HIGHLIGHT`, `STATE_SELECTED`.
+    /// `STATE_HIDDEN`, `STATE_HIGHLIGHT`, `STATE_SELECTED`, and `STATE_SEE_THROUGH` for the level.
     pub flags: u32,
     /// Silhouette outline color, sRGB RGBA8 with red in the low byte; alpha scales intensity and
     /// 0 means no outline. Adjacent instances with the same outline color outline as one part.
     pub outline: u32,
     /// Padding to 16 bytes; leave it 0 (`..Default::default()`).
     pub _pad: u32,
+}
+
+impl InstanceStyle {
+    /// This style with the instance drawn see-through: `level` 0 is solid, 255 invisible. Picks pass
+    /// through a see-through instance, and it casts the shadow of a solid one.
+    pub fn see_through(mut self, level: u8) -> Self {
+        self.flags = (self.flags & !STATE_SEE_THROUGH) | (level as u32) << STATE_SEE_THROUGH_SHIFT;
+        self
+    }
 }
 
 /// What is under a pixel.
@@ -1393,7 +1424,7 @@ impl Renderer {
         let cameras = empty_buffer(
             device,
             "cameras",
-            CAMERA_STRIDE * (1 + CASCADES as u64),
+            CAMERA_STRIDE * VIEWS as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
         let lighting = empty_buffer(
@@ -1877,7 +1908,6 @@ impl Renderer {
             last_inv_view_proj: glam::Mat4::IDENTITY,
             last_view_proj: glam::Mat4::IDENTITY,
             instances: scene.instances.clone(),
-            hidden: vec![false; scene.instances.len()],
             tier,
             device: device.clone(),
             cull,
@@ -1891,6 +1921,10 @@ impl Renderer {
             geometry,
             shadow_pipe,
             shade,
+            raster_module,
+            shade_module,
+            see_through: None,
+            see_through_count: 0,
             gtao,
             blur,
             tonemap,
@@ -1909,6 +1943,40 @@ impl Renderer {
             frame: 0,
             settings,
         }
+    }
+
+    /// What the shading pass reads to shade the surfaces in `vis`.
+    #[allow(clippy::too_many_arguments)]
+    fn shade_bind_group(
+        device: &wgpu::Device,
+        l: &Layouts,
+        b: &SceneBuffers,
+        lighting: &wgpu::Buffer,
+        vis: &wgpu::TextureView,
+        ao: &wgpu::TextureView,
+        shadow_array: &wgpu::TextureView,
+        env: &EnvGpu,
+        lin: &wgpu::Sampler,
+        cmp: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        bind_group_entries(
+            device,
+            &l.shade,
+            &[
+                b.materials.binding(),
+                lighting.as_entire_binding(),
+                TextureView(vis),
+                TextureView(ao),
+                TextureView(shadow_array),
+                Sampler(cmp),
+                TextureView(&env.sky_view),
+                TextureView(&env.spec_view),
+                TextureView(&env.dfg_view),
+                Sampler(lin),
+                b.states.binding(),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1941,23 +2009,7 @@ impl Renderer {
         let ao_format = ao_format(Tier::of(device));
         let ao_raw = view("ao raw", ao_format, rt);
         let ao = view("ao", ao_format, rt);
-        let shade_bg = bind_group_entries(
-            device,
-            &l.shade,
-            &[
-                b.materials.binding(),
-                lighting.as_entire_binding(),
-                TextureView(&vis),
-                TextureView(&ao),
-                TextureView(shadow_array),
-                Sampler(cmp),
-                TextureView(&env.sky_view),
-                TextureView(&env.spec_view),
-                TextureView(&env.dfg_view),
-                Sampler(lin),
-                b.states.binding(),
-            ],
-        );
+        let shade_bg = Self::shade_bind_group(device, l, b, lighting, &vis, &ao, shadow_array, env, lin, cmp);
         let pick_bg = bind_group_entries(
             device,
             &l.pick,
@@ -2077,6 +2129,12 @@ impl Renderer {
             scan_ids.unwrap_or(&self.no_scan_ids),
             self.size,
         );
+        if let Some(mut pass) = self.see_through.take() {
+            pass.rebuild_targets(device, self.size, &self.targets.depth, &self.near, |vis| {
+                self.see_through_bind_group(vis)
+            });
+            self.see_through = Some(pass);
+        }
         if let Some(splat) = &mut self.splat {
             splat.rebuild_targets(
                 device,
@@ -2086,6 +2144,41 @@ impl Renderer {
                 HDR_FORMAT,
                 self.size,
             );
+        }
+    }
+
+    /// `shade_bind_group` for the see-through layer in `vis`.
+    fn see_through_bind_group(&self, vis: &wgpu::TextureView) -> wgpu::BindGroup {
+        Self::shade_bind_group(
+            &self.device,
+            &self.layouts,
+            &self.buffers,
+            &self.lighting,
+            vis,
+            &self.targets.ao,
+            &self.shadow_array,
+            &self.env,
+            &self.lin,
+            &self.cmp,
+        )
+    }
+
+    /// Makes the pass and its targets when the first part turns see-through, and frees them after the
+    /// last one.
+    fn follow_see_through(&mut self) {
+        if self.see_through_count == 0 {
+            self.see_through = None;
+        } else if self.see_through.is_none() {
+            self.see_through = Some(SeeThroughPass::new(
+                &self.device,
+                &self.raster_module,
+                &self.shade_module,
+                [&self.layouts.geo, &self.layouts.bucket, &self.layouts.shade],
+                self.size,
+                &self.targets.depth,
+                &self.near,
+                |vis| self.see_through_bind_group(vis),
+            ));
         }
     }
 
@@ -2137,6 +2230,7 @@ impl Renderer {
     /// Writes this frame's camera, cascade and lighting uniforms.
     pub fn prepare(&mut self, queue: &wgpu::Queue, cam: &Camera, light: &Lighting) {
         self.frame = self.frame.wrapping_add(1);
+        self.follow_see_through();
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let fov = cam.fov_y_deg.to_radians();
         let aspect = w / h;
@@ -2167,7 +2261,7 @@ impl Renderer {
             params: [w, h, s.lod_tolerance_px, s.min_size_px],
             proj: [0.0, NEAR, (fov * 0.5).tan(), aspect],
             forward: [forward.x, forward.y, forward.z, 0.0],
-            counts: [self.instance_count, gx, main_caps.0, 0],
+            counts: [self.instance_count, gx, main_caps.0, Layer::Solid as u32],
             bucket_base: main_caps.1,
             bucket_cap: main_caps.2,
         });
@@ -2203,6 +2297,8 @@ impl Renderer {
             self.bounds,
             res,
         );
+        // Without shadows the cascades are cleared but nothing is drawn into them.
+        let casters = if light.shadows { self.instance_count } else { 0 };
         for c in &cascades {
             views.push(CameraUniform {
                 view_proj: c.view_proj.to_cols_array_2d(),
@@ -2212,11 +2308,22 @@ impl Renderer {
                 params: [res as f32, res as f32, s.shadow_lod_texels, s.shadow_min_texels],
                 proj: [1.0, 0.0, 0.0, 1.0],
                 forward: [-sun.x, -sun.y, -sun.z, 0.0],
-                counts: [self.instance_count, gx, shadow_caps.0, 0],
+                counts: [casters, gx, shadow_caps.0, Layer::All as u32],
                 bucket_base: shadow_caps.1,
                 bucket_cap: shadow_caps.2,
             });
         }
+        let through = if self.see_through.is_some() {
+            self.instance_count
+        } else {
+            0
+        };
+        views.push(CameraUniform {
+            counts: [through, gx, shadow_caps.0, Layer::SeeThrough as u32],
+            bucket_base: shadow_caps.1,
+            bucket_cap: shadow_caps.2,
+            ..views[0]
+        });
         let mut bytes = vec![0u8; CAMERA_STRIDE as usize * VIEWS];
         for (slot, u) in bytes
             .as_chunks_mut::<{ CAMERA_STRIDE as usize }>()
@@ -2254,8 +2361,6 @@ impl Renderer {
                 },
             );
         }
-        // Without shadows the cascades are cleared but nothing is drawn into them.
-        views.truncate(if light.shadows { VIEWS } else { 1 });
         let cvp: [[[f32; 4]; 4]; 4] = std::array::from_fn(|k| cascades[k].view_proj.to_cols_array_2d());
         let u = LightingUniform {
             sun_dir: [sun.x, sun.y, sun.z, 0.0],
@@ -2346,12 +2451,17 @@ impl Renderer {
         }
     }
 
-    /// Draws the clusters of view 0 (the camera) or 1 + k (cascade k).
-    fn draw_clusters(&self, pass: &mut wgpu::RenderPass, view: u32) {
-        let lists = match &self.shadow {
+    /// The lists that view `view` fills.
+    fn lists(&self, view: u32) -> &Lists {
+        match &self.shadow {
             Some(shadow) if view > 0 => shadow,
             _ => &self.main,
-        };
+        }
+    }
+
+    /// Draws the clusters of view 0 (the camera), 1 + k (cascade k) or `SEE_THROUGH_VIEW`.
+    fn draw_clusters(&self, pass: &mut wgpu::RenderPass, view: u32) {
+        let lists = self.lists(view);
         pass.set_bind_group(0, &lists.geo_bg, &[view * CAMERA_STRIDE as u32]);
         for k in 0..4u32 {
             match &self.cull {
@@ -2493,6 +2603,13 @@ impl Renderer {
         let picking = matches!(self.pick_state, PickState::Requested(..));
         if let Some(splat) = &self.splat {
             splat.encode(encoder, &t.depth, &t.hdr, picking);
+        }
+        // After all that writes depth, so scans and splats show through too.
+        if let Some(pass) = &self.see_through {
+            let view = SEE_THROUGH_VIEW as u32;
+            cull(encoder, view);
+            let geo = (&self.lists(view).geo_bg, view * CAMERA_STRIDE as u32);
+            pass.encode(encoder, &t.hdr, geo, |p| self.draw_clusters(p, view));
         }
         if let (Some(vb), Some(ib), true) = (&self.path_vertices, &self.path_indices, self.path_index_count > 0) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2776,7 +2893,7 @@ impl Renderer {
 
     /// Rewrites instances `first..first + instances.len()`: transform, mesh, material and
     /// PartId. Culling reads transforms on the GPU each frame, so this moves parts, shadows
-    /// included. Hidden instances stay hidden. An instance may take any mesh of the scene; the
+    /// included. Hidden and see-through instances stay so. An instance may take any mesh of the scene; the
     /// cull lists grow when the instances' meshes together need more than they hold.
     pub fn set_instances(&mut self, queue: &wgpu::Queue, first: usize, instances: &[GpuInstance]) {
         if instances.is_empty() {
@@ -2784,8 +2901,8 @@ impl Renderer {
         }
         let mut swapped = false;
         let v = &mut self.instances[first..first + instances.len()];
-        for (k, (old, new)) in v.iter_mut().zip(instances).enumerate() {
-            let was = old.mesh & !INSTANCE_HIDDEN;
+        for (old, new) in v.iter_mut().zip(instances) {
+            let (was, bits) = (old.mesh & INSTANCE_MESH, old.mesh & !INSTANCE_MESH);
             if was != new.mesh
                 && let Cull::Gpu(g) = &mut self.cull
             {
@@ -2793,9 +2910,7 @@ impl Renderer {
                 swapped = true;
             }
             *old = *new;
-            if self.hidden[first + k] {
-                old.mesh |= INSTANCE_HIDDEN;
-            }
+            old.mesh |= bits;
         }
         if let Cull::Cpu(c) = &mut self.cull {
             c.cull.moved(first, v);
@@ -2826,7 +2941,8 @@ impl Renderer {
     }
 
     /// Writes the styles of instances `first..first + styles.len()`. `STATE_HIDDEN` removes an
-    /// instance from culling in every view, shadows included.
+    /// instance from culling in every view, shadows included. A see-through level above 0 moves it
+    /// from the solid scene to the layer that is blended over it.
     pub fn set_styles(&mut self, queue: &wgpu::Queue, first: usize, styles: &[InstanceStyle]) {
         if styles.is_empty() {
             return;
@@ -2836,7 +2952,7 @@ impl Renderer {
             (first * size_of::<InstanceStyle>()) as u64,
             bytemuck::cast_slice(styles),
         );
-        // Instances whose hidden bit changed, uploaded as runs: changes closer than GAP
+        // Instances whose `INSTANCE_*` bits changed, uploaded as runs: changes closer than GAP
         // instances share one write, so hiding most of a large scene is a few writes.
         const GAP: usize = 64;
         let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -2851,11 +2967,14 @@ impl Renderer {
                     self.outline_count -= 1;
                 }
             }
-            let hide = s.flags & STATE_HIDDEN != 0;
-            if self.hidden[i] != hide {
-                self.hidden[i] = hide;
-                let mesh = &mut self.instances[i].mesh;
-                *mesh = (*mesh & !INSTANCE_HIDDEN) | if hide { INSTANCE_HIDDEN } else { 0 };
+            let bit = |state, bit| if s.flags & state != 0 { bit } else { 0 };
+            let bits = bit(STATE_HIDDEN, INSTANCE_HIDDEN) | bit(STATE_SEE_THROUGH, INSTANCE_SEE_THROUGH);
+            let mesh = &mut self.instances[i].mesh;
+            let was = *mesh & !INSTANCE_MESH;
+            if was != bits {
+                *mesh = (*mesh & INSTANCE_MESH) | bits;
+                self.see_through_count -= (was & INSTANCE_SEE_THROUGH != 0) as usize;
+                self.see_through_count += (bits & INSTANCE_SEE_THROUGH != 0) as usize;
                 match runs.last_mut() {
                     Some((_, end)) if i <= *end + GAP => *end = i + 1,
                     _ => runs.push((i, i + 1)),

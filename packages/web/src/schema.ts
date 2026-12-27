@@ -85,6 +85,16 @@ export type Transition =
       angle?: number;
     };
 
+/** Parts to draw see-through, such as walls. Clicks and hovers pass through them. */
+export interface SeeThrough {
+  /** Name of the parts' material in the scene file; `*` matches any text. */
+  material?: string;
+  /** Which parts; with `material`, both have to match. */
+  select?: { family?: string; mesh?: string; group?: string; parts?: readonly number[] };
+  /** 0 is solid, 1 invisible: a number, or a signal to change it with `write`. */
+  amount: number | { signal: string; default?: number; scale?: number; offset?: number };
+}
+
 /** A scene that the twin can open: the URL of its file, and its document. */
 export interface SceneSource {
   scene: string;
@@ -111,6 +121,8 @@ export interface TwinDocument {
   rules?: readonly unknown[];
   scene?: readonly unknown[];
   motions?: readonly unknown[];
+  /** Where entries overlap, the last one counts. */
+  see_through?: readonly SeeThrough[];
   /** Where the camera starts. */
   camera?: CameraSpec | object;
   views?: readonly unknown[];

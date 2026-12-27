@@ -60,3 +60,22 @@ fn vs_shadow(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
     p.z = max(p.z, 0.0);
     return p;
 }
+
+// Depths of the solid scene and of the see-through layer in front of the one being drawn, read
+// through a nearest sampler as in ao.wgsl.
+@group(2) @binding(0) var solid_depth: texture_2d<f32>;
+@group(2) @binding(1) var front_depth: texture_2d<f32>;
+@group(2) @binding(2) var depth_near: sampler;
+
+// See-through parts in front of the solid scene and behind the layer in front (reverse-Z: larger is
+// nearer). The first layer has none in front and reads 0.
+@fragment
+fn fs_see_through(in: VsOut) -> @location(0) vec2<u32> {
+    let uv = in.pos.xy / vec2<f32>(textureDimensions(solid_depth));
+    let solid = textureSampleLevel(solid_depth, depth_near, uv, 0.0).x;
+    let front = textureSampleLevel(front_depth, depth_near, uv, 0.0).x;
+    if (in.pos.z <= solid || (front > 0.0 && in.pos.z >= front)) {
+        discard;
+    }
+    return in.ids;
+}

@@ -1,6 +1,6 @@
 # crates/dt-renderer
 
-Renders a prepared scene (meshes cut into clusters, instances, materials) with GPU culling (CPU culling on WebGL2), a visibility buffer, procedural PBR materials, image-based lighting, cascaded sun shadows, GTAO, tone mapping and FXAA. Read `docs/architecture.md` (Renderer) and records D2, D3, D19 to D22, D38 and D45 in `docs/design.md`.
+Renders a prepared scene (meshes cut into clusters, instances, materials) with GPU culling (CPU culling on WebGL2), a visibility buffer, procedural PBR materials, image-based lighting, cascaded sun shadows, GTAO, tone mapping and FXAA. Read `docs/architecture.md` (Renderer) and records D2, D3, D19 to D22, D38, D45 and D56 in `docs/design.md`.
 
 ## Layout
 
@@ -13,6 +13,7 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - `src/renderer.rs`: `Renderer`, `Settings`, `Camera` (`up`: +Z, or +Y when looking along Z), `Lighting`; pipelines, bind groups and the frame graph in `encode`; `InstanceStyle` (color, flags, outline), `Path` ribbons (`set_paths`), `ParticleCloud` instanced GPU billboards (`set_particle_clouds`), `Overlay` panels with `Backdrop` blur, `Glass`, custom `R16Float` silhouette SDF, `OverlayDither` scene tones and opening (D36), `OverlaySurface` 3D curved/perspective projection and glow (`encode_overlays`).
 - `src/scan.rs`: scans as Gaussian disks (D45): `ScanTree`, `ScanDraw` (`Renderer::set_scans`), the pool of chunks (`load_scan_chunk`, `wanted_scan_chunks`), the choice of chunks and detail per frame, the depth, color and resolve passes, and disk ids for picks.
 - `src/splat.rs`: trained splats: `SplatBuffers` with `write_chunk`, `SplatDraw` (`Renderer::set_splats`), chunk culling and the budget, the project, draw, composite, depth and pick passes. `src/sort.rs`: the GPU radix sort; THIRD_PARTY.md holds the licenses of its sources.
+- `src/see_through.rs`: `SeeThroughPass`, the peeled layers of see-through parts, shaded and blended over HDR (D56); both tiers.
 - `src/map.rs`: `MapPass`, the site map of a panel: `MapBuffers`, `MapTarget`, one textured draw into a texture of its own, apart from `Renderer`.
 - `src/blend.rs`: `BlendPass`, two pictures of the target's size blended by a `BlendStyle` for transitions (D55); both tiers.
 - `src/gpu.rs`: wgpu helpers and `wgsl_section`.
@@ -28,6 +29,7 @@ Renders a prepared scene (meshes cut into clusters, instances, materials) with G
 - Materials are object-space procedural patterns with no UVs (D19). Pattern detail fades with the pixel footprint and its lost slope variance goes into roughness; keep that when adding a pattern.
 - Shadow cascades reuse the cluster cull path in orthographic mode (`camera.proj.x = 1`) with their own, smaller list set (D20).
 - `Renderer` keeps a CPU copy of the instance buffer for hidden-bit uploads. Write instance records only through `set_instances` and `set_styles`, which keep the copy in sync. `set_instances` may give an instance another mesh; it tracks what the instances can put into the cull lists and rebuilds the lists when they are too small.
+- An instance's mesh word carries `INSTANCE_HIDDEN` and `INSTANCE_SEE_THROUGH` in its top bits: mask it with `INSTANCE_MESH`. A pass that reads the visibility buffer sees only solid parts (D56).
 - `undo_pbr_neutral` in `tone.wgsl` inverts `pbr_neutral` beside it. Change both together. Bright, saturated splat and scan colors are negative channels in HDR.
 - `splat.wgsl` converts 16-bit floats by hand: `unpack2x16float` and `pack2x16float` are missing on some Vulkan drivers, and the shader test refuses them.
 - The splat pick lists the splats under the pixel before splats write their depth, since the scene can hide some of them only by the depth from before.

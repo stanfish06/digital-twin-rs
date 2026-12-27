@@ -12,7 +12,7 @@ use dt_api::{ClientMsg, Connection, Incoming, Role, ServerMsg};
 use dt_data::{
     Action, BackTo, Bindings, Bus, CameraSpec, Catalog, Document, Event, GroupKeys, History, InstanceState,
     InstanceStates, LayerChange, Layers, MotionPart, Motions, Node, PanelSpec, PartInfo, Place, Quality, Resolver,
-    Sample, SceneLink, Shapes, SignalId, Store, Subject, SubjectFrom, ViewLink, action_sample,
+    Sample, SceneLink, SeeThrough, Shapes, SignalId, Store, Subject, SubjectFrom, ViewLink, action_sample,
 };
 use dt_renderer::{Camera, GpuInstance, InstanceStyle, Pick, RenderScene, Renderer, STATE_SELECTED};
 use glam::{Affine3A, Vec3};
@@ -90,6 +90,10 @@ pub struct World {
     mesh_names: Vec<String>,
     parents: Vec<Option<usize>>,
     groups: GroupKeys,
+    /// Name of each material; empty when the scene file has none.
+    materials: Vec<String>,
+    /// Parts that the document draws see-through (record D56).
+    see_through: SeeThrough,
     motions: Motions,
     /// Instances to upload again besides the moving ones: moved by the previous document's motions,
     /// or given another mesh.
@@ -109,7 +113,7 @@ pub struct World {
     /// Shapes that programs draw while the twin runs (record D41).
     pub layers: Layers,
     pub selected: Option<usize>,
-    /// Instances whose style changed outside `states` (selection).
+    /// Instances whose style changed outside `states` (selection, see-through level).
     restyle: Vec<usize>,
     pub open: Vec<Open>,
     /// What lies over the maps in open panels, from `MapManager::sync`.
@@ -167,6 +171,7 @@ impl World {
         if yields(&document) != yields(&self.document) {
             self.load_shapes(&document);
         }
+        self.load_see_through(&document);
         self.open = document
             .panels
             .iter()
@@ -264,6 +269,21 @@ impl World {
             })
             .collect();
         f(&parts, &self.mesh_names, &mut self.catalog)
+    }
+
+    /// Follows the document's `see_through` from here on. The caller restyles all parts.
+    fn load_see_through(&mut self, document: &Document) {
+        let materials: Vec<u32> = self.tails.iter().map(|t| t[1]).collect();
+        let names = std::mem::take(&mut self.materials);
+        let name = |i: usize| names.get(materials[i] as usize).map(String::as_str);
+        let resolved = self.resolve(|parts, _, _| SeeThrough::resolve(&document.see_through, parts, name));
+        self.see_through = resolved.unwrap_or_else(|e| {
+            log::error!("see_through rejected: {e}");
+            SeeThrough::default()
+        });
+        self.see_through.problems().iter().for_each(|p| log::warn!("{p}"));
+        self.see_through.update(&self.catalog, &self.store);
+        self.materials = names;
     }
 
     /// Gives parts their own mesh back and follows the document's `yields` from here on.
@@ -631,6 +651,8 @@ impl Twin {
                 .map(|i| meta.parents.get(i).copied().flatten().map(|p| p as usize))
                 .collect(),
             groups: meta.groups.clone(),
+            materials: meta.materials.clone(),
+            see_through: SeeThrough::default(),
             shapes: Shapes::default(),
             scene_mesh: HashMap::new(),
             motions: Motions::default(),
@@ -933,9 +955,11 @@ impl Twin {
         if let Some(b) = &w.bindings {
             b.apply(&w.store, &dirty, &mut w.states);
         }
+        w.restyle.extend(w.see_through.update(&w.catalog, &w.store));
     }
 
-    /// The style of instance `i` from its bindings and the selection, as `upload` writes it.
+    /// The style of instance `i` from its bindings, the selection and the document's `see_through`,
+    /// as `upload` writes it.
     pub fn style(&self, i: usize) -> InstanceStyle {
         let s: InstanceState = self.world.states.get(i);
         let selected = if self.world.selected == Some(i) {
@@ -949,6 +973,7 @@ impl Twin {
             outline: s.outline,
             ..Default::default()
         }
+        .see_through(self.world.see_through.level(i))
     }
 
     /// Whether document motions are moving parts, so every frame differs.
@@ -1028,8 +1053,13 @@ impl Twin {
             let styles: Vec<InstanceStyle> = (a..b).map(|i| self.style(i)).collect();
             renderer.set_styles(queue, a, &styles);
         }
-        for i in std::mem::take(&mut self.world.restyle) {
-            renderer.set_styles(queue, i, &[self.style(i)]);
+        let mut restyle = std::mem::take(&mut self.world.restyle);
+        restyle.sort_unstable();
+        restyle.dedup();
+        // One write per run of neighbours: a see-through amount can change thousands of parts.
+        for run in restyle.chunk_by(|a, b| a + 1 == *b) {
+            let styles: Vec<InstanceStyle> = run.iter().map(|&i| self.style(i)).collect();
+            renderer.set_styles(queue, run[0], &styles);
         }
     }
 
@@ -1281,6 +1311,7 @@ mod tests {
             meshes: vec!["roller_0".into(), "roller_0_flat".into()],
             parents: vec![None],
             groups: Default::default(),
+            materials: vec!["wall".into()],
         };
         Twin::new("test", &scene, &meta, None)
     }
@@ -1306,6 +1337,32 @@ mod tests {
         let doc_b: Document = serde_json::from_str(r#"{ "panels": [] }"#).unwrap();
         twin.load_document(doc_b);
         assert!(!twin.world.history.is_tracked(id));
+    }
+
+    #[test]
+    fn a_see_through_level_follows_the_document_and_its_signal() {
+        let mut twin = test_twin();
+        let load = |twin: &mut Twin, doc: serde_json::Value| {
+            twin.load_document(serde_json::from_value(doc).unwrap());
+        };
+        let level = |twin: &Twin| twin.style(0).flags & dt_renderer::STATE_SEE_THROUGH;
+        let full = dt_renderer::STATE_SEE_THROUGH;
+        assert_eq!(level(&twin), 0);
+        let amount = serde_json::json!({ "signal": "view/walls", "default": 1 });
+        load(
+            &mut twin,
+            serde_json::json!({ "see_through": [{ "material": "wall", "amount": amount }] }),
+        );
+        assert_eq!(level(&twin), full);
+        twin.world.restyle.clear();
+        twin.write([("view/walls", 0.0)], 1);
+        twin.update();
+        assert_eq!((level(&twin), &twin.world.restyle[..]), (0, &[0][..]));
+        twin.write([("view/walls", 1.0)], 2);
+        twin.update();
+        assert_eq!(level(&twin), full);
+        load(&mut twin, serde_json::json!({}));
+        assert_eq!(level(&twin), 0);
     }
 
     #[test]

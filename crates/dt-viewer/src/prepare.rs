@@ -12,12 +12,14 @@ use std::collections::HashMap;
 pub fn prepare(scene: &dt_scenegen::Scene) -> (RenderScene, Meta) {
     let mut index = HashMap::new();
     let mut mats = Vec::new();
+    let mut names = Vec::new();
     let instances: Vec<InstanceInput> = scene
         .instances
         .iter()
         .map(|i| {
             let m = *index.entry((i.surface, i.color)).or_insert_with(|| {
                 mats.push(materials::material(i.surface, i.color));
+                names.push(materials::name(i.surface, i.color));
                 mats.len() as u32 - 1
             });
             InstanceInput {
@@ -50,6 +52,7 @@ pub fn prepare(scene: &dt_scenegen::Scene) -> (RenderScene, Meta) {
             .collect(),
         meshes: scene.meshes.iter().map(|m| m.name.clone()).collect(),
         parents,
+        materials: names,
     };
     (g, meta)
 }

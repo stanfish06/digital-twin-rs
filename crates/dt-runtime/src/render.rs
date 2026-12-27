@@ -6,7 +6,9 @@ use anyhow::Result;
 use dt_api::server::Hub;
 use dt_api::snapshot::{Aim, CameraSpec, Image, Others, Shot, ShotError, ShotQueue, Status, ViewInfo};
 use dt_data::{Document, LayersSeen};
-use dt_renderer::{Camera, InstanceStyle, Lighting, RenderScene, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, Settings};
+use dt_renderer::{
+    Camera, InstanceStyle, Lighting, RenderScene, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SEE_THROUGH, Settings,
+};
 use dt_scenegen::View;
 use dt_viewer::camera::resolve;
 use dt_viewer::{LayerManager, Meta, Orbit, Twin};
@@ -315,9 +317,10 @@ impl Render {
                     (true, _) if highlight => s.flags |= STATE_HIGHLIGHT,
                     (true, _) | (false, Others::Show) => {}
                     (false, Others::Fade) => {
+                        // Walls that the document makes see-through must not cover the subject.
                         s = InstanceStyle {
                             color: FADE,
-                            flags: s.flags & STATE_HIDDEN,
+                            flags: s.flags & (STATE_HIDDEN | STATE_SEE_THROUGH),
                             ..Default::default()
                         }
                     }

@@ -159,6 +159,24 @@
     "spring": 0.3,
     "fade": 0.25
   },
+  "see_through": [
+    {
+      "select": {
+        "family": "cabinet"
+      },
+      "amount": {
+        "signal": "view/cabinets"
+      }
+    },
+    {
+      "select": {
+        "family": "door"
+      },
+      "amount": {
+        "signal": "view/cabinets"
+      }
+    }
+  ],
   "motions": [
     {
       "id": "rollers",

@@ -17,13 +17,21 @@ struct Camera {
     // xyz: unit view direction.
     forward: vec4<f32>,
     // x: instance count. y: x workgroups of the instance dispatch. z: work list capacity.
+    // w: LAYER_* of the parts that the view draws.
     counts: vec4<u32>,
     bucket_base: vec4<u32>,
     bucket_cap: vec4<u32>,
 }
 
-// Set in `Instance.mesh` for hidden instances; culling skips them in every view.
+// Bits of `Instance.mesh` above the mesh index. Culling skips hidden instances in every view and
+// sorts the others into the layers of `Camera.counts.w`.
 const INSTANCE_HIDDEN: u32 = 0x80000000u;
+const INSTANCE_SEE_THROUGH: u32 = 0x40000000u;
+const INSTANCE_MESH: u32 = 0x3fffffffu;
+const LAYER_SOLID: u32 = 1u;
+const LAYER_SEE_THROUGH: u32 = 2u;
+// The top byte of the per-instance state flags: 0 is solid, 255 invisible.
+const STATE_SEE_THROUGH_SHIFT: u32 = 24u;
 // Bits of the per-instance state flags read by the shading pass.
 const STATE_HIGHLIGHT: u32 = 2u;
 const STATE_SELECTED: u32 = 4u;

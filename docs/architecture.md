@@ -207,6 +207,7 @@ section "Renderer"
   conclude lighting(analytic_sun)
   conclude tone_mapper(pbr_neutral)
   at crates/dt-renderer/src/renderer.rs "pub fn encode"
+  at crates/dt-renderer/src/see_through.rs "pub fn encode"
 ```
 
 `dt-renderer` is a GPU-driven renderer on wgpu. Scene data lives in GPU storage buffers and compute passes decide what to draw.
@@ -228,16 +229,18 @@ flowchart LR
   VIS --> SHADE["Shade opaque, edge lines, ambient occlusion"]
   SHADE --> PTS["Scans: ID and depth, then color"]
   PTS --> SPL["Splats: projected, sorted, blended, composited"]
-  SPL --> PAN["World-space panels"]
+  SPL --> SEE["See-through parts: two layers, shaded and blended"]
+  SEE --> PAN["World-space panels"]
   PAN --> FLD["Fields: water surface, particles, slices, volumes"]
-  FLD --> OIT["Ghosted parts and section caps"]
-  OIT --> TONE["Tone map"]
+  FLD --> CAP["Section caps"]
+  CAP --> TONE["Tone map"]
   TONE --> OVL["Selection outlines and labels"]
   OVL --> SUI["Screen UI"]
 ```
 
 - **Picking.** The renderer copies the ID and depth texel under the cursor into a buffer and maps it asynchronously. The result arrives one or more frames later as kind, PartId (or point or splat index) and world position.
-- **Ghosting and sections.** Weighted blended order-independent transparency and section caps are planned. Snapshot fade uses an opaque pale-grey style override (D34).
+- **See-through parts (D56).** `InstanceStyle::see_through` takes a part out of the solid scene and draws it over it in two peeled layers. Picks, ambient occlusion and hidden panels read only the solid scene.
+- **Sections and snapshot fade.** Section caps are planned. Snapshot fade uses an opaque pale-grey style override (D34).
 - **Outlines.** The selection mask comes from the visibility buffer. Bound outlines (D27) use a separate pass: `InstanceStyle.outline` gives a color per part, and the pass adds a glowing silhouette into the HDR buffer, grouped by color.
 - **Paths (D27).** `set_paths` uploads ribbons (flat on the floor or camera-facing) with width, glow, dash and dash speed; the dash moves with `settings.time` on the GPU. Paths are depth-tested and drawn into HDR before bloom.
 - **Panel effects (D28, D29).** `Overlay` takes an optional backdrop (blurred scene from the bloom mip chain behind a rounded rect), optionally liquid glass in that rect (`Glass`: bend, colour split, saturation, tint, rim light, lines, drop shadow), and a glow around the panel.
@@ -402,6 +405,14 @@ A binding has four parts.
 | Target | Color, visibility, ghost, transform, label text, chart series, gauge value, alarm state |
 
 Bindings resolve to signal-to-instance pairs at document load, compiling color mappings once and indexing pairs by signal id. Each frame the bindings apply to dirty signals and write instance state. The UI resolver reads values and history separately. Grouping kernels by mapping and target kind and CEL-derived signals are planned.
+
+A document's `see_through` entries set how see-through parts are (D56), by the name of their material, by a `select` as in `motions`, or by both:
+
+```json
+{ "see_through": [{ "material": "wall", "amount": { "signal": "view/walls", "default": 0.4 } }] }
+```
+
+`amount` is 0 for solid to 1 for invisible, as a number or a signal. `element.write({ "view/walls": 0.6 })` changes it while the scene runs. Material names come from the `materials` list in the scene file's metadata.
 
 ### Motion
 

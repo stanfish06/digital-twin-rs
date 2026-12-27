@@ -3,7 +3,7 @@
 //! shading passes read. All views of a frame go into one list, because uploads land before any
 //! draw of the frame.
 
-use crate::renderer::{CameraUniform, INSTANCE_HIDDEN};
+use crate::renderer::{CameraUniform, INSTANCE_HIDDEN, INSTANCE_MESH, INSTANCE_SEE_THROUGH, Layer};
 use crate::scene::{GpuCluster, GpuInstance, GpuLod, GpuMesh, RenderScene};
 use glam::{Vec3, Vec4};
 
@@ -42,7 +42,7 @@ fn point(i: &GpuInstance, p: Vec3) -> Vec3 {
 }
 
 fn bound(i: &GpuInstance, meshes: &[GpuMesh]) -> Bound {
-    let s = meshes[(i.mesh & !INSTANCE_HIDDEN) as usize].sphere;
+    let s = meshes[(i.mesh & INSTANCE_MESH) as usize].sphere;
     let column = |k: usize| Vec3::new(i.rows[0][k], i.rows[1][k], i.rows[2][k]).length_squared();
     let scale = column(0).max(column(1)).max(column(2)).sqrt();
     Bound {
@@ -90,8 +90,17 @@ impl CpuCull {
         for c in &mut self.classes {
             c.clear();
         }
-        for (k, (inst, b)) in instances.iter().zip(&self.bounds).enumerate() {
+        let count = cam.counts[0] as usize;
+        for (k, (inst, b)) in instances.iter().zip(&self.bounds).enumerate().take(count) {
             if inst.mesh & INSTANCE_HIDDEN != 0 {
+                continue;
+            }
+            let layer = if inst.mesh & INSTANCE_SEE_THROUGH == 0 {
+                Layer::Solid
+            } else {
+                Layer::SeeThrough
+            };
+            if cam.counts[3] != Layer::All as u32 && cam.counts[3] != layer as u32 {
                 continue;
             }
             let d = inside(planes, b.center);
@@ -107,7 +116,7 @@ impl CpuCull {
             if 2.0 * b.radius * px_per_m < cam.params[3] {
                 continue;
             }
-            let mesh = &self.meshes[inst.mesh as usize];
+            let mesh = &self.meshes[(inst.mesh & INSTANCE_MESH) as usize];
             let lods = &self.lods[mesh.lod_offset as usize..][..mesh.lod_count as usize];
             // Coarsest LOD whose error stays under the pixel tolerance.
             let lod = lods
@@ -197,6 +206,7 @@ mod tests {
             planes: shadow::planes(vp, true).map(|p| p.to_array()),
             eye: [0.0, 0.0, 0.0, 500.0],
             params: [1000.0, 1000.0, 1.0, 1.0],
+            counts: [u32::MAX, 0, 0, Layer::All as u32],
             ..CameraUniform::zeroed()
         }
     }
@@ -220,6 +230,25 @@ mod tests {
         // A second view appends after the first.
         let draws = cull.view(&s.instances, &camera());
         assert_eq!(draws[0].base, 3);
+    }
+
+    #[test]
+    fn each_part_is_in_the_layer_of_its_bit() {
+        let mut s = scene(&[Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 1.0, 0.0)]);
+        s.instances[1].mesh |= INSTANCE_SEE_THROUGH;
+        let mut cull = CpuCull::new(&s, 100);
+        let mut seen = |layer: Layer, count| {
+            let mut cam = camera();
+            cam.counts = [count, 0, 0, layer as u32];
+            cull.visible.clear();
+            cull.view(&s.instances, &cam);
+            cull.visible.iter().map(|v| v[0]).collect::<Vec<u32>>()
+        };
+        assert_eq!(seen(Layer::All, 2), [0, 1]);
+        assert_eq!(seen(Layer::Solid, 2), [0]);
+        assert_eq!(seen(Layer::SeeThrough, 2), [1]);
+        // A view that is not drawn has no instances.
+        assert!(seen(Layer::All, 0).is_empty());
     }
 
     #[test]

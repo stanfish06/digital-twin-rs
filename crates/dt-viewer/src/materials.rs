@@ -1,7 +1,26 @@
 //! Maps the generator's surface kinds to renderer materials.
 
 use dt_renderer::Material;
-use dt_scenegen::{PALETTE_SRGB, Surface, color};
+use dt_scenegen::{PALETTE_SRGB, Surface, color, palette_hex};
+
+/// Name of that material in the scene file, as `see_through` entries select it: the surface, then the
+/// palette color ("galvanized #9A9EA3").
+pub fn name(s: Surface, c: u8) -> String {
+    let surface = match s {
+        Surface::Paint => "paint",
+        Surface::CastPaint => "cast paint",
+        Surface::Galvanized => "galvanized",
+        Surface::Stainless => "stainless",
+        Surface::Aluminum => "aluminum",
+        Surface::ZincPlated => "zinc plated",
+        Surface::BlackOxide => "black oxide",
+        Surface::Concrete => "concrete",
+        Surface::Rubber => "rubber",
+        Surface::Wood => "wood",
+        Surface::Plastic => "plastic",
+    };
+    format!("{surface} {}", palette_hex(c))
+}
 
 /// Material of a part with surface `s` drawn in palette color `c`.
 pub fn material(s: Surface, c: u8) -> Material {
