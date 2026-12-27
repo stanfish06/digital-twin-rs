@@ -154,6 +154,10 @@ fn fs_shade_see_through(@builtin(position) frag: vec4<f32>) -> @location(0) vec4
         discard;
     }
     let through = load_state(load_visible(ids.x - 1u).x).y >> STATE_SEE_THROUGH_SHIFT;
+    // Blending an invisible surface with weight 0 would still round the color behind it.
+    if (through == 255u) {
+        discard;
+    }
     return vec4<f32>(shade(frag, ids, 1.0).rgb, 1.0 - f32(through) / 255.0);
 }
 
