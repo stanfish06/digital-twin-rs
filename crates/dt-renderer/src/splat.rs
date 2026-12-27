@@ -1,5 +1,5 @@
-//! Trained Gaussian splats: projected and sorted on the GPU every frame, blended back to front,
-//! then put over the scene (record D9 in `docs/design.md`).
+//! Trained Gaussian splats: projected and sorted on the GPU when the camera or the splats change,
+//! blended back to front, then put over the scene (record D9 in `docs/design.md`).
 
 use crate::gpu::{
     bind_group_entries, compute_with_layout, empty_buffer, init_buffer, layout, pipeline_layout, storage, target,
@@ -8,6 +8,7 @@ use crate::gpu::{
 use crate::sort::{RadixSort, SortBuffers};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3, Vec4};
+use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::BufferUsages as U;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -232,6 +233,21 @@ pub(crate) struct SplatPass {
     /// Places in use in the projected list.
     count: u32,
     stats: SplatStats,
+    /// View that the projected list is for; None after the placements changed.
+    seen_from: Option<Eye>,
+    /// Whether that list is made. The draw reads it again in every frame until the view changes.
+    projected: AtomicBool,
+}
+
+/// What the projected list depends on besides the placements. The planes follow from it.
+#[derive(Clone, Copy, PartialEq)]
+struct Eye {
+    at: Vec3,
+    axes: [Vec3; 3],
+    focal: f32,
+    near: f32,
+    size: (u32, u32),
+    budget: usize,
 }
 
 pub(crate) struct Modules<'a> {
@@ -422,6 +438,8 @@ impl SplatPass {
             targets: None,
             count: 0,
             stats: SplatStats::default(),
+            seen_from: None,
+            projected: AtomicBool::new(false),
         }
     }
 
@@ -494,6 +512,7 @@ impl SplatPass {
                 .map(|d| d.buffers.parts.iter().map(|p| p.chunks.len()).sum()),
         )];
         self.parts.clear();
+        self.seen_from = None;
         self.count = 0;
         self.stats = SplatStats::default();
         let chunks: usize = draws
@@ -587,6 +606,18 @@ impl SplatPass {
     /// Chooses this frame's chunks and how many splats of each to draw.
     pub fn prepare(&mut self, queue: &wgpu::Queue, view: &View) {
         let Some(shared) = &mut self.shared else { return };
+        let eye = Eye {
+            at: view.eye,
+            axes: view.axes,
+            focal: view.focal,
+            near: view.near,
+            size: view.size,
+            budget: view.budget,
+        };
+        if self.seen_from.replace(eye) == Some(eye) {
+            return;
+        }
+        *self.projected.get_mut() = false;
         let seen: Vec<Vec<(usize, u32)>> = self
             .parts
             .iter()
@@ -664,7 +695,7 @@ impl SplatPass {
         if self.count == 0 {
             return;
         }
-        {
+        if !self.projected.swap(true, Ordering::Relaxed) {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("splat project and sort"),
                 timestamp_writes: None,
