@@ -16,6 +16,7 @@ mod material;
 mod renderer;
 mod scan;
 mod scene;
+mod see_through;
 mod shadow;
 mod sort;
 mod splat;
@@ -29,8 +30,8 @@ pub use map::{
 pub use material::{Material, Pattern};
 pub use renderer::{
     Backdrop, Camera, Glass, GlassBend, InstanceStyle, Lighting, MAX_OVERLAYS, Overlay, OverlayDither, OverlaySurface,
-    ParticleCloud, ParticleColorBy, Path, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SELECTED,
-    ScanHit, Settings, SplatHit,
+    ParticleCloud, ParticleColorBy, Path, Pick, PickHit, Renderer, STATE_HIDDEN, STATE_HIGHLIGHT, STATE_SEE_THROUGH,
+    STATE_SELECTED, ScanHit, Settings, SplatHit,
 };
 pub use scan::{
     SCAN_CHUNK_DISKS, ScanChunk, ScanColorBy, ScanDraw, ScanKey, ScanNode, ScanPoolFull, ScanStats, ScanTree,

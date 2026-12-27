@@ -8,6 +8,7 @@
 //! - [`Event`] and [`Sink`]: UI events in CloudEvents attribute names, and the bounded queue
 //!   each event consumer reads from. [`Bus`]: the viewer's event queue with hooks.
 //! - [`Motions`]: document motion entries resolved to parts; moves parts and their children.
+//! - [`SeeThrough`]: parts that viewers draw see-through, and how much (record D56).
 //! - [`Layers`]: shapes that programs draw while the twin runs (record D41).
 //! - [`Document`]: bindings, panels and rules; [`Resolver`] fills panel templates from the
 //!   store.
@@ -29,6 +30,7 @@ mod model;
 mod motion;
 mod physics;
 mod scan;
+mod see_through;
 mod shape;
 mod signal;
 mod sim;
@@ -58,6 +60,7 @@ pub use physics::{
     POSE_SIGNAL, PhysicsSpec, Resolved as PhysicsBodies,
 };
 pub use scan::{ScanColorSpec, ScanSpec, UpAxis, ramp_stops};
+pub use see_through::{SeeThrough, SeeThroughSpec};
 pub use shape::{SHAPE_SIGNAL, Shapes, StageSpec, YieldSpec, Yields};
 pub use signal::{Catalog, History, Quality, Sample, SignalId, Store, Trend, Trends};
 pub use sim::{

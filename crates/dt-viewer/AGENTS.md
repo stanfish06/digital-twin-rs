@@ -1,6 +1,6 @@
 # crates/dt-viewer
 
-Development viewer for `dt-renderer` on the generated factory scene: an interactive window and an offscreen screenshot mode, natively and in Chromium. Read `docs/testing.md` (Visual checks) and records D23 to D28, D30, D31 and D34 in `docs/design.md`.
+Development viewer for `dt-renderer` on the generated factory scene: an interactive window and an offscreen screenshot mode, natively and in Chromium. Read `docs/testing.md` (Visual checks) and records D23 to D28, D30, D31, D34 and D56 in `docs/design.md`.
 
 ## Layout
 
@@ -20,6 +20,7 @@ Development viewer for `dt-renderer` on the generated factory scene: an interact
 - `src/splat.rs`: `SplatManager`: the same for `Document.splats` (`dt.splat.click`); `reference` renders pixels on the CPU for `--probe`.
 - `src/layer.rs`: `LayerManager`: follows `World::layers`, packs the splats of all shapes into one `SplatBuffers`, describes picks (`dt.layer.click`). `src/shape.rs`: a shape to splats.
 - `tests/clicks.rs`: a click on a shape that changes in every frame, through `Stage`.
+- `tests/see_through.rs`: pictures of and clicks through see-through walls on both tiers.
 - `src/map.rs`: `MapManager`: follows the open `map` nodes: files, each map's own view, drawing on change, picks (`dt.map.click`), the `Goal` that the main camera flies to.
 - `src/materials.rs`: maps `dt_scenegen::Surface` and the palette color to a `dt_renderer::Material`.
 

@@ -16,7 +16,11 @@ fn select_lod(inst: Instance) -> i32 {
     if ((inst.mesh & INSTANCE_HIDDEN) != 0u) {
         return -1;
     }
-    let mesh = meshes[inst.mesh];
+    let layer = select(LAYER_SOLID, LAYER_SEE_THROUGH, (inst.mesh & INSTANCE_SEE_THROUGH) != 0u);
+    if (camera.counts.w != 0u && camera.counts.w != layer) {
+        return -1;
+    }
+    let mesh = meshes[inst.mesh & INSTANCE_MESH];
     let c = xform(inst, mesh.sphere.xyz);
     let r = mesh.sphere.w * max_scale(inst);
     if (!sphere_visible(c, r)) {

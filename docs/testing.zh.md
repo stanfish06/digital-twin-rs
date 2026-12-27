@@ -22,7 +22,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | 格式与 lint | rustfmt、启用 `-D warnings` 的 clippy | 所有 crate | `make lint` |
 | 单元测试 | `cargo test` | 网格顶点绕序和体积、部件数量和确定性、实例边界（`dt-scenegen`）；cluster 对 LOD 三角形的覆盖（`bench-cluster`）；视图调度和百分位数（`g1-common`）；通过 naga 验证各 WGSL 着色器模块、法线打包、顶点焊接、场景文件往返、级联覆盖、RGBE 解析、辐照度、太阳提取（`dt-renderer`） | `make test` |
-| 集成测试 | 通过真实套接字执行 `cargo test` | 生产者写入，查看器接收文档、目录及数据批次并发送点击事件，监视器接收事件（`dt-api` 的 `tests/stream.rs`）；绑定解析、阈值、存储、事件接收器、总线钩子顺序和分发上限、规则匹配、具名状态面板解析、计数和按钮写入信号（`dt-data`）；世界空间面板位置、边缘翻转和距离缩放（`dt-ui`） | `make test` |
+| 集成测试 | 通过真实套接字执行 `cargo test` | 生产者写入，查看器接收文档、目录及数据批次并发送点击事件，监视器接收事件（`dt-api` 的 `tests/stream.rs`）；绑定解析、阈值、存储、事件接收器、总线钩子顺序和分发上限、规则匹配、具名状态面板解析、计数和按钮写入信号（`dt-data`）；世界空间面板位置、边缘翻转和距离缩放（`dt-ui`）；两个能力级别上透过半透视墙体的画面和点击，需要 GPU（`dt-viewer` 的 `tests/see_through.rs`） | `make test` |
 | 视觉检查 | `dt-viewer` | 每个命名视角在原生和 Chromium 环境离屏渲染为 PNG | `make viewer-shots`、`make viewer-web-shots` |
 | 基准测试 | `bench-cluster`、`bench-bevy`、`g1-serve` | 各视图的 GPU 时间、帧时间和截图，覆盖原生与 Chromium | `make g1-cluster`、`make g1-looped`、`make g1-bevy`、`make g1-web-cluster`、`make g1-web-bevy`、`make g1-summary` |
 | 文档 | agentdoc | 链接、章节及决策引用、语言镜像、声明、源码指针、模块阅读路径 | `make docs` |
@@ -152,6 +152,7 @@ flowchart LR
 | 运行时 | 运行时页面成功连接，运行时的 line 面板显示信号值，点击事件到达页面（`shots/embed/runtime.png`） |
 | 场地地图 | 在 `/site.html` 上点击面板中的地图会产生 `dt.map.click` 事件并移动相机，拖动会旋转地图而相机不变，且没有持续达到 500 ms 的长任务 |
 | 场景 | 在 `/scenes.html` 上，每种过渡样式都能打开第二个场景，并返回相同的相机、选择和面板；文档的 `camera` 为第一个视图，其 `view`、`scene`、`back` 动作可用鼠标触发；无法加载的场景保留旧场景；没有空白画面，且没有持续达到 500 ms 的长任务；WebGL2 支持这些过渡（`shots/embed/scenes-*.png`） |
+| 半透视 | 在原生 HTML 页面上，分别使用 WebGPU 和 WebGL2，点击画面中央命中机柜门；"See-through cabinets" 滑块为 60 时命中机柜后面的零件，恢复为 0 后再次命中该门（`shots/embed/see-through-*.png`） |
 | 加载 | 每种加载动画在第一幅画面之前显示并运动，下一个场景加载时动画显示在旧场景上方（`shots/embed/loader-*.png`） |
 
 ## 基准测试

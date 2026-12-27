@@ -23,6 +23,8 @@ pub struct Meta {
     pub parents: Vec<Option<u32>>,
     /// Groups each instance is in, for selectors; empty in older scene files.
     pub groups: dt_data::GroupKeys,
+    /// Name of each material, for `see_through` entries; empty when the scene file has none.
+    pub materials: Vec<String>,
 }
 
 pub fn parse_meta(v: &serde_json::Value) -> Result<Meta> {
@@ -32,6 +34,7 @@ pub fn parse_meta(v: &serde_json::Value) -> Result<Meta> {
         meshes: serde_json::from_value(v["meshes"].clone()).unwrap_or_default(),
         parents: serde_json::from_value(v["parents"].clone()).unwrap_or_default(),
         groups: serde_json::from_value(v["groups"].clone()).unwrap_or_default(),
+        materials: serde_json::from_value(v["materials"].clone()).unwrap_or_default(),
     })
 }
 

@@ -6,6 +6,7 @@ import { Plant, STEP_S } from "./plant";
 const twin = document.querySelector("digital-twin")!;
 const speed = document.querySelector<HTMLInputElement>("#speed")!;
 const running = document.querySelector<HTMLInputElement>("#running")!;
+const through = document.querySelector<HTMLInputElement>("#through")!;
 const part = document.querySelector<HTMLInputElement>("#part")!;
 const noisy = document.querySelector<HTMLInputElement>("#noisy")!;
 const log = document.querySelector<HTMLOListElement>("#events")!;
@@ -25,6 +26,9 @@ const writeLine = () =>
 speed.addEventListener("input", writeLine);
 running.addEventListener("change", writeLine);
 writeLine();
+through.addEventListener("input", () =>
+  twin.write({ "view/cabinets": Number(through.value) / 100 }),
+);
 
 document.querySelector("#select")!.addEventListener("click", () => {
   const id = Number(part.value);

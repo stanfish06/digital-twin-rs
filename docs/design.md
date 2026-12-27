@@ -57,6 +57,7 @@ Version numbers, measurements and source links are in `research/`. Nothing in th
 | D47 | Belts as moving surfaces and grippers as compliant holds with a limit | Attaching a held part by setting its parent |
 | D48 | Stations run the line by steps in the document | A controller script over the API |
 | D55 | One device draws both scenes of a transition, and jumps leave stops to go back to | A second viewer under a CSS fade |
+| D56 | See-through parts in layers of their own, peeled and blended over the solid scene | Dithering away pixels of the solid scene |
 
 ## D1. Custom renderer on wgpu, not Bevy
 
@@ -1449,4 +1450,33 @@ decision D55
   at crates/dt-viewer/src/camera.rs "pub struct Flight"
   at crates/dt-renderer/src/blend.rs "pub struct BlendPass"
   at packages/web/src/element.ts "openScene("
+```
+
+## D56. See-through parts in layers of their own, peeled and blended over the solid scene
+
+Context: walls hide the machines behind them. An app has to be able to make them see-through while the scene runs, by any amount, with solid as the default. Presses have to reach the machine behind the wall, and world panels behind it have to stay readable. The renderer has one visibility buffer with one surface per pixel (D3), and WebGL2 has to show the same picture (D38).
+
+Decision: a document's `see_through` entries choose parts and give each an amount from 0, solid, to 1, invisible.
+
+- **Choice.** An entry names a `material` of the scene file, a `select` as in `motions`, or both, and then both have to match. `*` in a material name matches any text. The last entry that matches a part counts. The names are in `Meta.materials`; a scene file without them can still be chosen from by `select`.
+- **Amount.** A number or a signal with a `default`, so an app changes it with `write` and nothing is built again.
+- **Layers of their own.** A part with an amount over 0 leaves the solid scene. Its bit in the instance record sends it to a cull view of its own. Two passes draw that view: the first keeps the nearest surfaces in front of the solid scene, the second the nearest ones behind the first. The normal shading runs on both layers and blends them over HDR, the farther one first.
+- **Everything else reads the solid scene.** Picks, hover, ambient occlusion and the dimming of hidden world panels use its visibility and depth, so they pass through a see-through part.
+- **Shadows stay.** A see-through part casts its full shadow at every amount, so moving a slider does not change the light on the machines.
+
+Alternatives:
+
+- Dithering away pixels of the solid scene: it needs no layer and no sorting, but the pattern is visible at every amount, FXAA blurs it, and it crawls over the surfaces while the camera moves. A pick would hit the wall or not depending on the pixel, and ambient occlusion and panel dimming would read a depth full of holes.
+- Weighted blended transparency: one pass for any number of surfaces, but the order of two walls is a guess from their depth, and it needs its own shading pass instead of the visibility buffer's.
+- Sorting the parts and blending them: long walls that cross have no right order.
+
+Consequences: only the two nearest see-through surfaces of a pixel are drawn; what is behind those shows without the third. The passes and their targets exist only while a part is see-through. Each layer then takes a geometry pass and a full-screen shading pass, and 12 bytes per pixel. Paths and particles are drawn after the layers, so those behind a see-through wall are not tinted by it. A see-through part cannot be clicked and gets no outline. At amount 1 it is invisible and still casts its shadow; the binding target `visible` removes both.
+
+```claim
+decision D56
+  at crates/dt-data/src/see_through.rs "pub struct SeeThroughSpec"
+  at crates/dt-renderer/src/see_through.rs "pub struct SeeThroughPass"
+  at crates/dt-renderer/src/renderer.rs "INSTANCE_SEE_THROUGH"
+  at crates/dt-renderer/src/shaders/raster.wgsl "fn fs_see_through"
+  at crates/dt-viewer/tests/see_through.rs "fn a_click_passes_through_a_see_through_wall"
 ```

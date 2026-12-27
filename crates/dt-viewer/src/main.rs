@@ -237,6 +237,7 @@ fn meta_json(meta: &Meta, parts: usize) -> serde_json::Value {
         "meshes": meta.meshes,
         "parents": meta.parents,
         "groups": meta.groups,
+        "materials": meta.materials,
     })
 }
 

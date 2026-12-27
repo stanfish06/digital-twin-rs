@@ -12,6 +12,7 @@ export {
   type OpenOptions,
   type PartRef,
   type SceneSource,
+  type SeeThrough,
   type Signals,
   type Transition,
   type TransitionStyle,

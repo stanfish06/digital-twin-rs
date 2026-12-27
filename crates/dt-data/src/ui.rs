@@ -38,6 +38,9 @@ pub struct Document {
     /// Trained Gaussian splats in the scene (record D9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub splats: Vec<crate::SplatSpec>,
+    /// Parts to look through, such as walls (record D56).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub see_through: Vec<crate::SeeThroughSpec>,
     /// Where the camera starts (record D55). A new document moves the camera only when this changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<CameraSpec>,

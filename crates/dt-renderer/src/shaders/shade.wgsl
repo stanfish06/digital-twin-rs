@@ -142,7 +142,27 @@ fn background(d: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_shade(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(frag.xy);
-    let ids = textureLoad(vis_tex, px, 0).xy;
+    return shade(frag, textureLoad(vis_tex, px, 0).xy, textureLoad(ao_tex, px, 0).r);
+}
+
+// A see-through layer, blended over the solid scene. Ambient occlusion holds the solid scene's
+// values, which are those of the surfaces behind.
+@fragment
+fn fs_shade_see_through(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let ids = textureLoad(vis_tex, vec2<i32>(frag.xy), 0).xy;
+    if (ids.x == 0u) {
+        discard;
+    }
+    let through = load_state(load_visible(ids.x - 1u).x).y >> STATE_SEE_THROUGH_SHIFT;
+    // Blending an invisible surface with weight 0 would still round the color behind it.
+    if (through == 255u) {
+        discard;
+    }
+    return vec4<f32>(shade(frag, ids, 1.0).rgb, 1.0 - f32(through) / 255.0);
+}
+
+// Color of the surface `ids` (visible entry + 1, triangle) at window position `frag`.
+fn shade(frag: vec4<f32>, ids: vec2<u32>, ao_raw: f32) -> vec4<f32> {
     let eye = camera.eye.xyz;
     let ray = view_ray(frag.xy);
     if (ids.x == 0u) {
@@ -236,7 +256,6 @@ fn fs_shade(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let ess = max(dfg.x + dfg.y, 1e-3);
     s.energy = 1.0 + s.f0 * (1.0 / ess - 1.0);
 
-    let ao_raw = textureLoad(ao_tex, px, 0).r;
     let ao = mix(1.0, ao_raw, light.post.y);
     let view_depth = dot(p - eye, camera.forward.xyz);
 

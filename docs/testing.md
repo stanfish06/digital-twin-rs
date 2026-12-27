@@ -22,7 +22,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | Format and lint | rustfmt, clippy with `-D warnings` | Every crate | `make lint` |
 | Unit | `cargo test` | Mesh winding and volume, part count and determinism, instance bounds (`dt-scenegen`); cluster coverage of LOD triangles (`bench-cluster`); view schedule and percentiles (`g1-common`); WGSL validation of every shader module with naga, normal packing, vertex welding, scene file round trip, cascade coverage, RGBE parsing, irradiance, sun extraction (`dt-renderer`) | `make test` |
-| Integration | `cargo test` over a real socket | Producer writes, viewer receives the document, catalog and batches and sends a click, monitor receives it (`dt-api` `tests/stream.rs`); binding resolution, thresholds, store, event sinks, bus hook order and dispatch cap, rule matching, panel resolution with named states, counts and button-written signals (`dt-data`); world panel placement, edge flip and distance scale (`dt-ui`) | `make test` |
+| Integration | `cargo test` over a real socket | Producer writes, viewer receives the document, catalog and batches and sends a click, monitor receives it (`dt-api` `tests/stream.rs`); binding resolution, thresholds, store, event sinks, bus hook order and dispatch cap, rule matching, panel resolution with named states, counts and button-written signals (`dt-data`); world panel placement, edge flip and distance scale (`dt-ui`); pictures and clicks through see-through walls on both tiers, on a GPU (`dt-viewer` `tests/see_through.rs`) | `make test` |
 | Visual | `dt-viewer` | Every named view rendered offscreen to PNG, natively and in Chromium | `make viewer-shots`, `make viewer-web-shots` |
 | Benchmarks | `bench-cluster`, `bench-bevy`, `g1-serve` | GPU and frame time per view, screenshots, native and Chromium | `make g1-cluster`, `make g1-looped`, `make g1-bevy`, `make g1-web-cluster`, `make g1-web-bevy`, `make g1-summary` |
 | Docs | agentdoc | Links, section and decision references, language mirrors, claims, code pointers, module routes | `make docs` |
@@ -153,6 +153,7 @@ Rigid bodies (D35) have unit tests against analytic cases (`cargo test -p dt-sim
 | runtime | the runtime page connects, the runtime's `line` panel shows signal values, and a click reaches the page (`shots/embed/runtime.png`) |
 | site map | on `/site.html` a click on the map in the panel gives a `dt.map.click` event and moves the camera, a drag turns the map and leaves the camera, and no long task reaches 500 ms |
 | scenes | on `/scenes.html` every transition style opens the second scene and comes back to the same camera, selection and panels; the document's `camera` is the first view and its `view`, `scene` and `back` actions work by mouse; a scene that fails to load leaves the old one; no picture is blank and no long task reaches 500 ms; WebGL2 has the transitions (`shots/embed/scenes-*.png`) |
+| see-through | on the plain page, with WebGPU and with WebGL2, a click in the middle hits a cabinet door; with the "See-through cabinets" slider at 60 it hits a part behind the cabinet, and back at 0 the door again (`shots/embed/see-through-*.png`) |
 | loading | every loading animation shows and moves until the first picture, and the animation shows over the old scene while the next one loads (`shots/embed/loader-*.png`) |
 
 ## Benchmark runs

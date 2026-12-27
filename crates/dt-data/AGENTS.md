@@ -1,6 +1,6 @@
 # crates/dt-data
 
-Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Bindings, Events, Rigid bodies) and records D14 to D16, D23, D31, D33, D43 and D55 in `docs/design.md`.
+Signals in, instance state and UI events out: the signal store, the document's entries resolved against the parts, and events. Read `docs/architecture.md` (Bindings, Events, Rigid bodies) and records D14 to D16, D23, D31, D33, D43, D55 and D56 in `docs/design.md`.
 
 ## Layout
 
@@ -9,6 +9,7 @@ Signals in, instance state and UI events out: the signal store, the document's e
 - `src/state.rs`: `InstanceState`, `InstanceStates`.
 - `src/event.rs`: `Event`, `Sink` (bounded queue), `Bus` (event queue with hooks, D23), `rfc3339`.
 - `src/motion.rs`: `MotionSpec` (`motions`: selector, steps, amounts), `Motions` (resolved against `MotionPart`s, evaluated into world transforms with parents first), D31. A `pose` step replaces the transform once all seven `POSE_FIELDS` signals have values.
+- `src/see_through.rs`: `SeeThroughSpec` (`see_through`: material name, selector, amount) and `SeeThrough` (the level each part has now), D56.
 - `src/sim.rs`: `SimSpec` and its parts (`sim`).
 - `src/scan.rs`, `src/splat.rs`: `ScanSpec`, `SplatSpec`.
 - `src/layer.rs`: live layers: `Shape` and `Form` with their checks and limits, `LayerChange`, `Layers` (`apply` with limits, `changes` since a `LayersSeen`, `follow` for those changes elsewhere). `src/layer.schema.json` is the schema that agents read; a test keeps both in step.
