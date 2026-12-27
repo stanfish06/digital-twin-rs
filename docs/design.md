@@ -286,7 +286,7 @@ Context:
 Decision: write the splat passes in-house, for trained splats only; point clouds take the unsorted path of D45.
 
 - **Files.** `dt-io` reads all three formats into one 32-byte form, in chunks of 4,096 neighbors that are ordered by what each splat adds to the picture (opacity times area). Color coefficients up to degree 3 take 48 bytes more.
-- **Order.** Each frame a compute pass projects the splats of visible chunks and writes a 20-bit distance key; a 4-bit radix sort ported from the PlayCanvas engine (MIT) orders all placements together. It needs at most 5 storage buffers, no subgroups and no waiting between workgroups.
+- **Order.** When the camera, the picture size or a placement changes, a compute pass projects the splats of visible chunks and writes a 20-bit distance key; a 4-bit radix sort ported from the PlayCanvas engine (MIT) orders all placements together. Until the next change the draw reads the same list again. It needs at most 5 storage buffers, no subgroups and no waiting between workgroups.
 - **Color.** Splats blend back to front in display color, as in training, in a target of their own. The result goes over the scene before tone mapping: one pass tone-maps the scene color behind it, mixes, and stores the color that the tone curve (D22) turns into the mix. Bloom, particles and panels then treat splats like any surface.
 - **Depth.** Opaque parts and scans hide splats per pixel. Where splats cover more than half of a pixel, their mean depth hides paths, particles and panels.
 - **Budget.** At most `Settings.splat_budget` splats are drawn, 2M by default. Past it every chunk leaves out the same share, its least visible splats first.
@@ -302,7 +302,7 @@ Alternatives:
 - Compositing after tone mapping, planned here at first: particles and panels in front of splats would need a second path after it.
 - One instance of six vertices per splat: 3.9M splats took 63 ms a frame, against 46 ms with indexed batches of 1,024.
 
-Consequences: on an Apple M1 Pro at 1600 x 900 the median frame is 13 ms without splats, 17 ms with 1.0M, 26 ms with 1.9M and 46 ms with 3.9M drawn. The sort takes 3 ms of the last one; vertices and blending take the rest. There is no LOD tree: the budget only drops small splats, so a scene far above it loses detail near the camera too. Splats show the light of their photos, cast no shadows and take none. Views that the photos do not cover show wrong colors. The browser unpacks a file on its main thread: 0.2 s for 194,000 splats with the download, so files of millions stop the page for seconds. WebGL2 (D38) draws no splats, as projecting and sorting them take compute shaders.
+Consequences: on an Apple M1 Pro at 1600 x 900 the median frame is 13 ms without splats, 17 ms with 1.0M, 26 ms with 1.9M and 46 ms with 3.9M drawn. The sort takes 3 ms of the last one; vertices and blending take the rest. At 1920 x 1080 1.5M drawn splats add 5.3 ms while the camera stands still and 8.2 ms while it moves. There is no LOD tree: the budget only drops small splats, so a scene far above it loses detail near the camera too. Splats show the light of their photos, cast no shadows and take none. Views that the photos do not cover show wrong colors. The browser unpacks a file on its main thread: 0.2 s for 194,000 splats with the download, so files of millions stop the page for seconds. WebGL2 (D38) draws no splats, as projecting and sorting them take compute shaders.
 
 Sources: [research/renderer-pointcloud-splat.md](research/renderer-pointcloud-splat.md).
 
@@ -311,6 +311,7 @@ decision D9
   at crates/dt-io/src/splat.rs "pub fn sh_basis"
   at crates/dt-renderer/src/sort.rs "pub(crate) struct RadixSort"
   at crates/dt-renderer/src/splat.rs "pub fn write_chunk"
+  at crates/dt-renderer/src/splat.rs "seen_from: Option<Eye>"
   at crates/dt-renderer/src/shaders/splat.wgsl "fn fs_composite"
   at crates/dt-data/src/splat.rs "pub struct SplatSpec"
   at crates/dt-viewer/src/splat.rs "pub fn describe"
